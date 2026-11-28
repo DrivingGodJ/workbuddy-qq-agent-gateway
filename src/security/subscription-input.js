@@ -65,7 +65,11 @@ export function markNotifiedClaims(claims, inputContexts) {
   }
 }
 
+export function visionPathForImage(image) {
+  return image?.gif?.previewSheetPath || image?.localPath || null;
+}
+
 export function uniqueImagePaths(messages) {
   return [...new Set((messages || []).flatMap((message) =>
-    (message.images || []).map((image) => image.localPath).filter(Boolean)))];
+    (message.images || []).map((image) => visionPathForImage(image)).filter(Boolean)))];
 }

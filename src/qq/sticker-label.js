@@ -1,8 +1,12 @@
 export function buildStickerLabelPrompt(requests = []) {
+  const hasAnimatedGif = requests.some((request) => request?.gifInfo?.animated);
   const lines = [
     "这是 QQ 原生表情包入库前的内部视觉标注任务，不要回复群聊内容，也不要执行任何工具或外部操作。",
     "请逐张查看随本轮附加的真实表情图像，决定收录或拉黑。能表达明确情绪、反应或有趣场景就收录；纯占位、无意义截图、明显广告或几乎没有聊天使用价值的图直接拉黑。不要因为画风简单、小众或看不懂梗就草率拉黑。",
     "标签应描述适合在什么语气或情境下发送，例如：适合震惊、没想到时使用。不要猜人物身份，不要照抄文件名。",
+    ...(hasAnimatedGif ? [
+      "凡标注为「GIF 动图」的表情，附图是程序提前拆出的关键帧按时间顺序拼成的分镜图（每格左上角标有 #序号与时间，按从左到右、从上到下播放），不是静态多格漫画；请结合动作变化与表情起止理解真实动态含义和适用场景。"
+    ] : []),
     requests.length > 1
       ? `只输出 ${requests.length} 行，严格按图片顺序每张一行；每行只能是“收录：中文使用场景”或“拉黑：简短中文理由”。不要编号、JSON 或额外解释。`
       : "只输出一行：“收录：中文使用场景”或“拉黑：简短中文理由”。不要编号、JSON 或额外解释。",
@@ -11,8 +15,15 @@ export function buildStickerLabelPrompt(requests = []) {
     "图片提示（顺序与附加图片一致）："
   ];
   for (const [index, request] of requests.entries()) {
+    let gifHint = "";
+    if (request.gifInfo?.animated) {
+      const durationSec = (Number(request.gifInfo.durationMs || 0) / 1000).toFixed(1);
+      gifHint = request.gifInfo.extracted
+        ? `（GIF 动图，共 ${request.gifInfo.frameCount} 帧 / ${durationSec} 秒；已提前拆图并按 ${request.gifInfo.layout || "顺序"} 时间顺序拼接 ${request.gifInfo.sampledFrames?.length || 0} 张关键帧）`
+        : `（GIF 动图，共 ${request.gifInfo.frameCount} 帧 / ${durationSec} 秒；当前仅附首帧预览）`;
+    }
     lines.push(
-      `图片 ${index + 1}${request.qqSummary ? `；QQ 摘要：${clean(request.qqSummary)}` : ""}${request.sourceText ? `；原消息文字：${clean(request.sourceText)}` : ""}`
+      `图片 ${index + 1}${gifHint}${request.qqSummary ? `；QQ 摘要：${clean(request.qqSummary)}` : ""}${request.sourceText ? `；原消息文字：${clean(request.sourceText)}` : ""}`
     );
   }
   return lines.join("\n");

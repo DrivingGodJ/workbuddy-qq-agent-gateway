@@ -112,6 +112,18 @@ const allTools = [
     inputSchema: { type: "object", properties: { url: { type: "string", description: "读取结果中真实出现的 HTTP/HTTPS 链接" } }, required: ["url"], additionalProperties: false }
   },
   {
+    name: "read_gif_frames",
+    description: "深入拆看本轮已读消息中 GIF 动图的更多细节。普通聊天默认已为动图自动附带最多 9 帧的顺序分镜图；当你想看更高清的单帧画面（mode=\"frames\"）、放大局部时段（start_ratio/end_ratio）或回退仅附首帧时可按需调用。只读当前轮本地缓存。",
+    inputSchema: { type: "object", properties: {
+      message_id: { type: "string", description: "read_messages 返回的本轮已读消息 ID" },
+      image_index: { type: "integer", minimum: 1, maximum: 20, description: "该消息中第几张图片（从 1 开始），默认 1" },
+      max_frames: { type: "integer", minimum: 2, maximum: 9, description: "提取关键帧数量（2–9；sheet 模式默认 9，frames 模式默认 6）" },
+      mode: { type: "string", enum: ["sheet", "frames"], description: "sheet 返回单张按时间拼好的关键帧分镜图（默认）；frames 返回多张高清单独关键帧" },
+      start_ratio: { type: "number", minimum: 0, maximum: 0.95, description: "起始时间占比 0–0.95，默认 0（可用于局部放大）" },
+      end_ratio: { type: "number", minimum: 0.05, maximum: 1, description: "结束时间占比 0.05–1，默认 1" }
+    }, required: ["message_id"], additionalProperties: false }
+  },
+  {
     name: "wait_for_messages",
     description: "与 read_messages 共用未读增量：若已有未读，立即按原顺序返回，包括你已发送的 SELF 消息，不进入等待；只有没有未读时才等新消息，单次最多 120 秒（两分钟），收到即返回。读取后标记已读，下次不重复；pending 不清理。SELF 仅供定位发言时间，不要回复自己。先调用 read_messages。",
     inputSchema: { type: "object", properties: { seconds: { type: "integer", minimum: 1, maximum: 120, description: "本次最多等待多少秒" } }, required: ["seconds"], additionalProperties: false }
@@ -241,7 +253,7 @@ const allTools = [
   }
 ];
 const tools = process.env.WORKBUDDY_QQ_MCP_SOURCE_ONLY === "1"
-  ? allTools.filter((tool) => ["read_source_messages", "read_forward_messages", "read_link"].includes(tool.name))
+  ? allTools.filter((tool) => ["read_source_messages", "read_forward_messages", "read_link", "read_gif_frames"].includes(tool.name))
   : allTools;
 
 const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });

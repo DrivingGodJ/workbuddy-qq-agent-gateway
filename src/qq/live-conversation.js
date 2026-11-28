@@ -265,7 +265,7 @@ export function createLiveConversationTools({
       return answer("旧版动态发布提议工具已停用。需要发布时用 post_qzone；不想发布可直接结束轮次。", true);
     }
     if (MESSAGE_READER_TOOLS.has(name)) {
-      if (!context.readCalled) return answer("请先读取当前会话的消息，再展开转发或打开链接。", true);
+      if (!context.readCalled) return answer("请先读取当前会话的消息，再展开转发、打开链接或查看动图。", true);
       return messageReader.callTool(name, args, { shouldStop: () => active?.cancelRequested || !canRun() });
     }
     if (name === "end_conversation") {

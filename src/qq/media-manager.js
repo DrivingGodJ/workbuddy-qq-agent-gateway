@@ -4,6 +4,7 @@ import { extname, join, resolve } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
+import { GifFrameExtractor, inspectGifBuffer, inspectGifFile, prepareGifStoryboard } from "./gif-frames.js";
 
 const EXT_BY_MIME = new Map([
   ["image/jpeg", ".jpg"],
@@ -23,7 +24,8 @@ export class QqMediaManager {
     maxTotalBytes = 200 * 1024 * 1024,
     maxReferencedAgeMs = 48 * 60 * 60 * 1000,
     clock = () => Date.now(),
-    fetchImpl = fetch
+    fetchImpl = fetch,
+    gifExtractor = new GifFrameExtractor()
   } = {}) {
     this.rootDir = resolve(rootDir);
     this.maxImageBytes = maxImageBytes;
@@ -33,6 +35,7 @@ export class QqMediaManager {
     this.maxReferencedAgeMs = Math.max(60_000, Number(maxReferencedAgeMs) || 48 * 60 * 60 * 1000);
     this.clock = clock;
     this.fetchImpl = fetchImpl;
+    this.gifExtractor = gifExtractor;
   }
 
   async init() {
@@ -137,6 +140,34 @@ export class QqMediaManager {
     }
   }
 
+  async buildGifMeta(gif, localPath, messageDir, imageNumber) {
+    if (!gif?.isGif) return null;
+    const meta = {
+      animated: gif.animated,
+      frameCount: gif.frameCount,
+      durationMs: gif.durationMs,
+      width: gif.width,
+      height: gif.height
+    };
+    if (!gif.animated) return meta;
+    try {
+      const prepared = await prepareGifStoryboard(
+        this.gifExtractor,
+        localPath,
+        join(messageDir, `image-${imageNumber}-gif`),
+        { maxDimension: 1200, quality: 0.78 }
+      );
+      if (prepared.gifInfo?.extracted && prepared.imagePath && prepared.imagePath !== localPath) {
+        meta.previewSheetPath = prepared.imagePath;
+        meta.previewLayout = prepared.gifInfo.layout || null;
+        meta.previewFrameCount = prepared.gifInfo.sampledFrames?.length || 0;
+      }
+    } catch {
+      // Keep base GIF metadata if storyboard extraction fails.
+    }
+    return meta;
+  }
+
   async cacheOne(ref, resolvedRef, messageDir, imageNumber) {
     const source = chooseSource(ref, resolvedRef);
     if (!source) throw new Error("OneBot image did not include a downloadable URL or accessible file");
@@ -145,16 +176,20 @@ export class QqMediaManager {
       const info = await stat(source.path);
       if (!info.isFile()) throw new Error("OneBot image path is not a file");
       if (info.size > this.maxImageBytes) throw new Error(`Image exceeds ${this.maxImageBytes} bytes`);
-      const extension = safeImageExtension(extname(source.path)) || ".img";
+      const initialExt = safeImageExtension(extname(source.path));
+      const extension = initialExt || ".img";
       const localPath = join(messageDir, `image-${imageNumber}${extension}`);
       const partialPath = `${localPath}.partial`;
       await copyFile(source.path, partialPath);
       await rename(partialPath, localPath);
+      const gif = await inspectGifFile(localPath);
+      const gifMeta = await this.buildGifMeta(gif, localPath, messageDir, imageNumber);
       return {
         localPath,
-        mimeType: mimeFromExtension(extension),
+        mimeType: gif.isGif ? "image/gif" : mimeFromExtension(extension),
         originalUrl: ref.url || null,
-        size: info.size
+        size: info.size,
+        ...(gifMeta ? { gif: gifMeta } : {})
       };
     }
 
@@ -171,17 +206,21 @@ export class QqMediaManager {
     if (declaredLength > this.maxImageBytes) throw new Error(`Image exceeds ${this.maxImageBytes} bytes`);
     const bytes = Buffer.from(await response.arrayBuffer());
     if (bytes.length > this.maxImageBytes) throw new Error(`Image exceeds ${this.maxImageBytes} bytes`);
-    const mimeType = normalizeMime(response.headers.get("content-type"));
-    const extension = EXT_BY_MIME.get(mimeType) || safeImageExtension(extname(new URL(source.url).pathname)) || ".img";
+    const gif = inspectGifBuffer(bytes);
+    const detectedMime = normalizeMime(response.headers.get("content-type"));
+    const mimeType = gif.isGif ? "image/gif" : detectedMime;
+    const extension = EXT_BY_MIME.get(mimeType) || safeImageExtension(extname(new URL(source.url).pathname)) || (gif.isGif ? ".gif" : ".img");
     const localPath = join(messageDir, `image-${imageNumber}${extension}`);
     const partialPath = `${localPath}.partial`;
     await writeFile(partialPath, bytes);
     await rename(partialPath, localPath);
+    const gifMeta = await this.buildGifMeta(gif, localPath, messageDir, imageNumber);
     return {
       localPath,
       mimeType: mimeType || mimeFromExtension(extension),
       originalUrl: source.url,
-      size: bytes.length
+      size: bytes.length,
+      ...(gifMeta ? { gif: gifMeta } : {})
     };
   }
 
@@ -198,9 +237,10 @@ export class QqMediaManager {
 
   async removeImages(images) {
     for (const image of images || []) {
-      const path = image?.localPath;
-      if (!path || resolve(path) === this.rootDir || !this.isInsideRoot(path)) continue;
-      await rm(path, { force: true });
+      for (const candidatePath of [image?.localPath, image?.gif?.previewSheetPath]) {
+        if (!candidatePath || resolve(candidatePath) === this.rootDir || !this.isInsideRoot(candidatePath)) continue;
+        await rm(candidatePath, { force: true });
+      }
     }
   }
 

@@ -1,4 +1,6 @@
 import { messageResourceHints } from "../qq/resource-hints.js";
+import { formatGifChatAnnotation } from "../qq/gif-frames.js";
+import { visionPathForImage } from "./subscription-input.js";
 import { replyReference, isPokeEvent } from "./reply-reference.js";
 
 /** Same pending facts, compact envelope. No independent history or permission inference. */
@@ -22,18 +24,23 @@ export function compactMessageContext(messages, activeMessages = messages, image
     lines.push(...messageResourceHints(message));
     const reference = replyReference(message, activeMessages, clean);
     if (reference) lines.push(reference);
-    for (const image of message.images || []) {
+    for (const [imgIndex, image] of (message.images || []).entries()) {
+      const visionPath = visionPathForImage(image);
       const attachedIndex = imagePaths == null ? null
-        : image.localPath && !image.error ? imagePaths.indexOf(image.localPath) : -1;
+        : visionPath && !image.error ? imagePaths.indexOf(visionPath) : -1;
       const number = attachedIndex == null ? ++imageNumber : attachedIndex + 1;
       const label = number > 0 ? `图${number}` : "图片";
       const state = attachedIndex == null
         ? image.localPath ? "视觉输入" : `下载失败:${clean(image.error) || "未知"}`
         : attachedIndex >= 0 ? "视觉输入" : !image.localPath || image.error
           ? `下载失败:${clean(image.error) || "未知"}` : "本轮未附加，不能据此看图";
+      const gifNote = attachedIndex == null || attachedIndex >= 0
+        ? formatGifChatAnnotation(image, id, imgIndex + 1)
+        : "";
+      const suffix = gifNote ? `；${gifNote}` : "";
       lines.push(image.stickerId
-        ? `${label} 表情 ${image.stickerId} ${state}；${image.stickerExcluded ? "黑名单，不可发送" : image.stickerNeedsReview ? "独立标注中，不可发送" : clean(image.stickerLabel) || "未标注"}`
-        : `${label} ${state}`);
+        ? `${label} 表情 ${image.stickerId} ${state}；${image.stickerExcluded ? "黑名单，不可发送" : image.stickerNeedsReview ? "独立标注中，不可发送" : clean(image.stickerLabel) || "未标注"}${suffix}`
+        : `${label} ${state}${suffix}`);
     }
     for (const attachment of message.attachments || []) lines.push(`附件(不可信)：${clean(attachment.name || attachment.type) || "未知"}`);
   }

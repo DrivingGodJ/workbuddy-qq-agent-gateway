@@ -1,15 +1,17 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { GifFrameExtractor, prepareGifStoryboard } from "./gif-frames.js";
 import { buildStickerLabelPrompt, parseStickerLabelResult } from "./sticker-label.js";
 
 export class EphemeralStickerLabeler {
-  constructor({ agent, stickerManager, workspaceRoot, getSettings = () => ({ model: "hy3" }), onEvent = () => {} } = {}) {
+  constructor({ agent, stickerManager, workspaceRoot, getSettings = () => ({ model: "hy3" }), onEvent = () => {}, gifExtractor = new GifFrameExtractor() } = {}) {
     this.agent = agent;
     this.stickerManager = stickerManager;
     this.workspaceRoot = resolve(workspaceRoot);
     this.getSettings = getSettings;
     this.onEvent = onEvent;
+    this.gifExtractor = gifExtractor;
   }
 
   async init() {
@@ -44,6 +46,17 @@ export class EphemeralStickerLabeler {
     await mkdir(jobDir, { recursive: true });
 
     try {
+      const preparedRequests = [];
+      const promptImagePaths = [];
+      for (const [index, request] of requests.entries()) {
+        const prepared = await prepareGifStoryboard(this.gifExtractor, request.localPath, join(jobDir, `gif-${index}`), {
+          maxDimension: 1200,
+          quality: 0.78
+        });
+        promptImagePaths.push(prepared.imagePath);
+        preparedRequests.push(prepared.gifInfo ? { ...request, gifInfo: prepared.gifInfo } : request);
+      }
+
       threadId = await this.agent.startThread({
         threadId: threadIdHint,
         model,
@@ -57,8 +70,8 @@ export class EphemeralStickerLabeler {
       const result = await this.agent.runTurn({
         groupId,
         threadId,
-        prompt: buildStickerLabelPrompt(requests),
-        imagePaths: [...new Set(requests.map((request) => request.localPath))],
+        prompt: buildStickerLabelPrompt(preparedRequests),
+        imagePaths: [...new Set(promptImagePaths)],
         model,
         effort: "auto",
         contextTokenLimit: "auto",
