@@ -1,5 +1,6 @@
 import { getAgentName, trustForSender } from "../security/policy.js";
 import { extractUrls } from "./link-reader.js";
+import { formatQqFaceSegment } from "./qq-faces.js";
 
 // QQNT PicSubType: 1=custom, 2=hot, 4=smart recommendation, 7=related recommendation.
 // Types 0/3/5/6 are normal pictures, charts, space pictures, or unknown media.
@@ -103,6 +104,22 @@ export function extractMentions(segments, selfId = "") {
 export function renderOneBotMessageText(segments, { selfId = "", mentionNames = {} } = {}) {
   return (segments || []).map((segment) => {
     if (segment?.type === "text") return String(segment.data?.text || "");
+    if (segment?.type === "face") return formatQqFaceSegment(segment.data);
+    if (segment?.type === "mface") {
+      const label = String(segment.data?.summary || segment.data?.text || segment.data?.name || "")
+        .replace(/^\[(.*)\]$/u, "$1")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 40);
+      return label && label !== "表情" ? `[QQ大表情:${label}]` : "[QQ大表情]";
+    }
+    if (segment?.type === "dice") {
+      return formatQqFaceSegment({ id: 358, resultId: segment.data?.id ?? segment.data?.result });
+    }
+    if (segment?.type === "rps") {
+      return formatQqFaceSegment({ id: 359, resultId: segment.data?.id ?? segment.data?.result });
+    }
+    if (segment?.type === "poke") return "[QQ戳一戳表情]";
     if (segment?.type === "forward") return "[合并转发]";
     if (segment?.type === "json") {
       const card = parseCard(segment);
@@ -124,13 +141,13 @@ export function renderOneBotMessageText(segments, { selfId = "", mentionNames = 
 }
 
 export function extractImageRefs(segments) {
-  return (segments || [])
-    .filter((segment) => segment?.type === "image")
-    .map((segment, index) => {
+  const refs = [];
+  for (const segment of segments || []) {
+    if (segment?.type === "image") {
       const subType = Number(segment.data?.sub_type ?? segment.data?.subType ?? 0);
       const emojiId = String(segment.data?.emoji_id || "");
-      return {
-        index,
+      refs.push({
+        index: refs.length,
         file: String(segment.data?.file || ""),
         url: String(segment.data?.url || segment.data?.src || ""),
         summary: String(segment.data?.summary || ""),
@@ -139,8 +156,31 @@ export function extractImageRefs(segments) {
         emojiPackageId: Number(segment.data?.emoji_package_id ?? segment.data?.tab_id ?? 0),
         emojiKey: String(segment.data?.key || ""),
         isSticker: Boolean(emojiId) || QQ_STICKER_IMAGE_SUBTYPES.has(subType)
-      };
-    });
+      });
+      continue;
+    }
+    if (segment?.type === "mface") {
+      const emojiId = String(segment.data?.emoji_id || "").trim();
+      const rawUrl = String(segment.data?.url || segment.data?.src || "").trim();
+      const resolvedUrl = rawUrl || (/^[a-f0-9]{32}$/iu.test(emojiId)
+        ? `https://gxh.vip.qq.com/club/item/parcel/item/${emojiId.slice(0, 2)}/${emojiId}/raw300.gif`
+        : "");
+      const file = String(segment.data?.file || "").trim();
+      if (!resolvedUrl && !file) continue;
+      refs.push({
+        index: refs.length,
+        file: file || (emojiId ? `${emojiId}.gif` : ""),
+        url: resolvedUrl,
+        summary: String(segment.data?.summary || segment.data?.text || segment.data?.name || "[QQ大表情]"),
+        subType: 0,
+        emojiId,
+        emojiPackageId: Number(segment.data?.emoji_package_id ?? segment.data?.tab_id ?? 0),
+        emojiKey: String(segment.data?.key || ""),
+        isSticker: true
+      });
+    }
+  }
+  return refs;
 }
 
 export function formatLocalTime(date) {
@@ -237,6 +277,11 @@ function normalizeSenderRole(value) {
 function describeNonTextSegments(segments) {
   const labels = [];
   if (segments.some((segment) => segment?.type === "image")) labels.push("[图片]");
+  if (segments.some((segment) => segment?.type === "face")) labels.push("[QQ表情]");
+  if (segments.some((segment) => segment?.type === "mface")) labels.push("[QQ大表情]");
+  if (segments.some((segment) => segment?.type === "dice")) labels.push("[QQ骰子]");
+  if (segments.some((segment) => segment?.type === "rps")) labels.push("[QQ猜拳]");
+  if (segments.some((segment) => segment?.type === "poke")) labels.push("[QQ戳一戳表情]");
   if (segments.some((segment) => ["record", "audio"].includes(segment?.type))) labels.push("[语音]");
   if (segments.some((segment) => segment?.type === "video")) labels.push("[视频]");
   if (segments.some((segment) => segment?.type === "file")) labels.push("[文件]");
@@ -255,7 +300,11 @@ function mentionNameFromSegment(segment) {
 }
 
 function stripCqCodes(value) {
-  return value.replace(/\[CQ:[^\]]+\]/g, " ").replace(/\s+/g, " ").trim();
+  return value
+    .replace(/\[CQ:face,[^\]]*?id=(\d+)[^\]]*\]/gi, (_match, id) => formatQqFaceSegment({ id }))
+    .replace(/\[CQ:[^\]]+\]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 function asId(value) {
