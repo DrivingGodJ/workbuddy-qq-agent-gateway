@@ -91,13 +91,13 @@ export class QqMessageReader {
         });
         if (shouldStop()) return reply("本轮已停止，读取结果未提交。", true);
 
-        if (!extracted.isGif) {
+        if (!extracted.isGif && !extracted.isApng) {
           const response = reply({
             messageId,
             imageIndex,
             isGif: false,
             animated: false,
-            note: "这不是 GIF 文件（普通静态图片），首帧即完整画面，无需拆帧。"
+            note: "这不是动图文件（普通静态图片），首帧即完整画面，无需拆帧。"
           });
           return response;
         }

@@ -105,3 +105,16 @@ export function formatQqFaceSegment(data = {}) {
   if (numericId != null) return `[${prefix} #${numericId}${suffix}]`;
   return `[${prefix}${suffix}]`;
 }
+
+export function shouldAttachQqFaceVisual(data = {}) {
+  const rawId = data?.id ?? data?.face_id ?? data?.faceId;
+  const idText = rawId == null ? "" : String(rawId).trim();
+  if (!/^\d{1,5}$/.test(idText)) return false;
+  const numericId = Number(idText);
+  if (!Number.isInteger(numericId) || numericId < 0) return false;
+  const entry = lookupQqFace(numericId);
+  if (!entry) return true;
+  if (entry.isSuper) return true;
+  if (Number(data?.raw?.faceType) === 3) return true;
+  return false;
+}

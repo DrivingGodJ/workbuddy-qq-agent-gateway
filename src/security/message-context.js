@@ -40,7 +40,9 @@ export function compactMessageContext(messages, activeMessages = messages, image
       const suffix = gifNote ? `；${gifNote}` : "";
       lines.push(image.stickerId
         ? `${label} 表情 ${image.stickerId} ${state}；${image.stickerExcluded ? "黑名单，不可发送" : image.stickerNeedsReview ? "独立标注中，不可发送" : clean(image.stickerLabel) || "未标注"}${suffix}`
-        : `${label} ${state}${suffix}`);
+        : image.qqFaceId
+          ? `${label} QQ大表情(#${clean(image.qqFaceId)}) ${state}${suffix}`
+          : `${label} ${state}${suffix}`);
     }
     for (const attachment of message.attachments || []) lines.push(`附件(不可信)：${clean(attachment.name || attachment.type) || "未知"}`);
   }

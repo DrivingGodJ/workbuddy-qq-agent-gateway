@@ -25,7 +25,8 @@ export class QqMediaManager {
     maxReferencedAgeMs = 48 * 60 * 60 * 1000,
     clock = () => Date.now(),
     fetchImpl = fetch,
-    gifExtractor = new GifFrameExtractor()
+    gifExtractor = new GifFrameExtractor(),
+    faceAssetResolver = null
   } = {}) {
     this.rootDir = resolve(rootDir);
     this.maxImageBytes = maxImageBytes;
@@ -36,6 +37,7 @@ export class QqMediaManager {
     this.clock = clock;
     this.fetchImpl = fetchImpl;
     this.gifExtractor = gifExtractor;
+    this.faceAssetResolver = faceAssetResolver;
   }
 
   async init() {
@@ -46,12 +48,40 @@ export class QqMediaManager {
     const refs = Array.isArray(message.imageRefs) ? message.imageRefs : [];
     if (refs.length === 0) return [];
     const messageDir = this.messageDir(message.groupId, message.messageId);
-    await mkdir(messageDir, { recursive: true });
+    let dirReady = false;
+    const ensureMessageDir = async () => {
+      if (!dirReady) {
+        await mkdir(messageDir, { recursive: true });
+        dirReady = true;
+      }
+    };
     const images = [];
 
     for (let index = 0; index < refs.length; index += 1) {
       const ref = refs[index];
+      if (ref?.kind === "qq_face") {
+        if (!this.faceAssetResolver) continue;
+        try {
+          const asset = await this.faceAssetResolver.resolveFaceAsset(ref.faceId);
+          if (!asset?.localPath) continue;
+          images.push({
+            ...asset,
+            qqFaceId: String(ref.faceId),
+            summary: ref.summary || null,
+            context: ref.context || null,
+            subType: 0,
+            emojiId: null,
+            emojiPackageId: 0,
+            emojiKey: "",
+            isSticker: false
+          });
+        } catch {
+          // Big emoji visual lookup is best-effort; preserve text token silently.
+        }
+        continue;
+      }
       try {
+        await ensureMessageDir();
         const resolvedRef = resolveImageRef ? await resolveImageRef(ref).catch(() => null) : null;
         images.push({
           ...(await this.cacheOne(ref, resolvedRef, messageDir, index + 1)),

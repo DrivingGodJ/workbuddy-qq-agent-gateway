@@ -200,6 +200,9 @@ export function buildTurnPrompt(messages, {
         if (image.stickerNeedsReview) {
           lines.push("    该表情正由网关的独立临时识别会话处理；不要在当前长期会话中生成标注元数据，也不要把它当作已收藏表情发送。");
         }
+      } else if (image.qqFaceId) {
+        const state = image.localPath ? "已作为真实图像输入附加" : "尚未获取到图像";
+        lines.push(`  - QQ 大表情 ${imageNumber}（编号 #${cleanInline(image.qqFaceId)}，${state}${gifSuffix}）`);
       } else {
         const state = image.localPath ? "已作为真实图像输入附加" : `下载失败：${cleanInline(image.error) || "未知错误"}`;
         lines.push(`  - 图片 ${imageNumber}（${cleanInline(image.mimeType) || "未知类型"}，${Number(image.size || 0)} bytes，${state}${gifSuffix}）`);

@@ -1,6 +1,6 @@
 import { getAgentName, trustForSender } from "../security/policy.js";
 import { extractUrls } from "./link-reader.js";
-import { formatQqFaceSegment } from "./qq-faces.js";
+import { formatQqFaceSegment, shouldAttachQqFaceVisual } from "./qq-faces.js";
 
 // QQNT PicSubType: 1=custom, 2=hot, 4=smart recommendation, 7=related recommendation.
 // Types 0/3/5/6 are normal pictures, charts, space pictures, or unknown media.
@@ -142,6 +142,8 @@ export function renderOneBotMessageText(segments, { selfId = "", mentionNames = 
 
 export function extractImageRefs(segments) {
   const refs = [];
+  const seenFaces = new Set();
+  let faceVisualCount = 0;
   for (const segment of segments || []) {
     if (segment?.type === "image") {
       const subType = Number(segment.data?.sub_type ?? segment.data?.subType ?? 0);
@@ -177,6 +179,27 @@ export function extractImageRefs(segments) {
         emojiPackageId: Number(segment.data?.emoji_package_id ?? segment.data?.tab_id ?? 0),
         emojiKey: String(segment.data?.key || ""),
         isSticker: true
+      });
+      continue;
+    }
+    if (segment?.type === "face" && shouldAttachQqFaceVisual(segment.data)) {
+      const rawId = segment.data?.id ?? segment.data?.face_id ?? segment.data?.faceId;
+      const faceId = String(rawId).trim();
+      if (seenFaces.has(faceId) || faceVisualCount >= 3) continue;
+      seenFaces.add(faceId);
+      faceVisualCount += 1;
+      refs.push({
+        index: refs.length,
+        kind: "qq_face",
+        faceId,
+        file: "",
+        url: "",
+        summary: formatQqFaceSegment(segment.data),
+        subType: 0,
+        emojiId: "",
+        emojiPackageId: 0,
+        emojiKey: "",
+        isSticker: false
       });
     }
   }

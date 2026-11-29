@@ -15,6 +15,7 @@ import { toPublicGroupState } from "./groups/group-state.js";
 import { TriggerManager } from "./groups/trigger-manager.js";
 import { QqFileManager } from "./qq/file-manager.js";
 import { QqMediaManager } from "./qq/media-manager.js";
+import { QqFaceAssetResolver } from "./qq/qq-face-assets.js";
 import { QqStickerStore } from "./qq/sticker-store.js";
 import { EphemeralStickerLabeler } from "./qq/sticker-labeler.js";
 import { AgentTaskGate } from "./qq/agent-task-gate.js";
@@ -247,12 +248,20 @@ fileStagingInitTimer.unref();
 const defaultMediaTtlMs = settings.qq?.media?.orphanTtlDays != null
   ? Number(settings.qq.media.orphanTtlDays) * 24 * 60 * 60 * 1000
   : Number(process.env.WORKBUDDY_QQ_MEDIA_TTL_HOURS || 24) * 60 * 60 * 1000;
+const faceAssetResolver = new QqFaceAssetResolver({
+  cacheDir: join(dataDir, "qq-face-cache"),
+  dockerPath: process.env.WORKBUDDY_QQ_DOCKER_PATH || "/opt/homebrew/bin/docker",
+  dockerContext: process.env.WORKBUDDY_QQ_DOCKER_CONTEXT || "colima-snowluma",
+  container: process.env.WORKBUDDY_QQ_SNOWLUMA_CONTAINER || "snowluma"
+});
+await faceAssetResolver.init();
 const mediaManager = new QqMediaManager({
   rootDir: mediaRoot,
   maxImageBytes: Number(process.env.WORKBUDDY_QQ_IMAGE_MAX_BYTES || settings.qq?.media?.maxImageBytes || 20 * 1024 * 1024),
   maxAttachmentBytes: Number(process.env.WORKBUDDY_QQ_ATTACHMENT_MAX_BYTES || settings.qq?.media?.maxAttachmentBytes || 1024 * 1024 * 1024),
   orphanTtlMs: Number(process.env.WORKBUDDY_QQ_MEDIA_TTL_MS || defaultMediaTtlMs),
-  maxTotalBytes: Number(process.env.WORKBUDDY_QQ_MEDIA_MAX_BYTES || settings.qq?.media?.maxTotalBytes || 200 * 1024 * 1024)
+  maxTotalBytes: Number(process.env.WORKBUDDY_QQ_MEDIA_MAX_BYTES || settings.qq?.media?.maxTotalBytes || 200 * 1024 * 1024),
+  faceAssetResolver
 });
 await mediaManager.init();
 const storageHygiene = new StorageHygieneManager({

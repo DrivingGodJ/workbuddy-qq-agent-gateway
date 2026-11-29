@@ -28,6 +28,65 @@ const NON_GIF_INFO = Object.freeze({
   height: 0
 });
 
+const NON_PNG_INFO = Object.freeze({
+  isPng: false,
+  isApng: false,
+  animated: false,
+  frameCount: 0,
+  durationMs: 0,
+  width: 0,
+  height: 0
+});
+
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+/** Pure-JS PNG/APNG header & frame scanner (works on all platforms). */
+export function inspectApngBuffer(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 33) return { ...NON_PNG_INFO };
+  if (!buffer.subarray(0, 8).equals(PNG_SIGNATURE)) return { ...NON_PNG_INFO };
+
+  let width = 0;
+  let height = 0;
+  let frameCount = 0;
+  let durationMs = 0;
+  let offset = 8;
+
+  while (offset + 12 <= buffer.length) {
+    const length = buffer.readUInt32BE(offset);
+    const type = buffer.toString("ascii", offset + 4, offset + 8);
+    const dataOffset = offset + 8;
+    const nextOffset = dataOffset + length + 4;
+    if (nextOffset > buffer.length) break;
+
+    if (type === "IHDR" && length >= 8) {
+      width = buffer.readUInt32BE(dataOffset);
+      height = buffer.readUInt32BE(dataOffset + 4);
+    } else if (type === "acTL" && length >= 4) {
+      frameCount = buffer.readUInt32BE(dataOffset);
+    } else if (type === "fcTL" && length >= 26) {
+      const delayNum = buffer.readUInt16BE(dataOffset + 20);
+      const delayDenRaw = buffer.readUInt16BE(dataOffset + 22);
+      const delayDen = delayDenRaw === 0 ? 100 : delayDenRaw;
+      const delayMs = delayNum === 0 ? 100 : Math.max(20, Math.round((delayNum / delayDen) * 1000));
+      durationMs += delayMs;
+    } else if (type === "IEND") {
+      break;
+    }
+    offset = nextOffset;
+  }
+
+  const isApng = frameCount > 1;
+  return {
+    isPng: true,
+    isApng,
+    animated: isApng,
+    frameCount: frameCount || 1,
+    durationMs: isApng ? (durationMs || frameCount * 100) : 0,
+    width,
+    height
+  };
+}
+
 /** Pure-JS GIF87a/GIF89a header & frame scanner (works on all platforms). */
 export function inspectGifBuffer(buffer) {
   if (!Buffer.isBuffer(buffer) || buffer.length < 14) return { ...NON_GIF_INFO };
@@ -99,6 +158,34 @@ export function inspectGifBuffer(buffer) {
   };
 }
 
+export function inspectAnimatedImageBuffer(buffer) {
+  const gif = inspectGifBuffer(buffer);
+  if (gif.isGif) return { ...gif, isApng: false, format: "gif" };
+  const apng = inspectApngBuffer(buffer);
+  if (apng.isApng) {
+    return {
+      isGif: false,
+      isApng: true,
+      format: "apng",
+      animated: true,
+      frameCount: apng.frameCount,
+      durationMs: apng.durationMs,
+      width: apng.width,
+      height: apng.height
+    };
+  }
+  return { ...NON_GIF_INFO, isApng: false, format: null };
+}
+
+export async function inspectAnimatedImageFile(filePath) {
+  try {
+    const buffer = await readFile(String(filePath || ""));
+    return inspectAnimatedImageBuffer(buffer);
+  } catch {
+    return { ...NON_GIF_INFO, isApng: false, format: null };
+  }
+}
+
 export async function inspectGifFile(filePath) {
   try {
     const buffer = await readFile(String(filePath || ""));
@@ -166,7 +253,7 @@ export class GifFrameExtractor {
   }
 
   inspect(filePath) {
-    return inspectGifFile(filePath);
+    return inspectAnimatedImageFile(filePath);
   }
 
   async extract(filePath, {
@@ -180,7 +267,7 @@ export class GifFrameExtractor {
     quality = 0.78
   } = {}) {
     const info = await this.inspect(filePath);
-    if (!info.isGif || !info.animated) {
+    if (!info.animated) {
       return { ...info, extracted: false, sheetPath: null, frames: [] };
     }
     if (this.platform !== "darwin" && this.execFileImpl === defaultExecFile) {
@@ -189,7 +276,7 @@ export class GifFrameExtractor {
         extracted: false,
         sheetPath: null,
         frames: [],
-        fallbackReason: "当前运行环境不支持 macOS 原生 GIF 拆帧"
+        fallbackReason: "当前运行环境不支持 macOS 原生动态图像拆帧"
       };
     }
     if (!outputDir) throw new Error("GifFrameExtractor.extract requires outputDir");
@@ -222,7 +309,9 @@ export class GifFrameExtractor {
     const parsed = JSON.parse(String(stdout || "{}").trim() || "{}");
     if (!parsed.animated) {
       return {
-        isGif: true,
+        isGif: Boolean(info.isGif),
+        isApng: Boolean(info.isApng),
+        format: info.format || null,
         animated: false,
         frameCount: parsed.frameCount ?? info.frameCount,
         durationMs: parsed.durationMs ?? info.durationMs,
@@ -236,15 +325,17 @@ export class GifFrameExtractor {
 
     const frames = Array.isArray(parsed.frames) ? parsed.frames : [];
     if (parsed.mode === "frames") {
-      if (!frames.length) throw new Error("GIF 拆帧未生成任何关键帧文件");
+      if (!frames.length) throw new Error("动态图拆帧未生成任何关键帧文件");
       for (const frame of frames) await access(frame.path, fsConstants.R_OK);
     } else {
-      if (!parsed.sheetPath) throw new Error("GIF 拆帧未生成分镜图");
+      if (!parsed.sheetPath) throw new Error("动态图拆帧未生成分镜图");
       await access(parsed.sheetPath, fsConstants.R_OK);
     }
 
     return {
-      isGif: true,
+      isGif: Boolean(info.isGif),
+      isApng: Boolean(info.isApng),
+      format: info.format || (info.isApng ? "apng" : "gif"),
       animated: true,
       extracted: true,
       frameCount: parsed.frameCount ?? info.frameCount,
@@ -323,9 +414,10 @@ export async function prepareGifStoryboard(gifExtractor, filePath, outputDir, {
   } catch {
     return { imagePath: filePath, gifInfo: null };
   }
-  if (!info?.isGif || !info.animated) {
+  if (!info?.animated) {
     return { imagePath: filePath, gifInfo: null };
   }
+  const format = info.format || (info.isApng ? "apng" : "gif");
   const chosenMaxFrames = maxFrames ?? defaultGifStoryboardFrames(info.frameCount);
   try {
     const extracted = await gifExtractor.extract(filePath, {
@@ -339,6 +431,7 @@ export async function prepareGifStoryboard(gifExtractor, filePath, outputDir, {
       return {
         imagePath: extracted.sheetPath,
         gifInfo: {
+          format,
           animated: true,
           extracted: true,
           frameCount: extracted.frameCount ?? info.frameCount,
@@ -349,11 +442,12 @@ export async function prepareGifStoryboard(gifExtractor, filePath, outputDir, {
       };
     }
   } catch {
-    // Fall back to original image when GIF frame extraction fails.
+    // Fall back to original image when frame extraction fails.
   }
   return {
     imagePath: filePath,
     gifInfo: {
+      format,
       animated: true,
       extracted: false,
       frameCount: info.frameCount,
@@ -367,12 +461,13 @@ export function formatGifChatAnnotation(image, messageId, imageIndex) {
   const idArg = JSON.stringify(String(messageId || ""));
   if (image.gif?.animated) {
     const durationSec = (Number(image.gif.durationMs || 0) / 1000).toFixed(1);
+    const kindLabel = image.gif.format === "apng" ? "动态APNG" : "GIF动图";
     if (image.gif.previewSheetPath) {
       const countText = image.gif.previewFrameCount ? `${image.gif.previewFrameCount}帧` : "关键帧";
       const layoutText = image.gif.previewLayout || "顺序";
-      return `GIF动图 ${image.gif.frameCount}帧/${durationSec}s，已默认拆出${countText}拼成分镜图（${layoutText}，左上→右下，非静态多格漫画）；如需看单帧高清或放大局部段落可调 read_gif_frames(message_id=${idArg}, image_index=${imageIndex})`;
+      return `${kindLabel} ${image.gif.frameCount}帧/${durationSec}s，已默认拆出${countText}拼成分镜图（${layoutText}，左上→右下，非静态多格漫画）；如需看单帧高清或放大局部段落可调 read_gif_frames(message_id=${idArg}, image_index=${imageIndex})`;
     }
-    return `GIF动图 ${image.gif.frameCount}帧/${durationSec}s，当前仅附首帧；如需看动作变化请调 read_gif_frames(message_id=${idArg}, image_index=${imageIndex})`;
+    return `${kindLabel} ${image.gif.frameCount}帧/${durationSec}s，当前仅附首帧；如需看动作变化请调 read_gif_frames(message_id=${idArg}, image_index=${imageIndex})`;
   }
   if (image.gif == null && (image.mimeType === "image/gif" || /\.gif$/iu.test(String(image.localPath)))) {
     return `GIF，默认仅附首帧；若为动图可调 read_gif_frames(message_id=${idArg}, image_index=${imageIndex})`;

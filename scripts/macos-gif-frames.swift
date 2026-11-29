@@ -42,12 +42,15 @@ func fail(_ message: String) -> Never {
 }
 
 func gifFrameDelayMs(source: CGImageSource, index: Int) -> Int {
-    guard let props = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any],
-          let gifProps = props[kCGImagePropertyGIFDictionary] as? [CFString: Any] else {
+    guard let props = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any] else {
         return 100
     }
-    let rawDelay = (gifProps[kCGImagePropertyGIFUnclampedDelayTime] as? Double)
-        ?? (gifProps[kCGImagePropertyGIFDelayTime] as? Double)
+    let gifProps = props[kCGImagePropertyGIFDictionary] as? [CFString: Any]
+    let pngProps = props[kCGImagePropertyPNGDictionary] as? [CFString: Any]
+    let rawDelay = (gifProps?[kCGImagePropertyGIFUnclampedDelayTime] as? Double)
+        ?? (gifProps?[kCGImagePropertyGIFDelayTime] as? Double)
+        ?? (pngProps?[kCGImagePropertyAPNGUnclampedDelayTime] as? Double)
+        ?? (pngProps?[kCGImagePropertyAPNGDelayTime] as? Double)
         ?? 0.1
     let normalized = rawDelay < 0.02 ? 0.1 : rawDelay
     return max(20, Int((normalized * 1000.0).rounded()))
