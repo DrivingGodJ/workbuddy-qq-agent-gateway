@@ -65,11 +65,20 @@ export function markNotifiedClaims(claims, inputContexts) {
   }
 }
 
+const IMAGE_ATTACHMENT_EXT_PATTERN = /\.(?:jpe?g|png|gif|webp|bmp|heic|heif|tiff?)$/i;
+
+export function isImageAttachment(attachment) {
+  if (!attachment || attachment.type !== "file" || !attachment.localPath || attachment.error) return false;
+  return IMAGE_ATTACHMENT_EXT_PATTERN.test(String(attachment.name || attachment.localPath));
+}
+
 export function visionPathForImage(image) {
   return image?.gif?.previewSheetPath || image?.localPath || null;
 }
 
 export function uniqueImagePaths(messages) {
-  return [...new Set((messages || []).flatMap((message) =>
-    (message.images || []).map((image) => visionPathForImage(image)).filter(Boolean)))];
+  return [...new Set((messages || []).flatMap((message) => [
+    ...(message.images || []).map((image) => visionPathForImage(image)),
+    ...(message.attachments || []).filter(isImageAttachment).map((attachment) => attachment.localPath)
+  ]).filter(Boolean))];
 }

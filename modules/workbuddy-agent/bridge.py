@@ -162,7 +162,7 @@ DEFAULT_EFFORT = "auto"
 # auto 表示不传 --effort，交给当前模型决定；保留历史别名档位的安全回退。
 EFFORT_ALIASES = {"ultra": "max", "none": None, "auto": None}
 
-READ_ONLY_TOOLS = ["Read", "WebFetch", "WebSearch", "Glob", "Grep"]
+READ_ONLY_TOOLS = ["Read", "ViewImage", "WebFetch", "WebSearch", "Glob", "Grep"]
 
 
 def full_access_roots() -> list[str]:
@@ -182,6 +182,80 @@ def full_access_roots() -> list[str]:
         if os.path.isdir(path) and path not in roots:
             roots.append(path)
     return roots
+
+
+def codebuddy_blob_roots() -> list[str]:
+    """Return directories where CodeBuddy CLI stores relayed prompt images."""
+    candidates = [os.path.join(os.path.expanduser("~"), ".codebuddy", "blobs")]
+    config_dir = str(os.environ.get("CODEBUDDY_CONFIG_DIR") or "").strip()
+    if config_dir:
+        candidates.append(os.path.join(config_dir, "blobs"))
+    roots: list[str] = []
+    for candidate in candidates:
+        path = os.path.realpath(os.path.abspath(os.path.expanduser(candidate)))
+        if path not in roots:
+            roots.append(path)
+    return roots
+
+
+def _is_path_within(target: str, root: str) -> bool:
+    try:
+        return os.path.commonpath([root, target]) == root
+    except ValueError:
+        return False
+
+
+def _extract_tool_input(name: str, raw_input: Any) -> Dict[str, Any]:
+    if name == "DeferExecuteTool" and isinstance(raw_input, dict):
+        for key in ("toolInput", "input", "arguments"):
+            nested = raw_input.get(key)
+            if isinstance(nested, dict):
+                return nested
+            if isinstance(nested, str):
+                try:
+                    parsed = json.loads(nested)
+                    if isinstance(parsed, dict):
+                        return parsed
+                except Exception:
+                    return {}
+        return {}
+    return raw_input if isinstance(raw_input, dict) else {}
+
+
+def _can_use_view_image(session: "Session", tool_input: Dict[str, Any]) -> bool:
+    """Allow ViewImage only against CodeBuddy prompt blobs or session-permitted roots."""
+    if not isinstance(tool_input, dict):
+        return False
+    path_keys = ("image_path", "file_path", "path", "imagePath")
+    present_keys = [key for key in path_keys if key in tool_input]
+    if not present_keys:
+        return False
+
+    allowed_roots = list(codebuddy_blob_roots())
+    if session.cwd:
+        allowed_roots.append(os.path.realpath(os.path.abspath(os.path.expanduser(session.cwd))))
+    if session.permission_mode == "bypassPermissions":
+        for root in full_access_roots():
+            if root not in allowed_roots:
+                allowed_roots.append(root)
+
+    for key in present_keys:
+        raw_path = tool_input.get(key)
+        if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
+            return False
+        expanded = os.path.expanduser(raw_path.strip())
+        if not os.path.isabs(expanded):
+            if not session.cwd:
+                return False
+            candidate = os.path.join(session.cwd, expanded)
+        else:
+            candidate = expanded
+        resolved = os.path.realpath(os.path.abspath(candidate))
+        if os.path.isdir(resolved):
+            return False
+        if not any(_is_path_within(resolved, root) for root in allowed_roots):
+            return False
+    return True
 
 
 def session_extra_args(session: "Session") -> Dict[str, str]:
@@ -754,6 +828,10 @@ class Bridge:
             requested = _input.get("toolName") if name == "DeferExecuteTool" else name
             if isinstance(requested, str) and requested.startswith("mcp__qq_gateway__"):
                 return PermissionResultAllow()
+            if requested == "ViewImage":
+                if _can_use_view_image(session, _extract_tool_input(name, _input)):
+                    return PermissionResultAllow()
+                return PermissionResultDeny(message="ViewImage path outside allowed roots")
             return PermissionResultDeny(message="No permission handler provided")
 
         async def post_compact_hook(input_data: Dict[str, Any], _tool_use_id: Optional[str], _context: Dict[str, Any]):

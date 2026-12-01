@@ -8,11 +8,13 @@ import { GifFrameExtractor, inspectGifBuffer, inspectGifFile, prepareGifStoryboa
 
 const EXT_BY_MIME = new Map([
   ["image/jpeg", ".jpg"],
+  ["image/jpg", ".jpg"],
   ["image/png", ".png"],
   ["image/gif", ".gif"],
   ["image/webp", ".webp"],
   ["image/bmp", ".bmp"],
-  ["image/heic", ".heic"]
+  ["image/heic", ".heic"],
+  ["image/heif", ".heif"]
 ]);
 
 export class QqMediaManager {

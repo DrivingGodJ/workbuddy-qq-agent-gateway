@@ -117,6 +117,102 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse((await hook({'tool_name': 'Bash'}, None, {}))['continue_'])
             self.assertEqual(len(events), 2)
 
+    async def test_view_image_permission_scope(self):
+        import codebuddy_agent_sdk
+        self.assertIn('ViewImage', BRIDGE.READ_ONLY_TOOLS)
+
+        with tempfile.TemporaryDirectory() as cwd_dir, \
+                tempfile.TemporaryDirectory() as outside_dir, \
+                tempfile.TemporaryDirectory() as extra_root, \
+                tempfile.TemporaryDirectory() as blob_cfg:
+            cwd_real = pathlib.Path(cwd_dir).resolve()
+            cwd_img = cwd_real / 'photo.jpg'
+            cwd_img.write_bytes(b'jpg')
+            cwd_sub_dir = cwd_real / 'subdir'
+            cwd_sub_dir.mkdir()
+
+            outside_img = pathlib.Path(outside_dir).resolve() / 'secret.png'
+            outside_img.write_bytes(b'png')
+            escaped_symlink = cwd_real / 'leak.jpg'
+            escaped_symlink.symlink_to(outside_img)
+
+            extra_img = pathlib.Path(extra_root).resolve() / 'nas.heic'
+            extra_img.write_bytes(b'heic')
+
+            blob_dir = pathlib.Path(blob_cfg).resolve() / 'blobs' / '03'
+            blob_dir.mkdir(parents=True)
+            blob_img = blob_dir / 'abc.jpg'
+            blob_img.write_bytes(b'blob')
+
+            bridge = BRIDGE.Bridge()
+
+            class Client:
+                connect = AsyncMock()
+
+            async def make_permission_cb(permission_mode):
+                session = BRIDGE.Session(
+                    f'offline-view-{permission_mode}',
+                    cwd_dir,
+                )
+                session.permission_mode = permission_mode
+                with patch.object(codebuddy_agent_sdk, 'CodeBuddySDKClient', return_value=Client()) as factory:
+                    await bridge._make_client(session)
+                return factory.call_args.kwargs['options'].can_use_tool
+
+            accept_edits_cb = await make_permission_cb('acceptEdits')
+            bypass_cb = await make_permission_cb('bypassPermissions')
+
+            with patch.dict(BRIDGE.os.environ, {'CODEBUDDY_CONFIG_DIR': blob_cfg}), \
+                    patch.object(BRIDGE, 'full_access_roots', return_value=[str(pathlib.Path(extra_root).resolve())]):
+                # Relayed prompt image blob inside CODEBUDDY_CONFIG_DIR/blobs
+                res = await accept_edits_cb('ViewImage', {'image_path': str(blob_img), 'query': 'describe'}, {})
+                self.assertIsInstance(res, codebuddy_agent_sdk.PermissionResultAllow)
+
+                # Deferred ViewImage call wrapping image_path inside toolInput
+                res = await accept_edits_cb(
+                    'DeferExecuteTool',
+                    {'toolName': 'ViewImage', 'toolInput': {'image_path': str(blob_img)}},
+                    {},
+                )
+                self.assertIsInstance(res, codebuddy_agent_sdk.PermissionResultAllow)
+
+                # Image inside session.cwd (absolute & relative)
+                res = await accept_edits_cb('ViewImage', {'image_path': str(cwd_img)}, {})
+                self.assertIsInstance(res, codebuddy_agent_sdk.PermissionResultAllow)
+                res = await accept_edits_cb('ViewImage', {'image_path': 'photo.jpg'}, {})
+                self.assertIsInstance(res, codebuddy_agent_sdk.PermissionResultAllow)
+
+                # Path traversal escaping blobs or session.cwd must be denied
+                traversal = str(blob_dir / '..' / '..' / '..' / 'secret.png')
+                res = await accept_edits_cb('ViewImage', {'image_path': traversal}, {})
+                self.assertIsInstance(res, codebuddy_agent_sdk.PermissionResultDeny)
+                self.assertEqual(res.message, 'ViewImage path outside allowed roots')
+
+                # Outside file, symlink escape, directory, and missing path must be denied
+                for bad_input in [
+                    {'image_path': str(outside_img)},
+                    {'image_path': str(escaped_symlink)},
+                    {'image_path': str(cwd_sub_dir)},
+                    {},
+                    {'image_path': ''},
+                ]:
+                    res = await accept_edits_cb('ViewImage', bad_input, {})
+                    self.assertIsInstance(res, codebuddy_agent_sdk.PermissionResultDeny)
+                    self.assertEqual(res.message, 'ViewImage path outside allowed roots')
+
+                # Extra root allowed only under bypassPermissions
+                res = await accept_edits_cb('ViewImage', {'image_path': str(extra_img)}, {})
+                self.assertIsInstance(res, codebuddy_agent_sdk.PermissionResultDeny)
+                res = await bypass_cb('ViewImage', {'image_path': str(extra_img)}, {})
+                self.assertIsInstance(res, codebuddy_agent_sdk.PermissionResultAllow)
+
+                # MCP gateway tools stay allowed; arbitrary built-in tools stay denied
+                res = await accept_edits_cb('mcp__qq_gateway__send_message', {'text': 'hi'}, {})
+                self.assertIsInstance(res, codebuddy_agent_sdk.PermissionResultAllow)
+                res = await accept_edits_cb('Bash', {'command': 'id'}, {})
+                self.assertIsInstance(res, codebuddy_agent_sdk.PermissionResultDeny)
+                self.assertEqual(res.message, 'No permission handler provided')
+
 
 if __name__ == '__main__':
     unittest.main()
