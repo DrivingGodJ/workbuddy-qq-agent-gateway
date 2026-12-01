@@ -141,6 +141,8 @@ public final class AppState {
     // Banners & notices
     public var statusBanner: String?
     public var errorBanner: String?
+    public var retryingTargetKeys: Set<String> = []
+    public var retryingSubscriptionIds: Set<String> = []
     public var shouldPromptOnboarding: Bool = false
     public var qqLoginPromptMode: QQLoginPromptMode?
     public var qqLoginPromptDismissed: Bool = false
@@ -525,6 +527,47 @@ public final class AppState {
             || target.qzoneActivity != nil
             || target.contextQueue?.active != nil
             || !(target.contextQueue?.queued?.isEmpty ?? true)
+    }
+
+    public func isRetryingConversation(_ target: ConversationTarget) -> Bool {
+        retryingTargetKeys.contains(target.id)
+    }
+
+    public func isRetryingSubscription(_ subscriptionId: String) -> Bool {
+        retryingSubscriptionIds.contains(subscriptionId)
+    }
+
+    public func retryConversation(_ target: ConversationTarget) async {
+        let key = target.id
+        guard !retryingTargetKeys.contains(key) else { return }
+        retryingTargetKeys.insert(key)
+        errorBanner = nil
+        defer { retryingTargetKeys.remove(key) }
+        do {
+            try await apiClient.performTargetAction(
+                targetType: target.targetType,
+                targetId: target.targetId,
+                action: "retry"
+            )
+            statusBanner = "已提交「\(target.resolvedTitle)」的重试请求，正在重新处理…"
+            await refreshNow()
+        } catch {
+            errorBanner = "重试失败：\(error.localizedDescription)"
+        }
+    }
+
+    public func retrySubscription(_ sub: SubscriptionItem) async {
+        guard !retryingSubscriptionIds.contains(sub.id) else { return }
+        retryingSubscriptionIds.insert(sub.id)
+        errorBanner = nil
+        defer { retryingSubscriptionIds.remove(sub.id) }
+        do {
+            try await apiClient.retrySubscription(id: sub.id)
+            statusBanner = "已提交消息订阅「\(sub.resolvedSourceName)」的重试请求…"
+            await refreshNow()
+        } catch {
+            errorBanner = "重试订阅失败：\(error.localizedDescription)"
+        }
     }
 
     public func toggleReplyEnabled(_ enabled: Bool, target explicitTarget: ConversationTarget? = nil) async {

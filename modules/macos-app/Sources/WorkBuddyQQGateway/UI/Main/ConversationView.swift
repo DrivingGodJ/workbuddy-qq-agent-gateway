@@ -16,6 +16,22 @@ struct ConversationView: View {
         target.activeReply?.running == true || target.busy == true
     }
 
+    private var shouldShowErrorUI: Bool {
+        target.hasAnyConversationError && target.activeReply?.running != true
+    }
+
+    private var isRetryingTarget: Bool {
+        appState.isRetryingConversation(target)
+    }
+
+    private var isAnySubscriptionRetrying: Bool {
+        target.failedSubscriptions.contains { appState.isRetryingSubscription($0.id) }
+    }
+
+    private var isRetryDisabled: Bool {
+        appState.isTargetBusy(target) || isRetryingTarget || isAnySubscriptionRetrying
+    }
+
     private var activityDescription: String {
         if let active = target.activeReply {
             if active.waiting == true {
@@ -42,6 +58,14 @@ struct ConversationView: View {
         if let trigger = target.pendingTrigger?.reason {
             return "待触发（\(trigger)）"
         }
+        if target.hasSubscriptionErrors {
+            return target.failedSubscriptions.count == 1
+                ? "消息订阅执行失败（可重试）"
+                : "\(target.failedSubscriptions.count) 个消息订阅执行失败（可重试）"
+        }
+        if target.hasAnyConversationError {
+            return "消息处理出错（可重试）"
+        }
         if (target.pendingCount ?? 0) > 0 {
             return "有 \(target.pendingCount ?? 0) 条消息等待处理"
         }
@@ -62,14 +86,14 @@ struct ConversationView: View {
                                 LastCompletedReplyCard(agentName: appState.agentName, reply: lastReply)
                             }
 
-                            if timelineMessages.isEmpty && target.activeReply?.running != true {
+                            if timelineMessages.isEmpty && target.activeReply?.running != true && !shouldShowErrorUI {
                                 ContentUnavailableView(
                                     "当前暂无待处理消息",
                                     systemImage: "tray",
                                     description: Text("新到达的 QQ 消息会实时显示在此处；可在下方以 OWNER 身份直接发送指令。")
                                 )
                                 .padding(.top, 40)
-                            } else {
+                            } else if !timelineMessages.isEmpty {
                                 ForEach(timelineMessages) { msg in
                                     MessageBubbleCard(message: msg, agentName: appState.agentName)
                                         .id(msg.id)
@@ -80,6 +104,16 @@ struct ConversationView: View {
                                (active.running == true || active.uploading == true || !(active.text ?? "").isEmpty) {
                                 ActiveReplyCard(agentName: appState.agentName, active: active, statusText: activityDescription)
                                     .id("active-reply-anchor")
+                            }
+
+                            if shouldShowErrorUI {
+                                ConversationFailureCard(
+                                    target: target,
+                                    appState: appState,
+                                    isRetryingTarget: isRetryingTarget,
+                                    isRetryDisabled: isRetryDisabled
+                                )
+                                .id("conversation-failure-card")
                             }
 
                             Color.clear
@@ -108,6 +142,11 @@ struct ConversationView: View {
                             proxy.scrollTo("bottom-anchor", anchor: .bottom)
                         }
                     }
+                    .onChange(of: shouldShowErrorUI) { _, isVisible in
+                        if isVisible && autoScrollPinned {
+                            withAnimation { proxy.scrollTo("bottom-anchor", anchor: .bottom) }
+                        }
+                    }
                     .overlay(alignment: .bottomTrailing) {
                         if showJumpToLatest {
                             Button {
@@ -131,10 +170,16 @@ struct ConversationView: View {
                 }
             }
 
-            if let err = target.lastError ?? target.resumeError {
-                ErrorBannerView(message: err)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
+            if shouldShowErrorUI {
+                ConversationErrorRetryBanner(
+                    target: target,
+                    isRetrying: isRetryingTarget,
+                    isRetryDisabled: isRetryDisabled
+                ) {
+                    Task { await appState.retryConversation(target) }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
             }
 
             Divider()
@@ -162,10 +207,14 @@ struct ConversationView: View {
                 HStack(spacing: 8) {
                     if isRunning {
                         ProgressView().controlSize(.mini)
+                    } else if shouldShowErrorUI {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.red)
                     }
                     Text(activityDescription)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(shouldShowErrorUI ? .red : .secondary)
                 }
             }
 
@@ -399,6 +448,238 @@ private struct ActiveReplyCard: View {
         .overlay(
             RoundedRectangle(cornerRadius: 10)
                 .stroke(Color.accentColor.opacity(0.35), lineWidth: 1)
+        )
+    }
+}
+
+private struct ConversationFailureCard: View {
+    let target: ConversationTarget
+    @Bindable var appState: AppState
+    let isRetryingTarget: Bool
+    let isRetryDisabled: Bool
+
+    private var failedSubscriptions: [SubscriptionItem] {
+        target.failedSubscriptions
+    }
+
+    private var showPerSubscriptionRetry: Bool {
+        failedSubscriptions.count > 1
+            || target.deduplicatedConversationError != nil
+            || target.failedDelivery != nil
+    }
+
+    private var cardTitle: String {
+        if !failedSubscriptions.isEmpty {
+            return failedSubscriptions.count > 1
+                ? "消息订阅执行失败（\(failedSubscriptions.count) 项）"
+                : "消息订阅执行失败"
+        }
+        if target.failedDelivery != nil {
+            return "消息发送未完成"
+        }
+        return "消息处理出错"
+    }
+
+    private var cardSubtitle: String {
+        if !failedSubscriptions.isEmpty {
+            return "以下来源群通知汇总未能完成，已暂停自动推送；点击下方按钮即可立即重试。"
+        }
+        if target.failedDelivery != nil {
+            return "回复内容已生成，但在发送到 QQ 时失败；点击立即重试可重新补发。"
+        }
+        return "上一轮消息处理发生异常，点击立即重试可重新拉起处理。"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.title3)
+                    .foregroundStyle(.red)
+                    .padding(.top, 1)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(cardTitle)
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                    Text(cardSubtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer(minLength: 8)
+
+                StatusPill(text: "需要重试", color: .red, systemImage: "exclamationmark.circle.fill")
+            }
+
+            if !failedSubscriptions.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(failedSubscriptions) { sub in
+                        failedSubscriptionRow(sub)
+                    }
+                }
+            }
+
+            if let extraError = target.deduplicatedConversationError {
+                VStack(alignment: .leading, spacing: 4) {
+                    Label("会话执行报错", systemImage: "bubble.left.and.exclamationmark.bubble.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Text(extraError)
+                        .font(.callout)
+                        .foregroundStyle(.red)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(10)
+                .background(.background.opacity(0.75), in: RoundedRectangle(cornerRadius: 8))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(Color.red.opacity(0.2), lineWidth: 1)
+                )
+            }
+
+            if let delivery = target.failedDelivery {
+                HStack(spacing: 8) {
+                    Label("待补发记录", systemImage: "paperplane.circle.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.orange)
+                    if let failedAt = delivery.failedAt, !failedAt.isEmpty {
+                        Text("失败时间：\(DateFormatting.shortTime(failedAt))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if let subIds = delivery.subscriptionIds, !subIds.isEmpty {
+                        StatusPill(text: "关联 \(subIds.count) 个订阅", color: .orange)
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            HStack(alignment: .center, spacing: 10) {
+                if !target.replyEnabled {
+                    Label("当前会话已暂停自动回复，如需立即触发请确认已开启「允许回复」", systemImage: "speaker.slash.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+
+                Spacer(minLength: 8)
+
+                RetryActionButton(
+                    title: failedSubscriptions.count > 1 ? "立即重试全部" : "立即重试",
+                    isRetrying: isRetryingTarget,
+                    isDisabled: isRetryDisabled
+                ) {
+                    Task { await appState.retryConversation(target) }
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(Color.red.opacity(0.35), lineWidth: 1.2)
+        )
+    }
+
+    @ViewBuilder
+    private func failedSubscriptionRow(_ sub: SubscriptionItem) -> some View {
+        let isRetryingThis = appState.isRetryingSubscription(sub.id)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Label("来源群：\(sub.resolvedSourceName)", systemImage: "bell.badge.fill")
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(.primary)
+
+                if let pending = sub.state?.pendingCount, pending > 0 {
+                    StatusPill(text: "待汇总 \(pending) 条", color: .orange)
+                }
+
+                Spacer(minLength: 6)
+
+                if let errAt = sub.state?.lastErrorAt, !errAt.isEmpty {
+                    Text(DateFormatting.shortTime(errAt))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
+                if showPerSubscriptionRetry {
+                    Button {
+                        Task { await appState.retrySubscription(sub) }
+                    } label: {
+                        HStack(spacing: 4) {
+                            if isRetryingThis {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                            }
+                            Text(isRetryingThis ? "重试中…" : "重试此订阅")
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.orange)
+                    .controlSize(.small)
+                    .disabled(!sub.enabled || appState.isTargetBusy(target) || isRetryingTarget || isRetryingThis)
+                    .help(sub.enabled ? "重试此消息订阅" : "该订阅已停用，请先启用后再重试")
+                }
+            }
+
+            if let err = sub.trimmedLastError {
+                Text(err)
+                    .font(.callout)
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(10)
+        .background(.background.opacity(0.75), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color.red.opacity(0.22), lineWidth: 1)
+        )
+    }
+}
+
+private struct ConversationErrorRetryBanner: View {
+    let target: ConversationTarget
+    let isRetrying: Bool
+    let isRetryDisabled: Bool
+    let onRetry: () -> Void
+
+    private var summaryText: String {
+        target.primaryErrorSummary ?? "消息处理出错，请点击立即重试"
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.red)
+
+            Text(summaryText)
+                .font(.callout)
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            RetryActionButton(
+                title: "立即重试",
+                isRetrying: isRetrying,
+                isDisabled: isRetryDisabled,
+                controlSize: .small,
+                action: onRetry
+            )
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Color.red.opacity(0.11), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color.red.opacity(0.3), lineWidth: 1)
         )
     }
 }

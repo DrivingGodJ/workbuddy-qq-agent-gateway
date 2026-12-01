@@ -27,9 +27,17 @@ struct SourceGroupView: View {
                                         Text("\(item.targetType == "private" ? "私聊" : "群聊") · \(item.targetName ?? item.targetId)")
                                             .font(.callout.weight(.medium))
                                         if let err = item.lastError {
-                                            Text(err)
-                                                .font(.caption)
-                                                .foregroundStyle(.red)
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(err)
+                                                    .font(.caption)
+                                                    .foregroundStyle(.red)
+                                                    .textSelection(.enabled)
+                                                if let errAt = item.lastErrorAt, !errAt.isEmpty {
+                                                    Text("失败时间：\(DateFormatting.shortTime(errAt))")
+                                                        .font(.caption2)
+                                                        .foregroundStyle(.secondary)
+                                                }
+                                            }
                                         } else if let deadline = item.collectionDeadline {
                                             Text("收集截止：\(DateFormatting.shortTime(deadline))")
                                                 .font(.caption)

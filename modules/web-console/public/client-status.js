@@ -1,3 +1,26 @@
+export function failedSubscriptionsForTarget(data) {
+  const subscriptions = Array.isArray(data?.subscriptions) ? data.subscriptions : [];
+  return subscriptions.filter((subscription) => subscription?.enabled !== false && Boolean(String(subscription?.state?.lastError || "").trim()));
+}
+
+export function collectTargetErrors(data) {
+  const failedSubscriptions = failedSubscriptionsForTarget(data);
+  const rawConversationError = String(data?.lastError || data?.activeReply?.error || "").trim();
+  const subscriptionErrors = new Set(failedSubscriptions.map((subscription) => String(subscription?.state?.lastError || "").trim()));
+  const conversationError = rawConversationError && !subscriptionErrors.has(rawConversationError)
+    ? rawConversationError
+    : "";
+  const failedDelivery = data?.failedDelivery || null;
+  const hasErrors = failedSubscriptions.length > 0 || Boolean(rawConversationError) || Boolean(failedDelivery);
+  return {
+    failedSubscriptions,
+    conversationError,
+    rawConversationError,
+    failedDelivery,
+    hasErrors
+  };
+}
+
 export function isSpeakerGreetingBusy(data) {
   return ["queued", "generating", "speaking"].includes(data?.speakerGreetingActivity?.stage);
 }
@@ -69,7 +92,23 @@ export function conversationStatus(data, state = {}, now = Date.now()) {
     return { short: "排队中", detail: `任务排队 · 等待${maintenance}，消息仍保留`, tone: "pending" };
   }
   if (data?.threadLock?.status === "external_writer") return { short: "被占用", detail: "会话被其他写入端占用 · 网关自动重试", tone: "attention" };
-  if (data?.lastError || active.error) return { short: "失败", detail: "本轮失败 · 消息和发送记录保留", tone: "error" };
+  const { failedSubscriptions, conversationError, failedDelivery, hasErrors } = collectTargetErrors(data);
+  if (hasErrors) {
+    if (failedSubscriptions.length > 0 && !conversationError && !failedDelivery) {
+      const firstName = failedSubscriptions[0].sourceGroupName || `QQ群 ${failedSubscriptions[0].sourceGroupId || ""}`.trim();
+      const detail = failedSubscriptions.length === 1
+        ? `订阅「${firstName}」处理失败 · 点击立即重试`
+        : `${failedSubscriptions.length} 个订阅处理失败（${firstName}等）· 点击立即重试`;
+      return { short: "订阅失败", detail, tone: "error" };
+    }
+    if (failedSubscriptions.length > 0) {
+      return { short: "失败", detail: `本轮及 ${failedSubscriptions.length} 个订阅失败 · 消息和订阅游标保留，可重试`, tone: "error" };
+    }
+    if (failedDelivery && !conversationError) {
+      return { short: "发送失败", detail: "QQ 发送尚未完成 · 内容已保留，可安全重试", tone: "error" };
+    }
+    return { short: "失败", detail: "本轮失败 · 消息和发送记录保留", tone: "error" };
+  }
   const unread = data?.unreadCount ?? data?.pendingCount ?? 0;
   if (unread) return { short: String(unread), detail: `${unread} 条新消息尚未读取`, tone: "pending" };
   if (data?.pendingCount) return { short: "已读", detail: "消息已读 · 原消息保留到处理完成，不再重复输入", tone: "idle" };

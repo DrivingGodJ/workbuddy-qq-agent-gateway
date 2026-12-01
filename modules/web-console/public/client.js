@@ -1,4 +1,4 @@
-import { conversationStatus, isSpeakerGreetingBusy, speakerGreetingStatus } from "./client-status.js";
+import { collectTargetErrors, conversationStatus, failedSubscriptionsForTarget, isSpeakerGreetingBusy, speakerGreetingStatus } from "./client-status.js";
 const HUB = location.protocol.startsWith("http") ? "" : "http://127.0.0.1:3789";
 const els = Object.fromEntries([
   "deleteTargetButton", "deleteTargetHint", "deleteTargetDialog", "deleteTargetForm", "deleteTargetName", "deleteTargetStatus", "cancelDeleteTargetButton", "confirmDeleteTargetButton",
@@ -16,7 +16,7 @@ const els = Object.fromEntries([
   "groupCount", "agentGroupCount", "sourceCount", "groupList", "privateList", "sourceList",
   "addGroupButton", "groupForm", "groupCandidate", "groupFormStatus", "reloadGroupCandidatesButton", "saveGroupButton", "cancelGroupButton",
   "addPrivateButton", "privateForm", "privateFriendCandidate", "reloadFriendCandidatesButton", "privateUserId", "privateDisplayName", "privateFormStatus", "savePrivateButton", "cancelPrivateButton",
-  "hubStatus", "oneBotStatus", "engineStatus", "sessionDetails", "subscriptionDetails", "subscriptionCount", "subscriptionList",
+  "hubStatus", "oneBotStatus", "engineStatus", "sessionDetails", "subscriptionDetails", "subscriptionCount", "subscriptionErrorBadge", "subscriptionList",
   "agentSettingsDetails", "agentSettingsSummary", "agentSettingsForm", "agentModel", "agentReasoningEffort",
   "contextLinkForm", "contextLinkGroup", "contextLinkHint", "contextLinkStatus", "saveContextLinkButton", "sharedContextInfo",
   "agentContextTokenLimit", "agentPermissionMode", "agentCalendarRemindersEnabled", "agentHomeAssistantPermission",
@@ -32,7 +32,7 @@ const els = Object.fromEntries([
   "addSubscriptionButton", "subscriptionForm", "subscriptionId", "subscriptionSource", "subscriptionIntake",
   "subscriptionDelayLabel", "subscriptionDelay", "subscriptionEnabled", "cancelSubscriptionButton",
   "threadId", "threadLockState", "threadCreatedAt", "lastActivityAt", "pendingCount", "workerState", "triggerState",
-  "selectedGroupId", "selectedGroupName", "activityStatus", "groupError", "sessionButton", "retryButton",
+  "selectedGroupId", "selectedGroupName", "activityStatus", "groupError", "groupErrorTitle", "groupErrorText", "groupErrorRetryButton", "sessionButton", "retryButton",
   "resetButton", "cancelButton", "replyControl", "replyEnabledToggle", "replyEnabledLabel", "replyEnabledHint", "conversation", "jumpToLatest", "composer", "promptInput", "sendButton"
 ].map((id) => [id, document.getElementById(id)]));
 
@@ -77,7 +77,10 @@ let groupCandidatesLoading = false;
 let inputPreviewKey = "";
 let deletingTarget = null;
 let deleteTargetSaving = false;
+let retryingTargetKey = "";
+const retryingSubscriptionIds = new Set();
 const scrollState = new Map();
+const RETRY_ICON_SVG = '<svg class="retry-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.34 5.66M20 4v7h-7" /></svg>';
 
 let lanMode = false;
 
@@ -402,7 +405,7 @@ function renderNavigation(all) {
   els.groupCount.textContent = String(all.length);
   els.agentGroupCount.textContent = String(groups.length);
   els.sourceCount.textContent = String(sources.length);
-  const signature = JSON.stringify([query, state?.agentDispatch?.enabled, visible.map((item) => [item.key, itemName(item), item.data.busy, item.data.replyEnabled, item.data.pendingCount, item.data.retainedCount, item.data.visibleCount, item.data.pendingSubscriberCount, item.data.failedSubscriberCount, item.data.activeReply?.running, item.data.activeReply?.status, item.data.diagnostics?.stage, item.data.qzoneActivity, item.data.speakerGreetingActivity, item.data.contextLink, item.data.contextQueue, item.data.threadLock?.status, item.data.subscriptions?.length, item.key === selectedKey])]);
+  const signature = JSON.stringify([query, state?.agentDispatch?.enabled, visible.map((item) => [item.key, itemName(item), item.data.busy, item.data.replyEnabled, item.data.pendingCount, item.data.retainedCount, item.data.visibleCount, item.data.pendingSubscriberCount, item.data.failedSubscriberCount, item.data.lastError, item.data.failedDelivery?.failedAt, item.data.activeReply?.running, item.data.activeReply?.status, item.data.activeReply?.error, item.data.diagnostics?.stage, item.data.qzoneActivity, item.data.speakerGreetingActivity, item.data.contextLink, item.data.contextQueue, item.data.threadLock?.status, item.data.subscriptions?.length, failedSubscriptionsForTarget(item.data).map((sub) => [sub.id, sub.state?.lastError, sub.state?.lastErrorAt]), item.key === selectedKey])]);
   if (signature === navigationSignature) return;
   navigationSignature = signature;
   els.groupList.innerHTML = groups.length ? groups.map(renderNavigationButton).join("") : `<p class="empty compact">${query ? "没有匹配群聊" : "尚未配置 Agent 群"}</p>`;
@@ -583,9 +586,25 @@ function renderSelected(item) {
   else if (data.pendingCount > 0) els.activityStatus.textContent = `${data.pendingCount} 条消息等待处理`;
   else els.activityStatus.textContent = "消息已处理完毕";
   if (item && !source) els.activityStatus.textContent = conversationStatus(data, state).detail;
-  const error = source ? "" : (data?.lastError || active.error || "");
-  els.groupError.hidden = !error;
-  els.groupError.textContent = error ? `本次回复失败，消息尚未标记为已处理。${error}` : "";
+  const targetErrors = editableTarget ? collectTargetErrors(data) : collectTargetErrors(null);
+  const failedSubCount = targetErrors.failedSubscriptions.length;
+  els.inspectorTabBtnSubscriptions?.classList.toggle("has-error", failedSubCount > 0);
+  if (els.subscriptionErrorBadge) {
+    els.subscriptionErrorBadge.hidden = failedSubCount === 0;
+    els.subscriptionErrorBadge.textContent = `!${failedSubCount}`;
+    els.subscriptionErrorBadge.title = `${failedSubCount} 个订阅处理失败`;
+    els.subscriptionErrorBadge.setAttribute("aria-label", `${failedSubCount} 个订阅处理失败`);
+  }
+  const hasVisibleErrors = editableTarget && targetErrors.hasErrors && !active.running;
+  const targetRetrying = editableTarget && retryingTargetKey === item.key;
+  if (els.retryButton) {
+    els.retryButton.classList.toggle("retry-prominent", hasVisibleErrors);
+    els.retryButton.classList.toggle("ghost", !hasVisibleErrors);
+    els.retryButton.disabled = !editableTarget || active.running || targetRetrying;
+    els.retryButton.setAttribute("aria-busy", String(targetRetrying));
+    els.retryButton.textContent = targetRetrying ? "正在重试…" : hasVisibleErrors ? "立即重试" : "重试待处理消息";
+  }
+  renderStickyErrorBanner(item, targetErrors, { visible: hasVisibleErrors, retrying: targetRetrying });
   els.cancelButton.hidden = source || !item;
   els.cancelButton.disabled = !active.running && !isSpeakerGreetingBusy(data);
   els.composer.hidden = source || !item;
@@ -929,7 +948,32 @@ function renderConversation(item) {
 
   const data = item.data;
   const active = getActiveReply(data);
-  const relevantState = { lastCompletedReply: data.lastCompletedReply, pendingMessages: data.pendingMessages, messageTimeline: data.messageTimeline, processing: data.processing, activeReply: active, qzoneActivity: data.qzoneActivity, speakerGreetingActivity: data.speakerGreetingActivity, lastError: data.lastError, failedDelivery: data.failedDelivery };
+  const targetErrors = collectTargetErrors(data);
+  const targetRetrying = retryingTargetKey === item.key;
+  const failedSubState = targetErrors.failedSubscriptions.map((sub) => [
+    sub.id,
+    sub.sourceGroupId,
+    sub.sourceGroupName,
+    Number(sub.state?.pendingCount || 0),
+    sub.state?.lastError || "",
+    sub.state?.lastErrorAt || "",
+    retryingSubscriptionIds.has(sub.id)
+  ]);
+  const relevantState = {
+    lastCompletedReply: data.lastCompletedReply,
+    pendingMessages: data.pendingMessages,
+    messageTimeline: data.messageTimeline,
+    processing: data.processing,
+    activeReply: active,
+    qzoneActivity: data.qzoneActivity,
+    speakerGreetingActivity: data.speakerGreetingActivity,
+    lastError: data.lastError,
+    failedDelivery: data.failedDelivery,
+    failedSubscriptions: failedSubState,
+    targetRetrying,
+    replyEnabled: data.replyEnabled,
+    dispatchEnabled: state?.agentDispatch?.enabled
+  };
   const signature = `${item.key}:${agentName()}:${JSON.stringify(relevantState)}`;
   if (renderedKey === item.key && conversationSignature === signature) return;
   const structure = JSON.stringify({ ...relevantState, activeReply: { ...active, text: undefined, updatedAt: undefined } });
@@ -974,11 +1018,144 @@ function renderConversation(item) {
   if (active.uploading) {
     blocks.push(`<section class="conversation-section active-section"><div class="section-label"><span>QQ 文件发送</span><span class="running-label"><i></i>上传中</span></div><article class="bubble agent live"><div class="bubble-meta"><strong>${escapeHtml(agentName())}</strong><span>群文件</span></div><div class="bubble-text">${escapeHtml(active.text || "QQ 正在上传文件……")}</div></article></section>`);
   }
-  if ((data.lastError || active.error) && !active.running) {
-    blocks.push('<section class="failure-state" role="status"><strong>本次回复没有完成</strong><span>待处理消息和通知订阅游标均未提交，可以安全重试。</span></section>');
+  if (targetErrors.hasErrors && !active.running) {
+    blocks.push(renderFailureCard(item, data, targetErrors, targetRetrying));
   }
   if (!blocks.length) blocks.push('<div class="empty-state"><strong>这里暂时很安静</strong><span>新消息和实时 Agent 输出会直接出现在这里。</span></div>');
   replaceConversation(blocks.join(""), signature, false, item.key);
+}
+
+function subscriptionSourceLabel(subscription) {
+  return subscription?.sourceGroupName || `QQ群 ${subscription?.sourceGroupId || ""}`.trim();
+}
+
+function formatFailedDeliverySummary(data, failedDelivery) {
+  if (!failedDelivery) return "";
+  const parts = ["QQ 发送尚未完成"];
+  if (failedDelivery.failedAt) parts.push(`失败时间：${formatTime(failedDelivery.failedAt)}`);
+  const triggerReason = failedDelivery.trigger?.reason || (typeof failedDelivery.trigger === "string" ? failedDelivery.trigger : "");
+  if (triggerReason) parts.push(`触发：${formatTrigger(triggerReason)}`);
+  const subIds = Array.isArray(failedDelivery.subscriptionIds) ? failedDelivery.subscriptionIds : [];
+  if (subIds.length) {
+    const subNames = subIds.map((id) => {
+      const sub = (data?.subscriptions || []).find((candidate) => candidate.id === id);
+      return sub ? subscriptionSourceLabel(sub) : id;
+    });
+    parts.push(`涉及订阅：${subNames.join("、")}`);
+  }
+  return parts.join(" · ");
+}
+
+function buildStickyErrorCopy(data, targetErrors) {
+  const { failedSubscriptions, conversationError, failedDelivery } = targetErrors;
+  if (failedSubscriptions.length > 0) {
+    const names = failedSubscriptions.map(subscriptionSourceLabel);
+    const sourceSummary = names.length <= 2 ? names.join("、") : `${names.slice(0, 2).join("、")} 等 ${names.length} 个来源群`;
+    const pendingTotal = failedSubscriptions.reduce((sum, sub) => sum + Number(sub.state?.pendingCount || 0), 0);
+    const pendingTag = pendingTotal > 0 ? ` · 待汇总 ${pendingTotal} 条` : "";
+    if (conversationError || failedDelivery) {
+      return {
+        title: `回复与 ${failedSubscriptions.length} 个订阅处理失败（${sourceSummary}）`,
+        text: conversationError || failedSubscriptions[0].state?.lastError || formatFailedDeliverySummary(data, failedDelivery)
+      };
+    }
+    return {
+      title: failedSubscriptions.length === 1
+        ? `消息订阅失败 · 来源群：${names[0]}${pendingTag}`
+        : `${failedSubscriptions.length} 个消息订阅失败（${sourceSummary}）${pendingTag}`,
+      text: failedSubscriptions[0].state?.lastError || "待汇总消息与游标已保留，点击立即重试。"
+    };
+  }
+  if (failedDelivery) {
+    return {
+      title: "QQ 回复发送尚未完成",
+      text: conversationError || formatFailedDeliverySummary(data, failedDelivery)
+    };
+  }
+  return {
+    title: "本次回复失败，消息尚未标记为已处理",
+    text: conversationError
+  };
+}
+
+function renderStickyErrorBanner(item, targetErrors, { visible, retrying }) {
+  if (!els.groupError) return;
+  if (!visible || !item) {
+    els.groupError.hidden = true;
+    if (els.groupErrorTitle) els.groupErrorTitle.textContent = "";
+    if (els.groupErrorText) els.groupErrorText.textContent = "";
+    return;
+  }
+  const copy = buildStickyErrorCopy(item.data, targetErrors);
+  els.groupError.hidden = false;
+  if (els.groupErrorTitle) els.groupErrorTitle.textContent = copy.title;
+  if (els.groupErrorText) els.groupErrorText.textContent = copy.text;
+  if (els.groupErrorRetryButton) {
+    els.groupErrorRetryButton.hidden = false;
+    els.groupErrorRetryButton.disabled = retrying;
+    els.groupErrorRetryButton.setAttribute("aria-busy", String(retrying));
+    els.groupErrorRetryButton.innerHTML = `${RETRY_ICON_SVG}<span>${retrying ? "正在重试…" : "立即重试"}</span>`;
+  }
+}
+
+function renderFailureCard(item, data, targetErrors, targetRetrying) {
+  const { failedSubscriptions, conversationError, failedDelivery } = targetErrors;
+  const headline = failedSubscriptions.length > 0 && !conversationError && !failedDelivery
+    ? (failedSubscriptions.length === 1 ? "消息订阅处理失败" : `${failedSubscriptions.length} 个消息订阅处理失败`)
+    : failedSubscriptions.length > 0
+      ? "回复与消息订阅处理失败"
+      : failedDelivery
+        ? "QQ 回复发送尚未完成"
+        : "本次回复没有完成";
+  const subtitle = failedSubscriptions.length > 0
+    ? "待汇总消息和通知订阅游标均未提交，可直接重试。"
+    : "待处理消息和发送记录均已保留，可以安全重试。";
+  const subItemsHtml = failedSubscriptions.length ? `<div class="failure-sub-list">${failedSubscriptions.map((sub) => {
+    const sourceName = subscriptionSourceLabel(sub);
+    const pendingCount = Number(sub.state?.pendingCount || 0);
+    const errorAt = sub.state?.lastErrorAt ? `<time>${escapeHtml(formatTime(sub.state.lastErrorAt))}</time>` : "";
+    const subRetrying = targetRetrying || retryingSubscriptionIds.has(sub.id);
+    return `<article class="failure-sub-item">
+      <div class="failure-sub-main">
+        <div class="failure-sub-meta">
+          <strong>来源群：${escapeHtml(sourceName)}</strong>
+          <span class="failure-sub-chip">待汇总 ${pendingCount} 条</span>
+          ${errorAt}
+        </div>
+        <p class="failure-sub-error">${escapeHtml(sub.state?.lastError || "")}</p>
+      </div>
+      <button class="button retry-sub-btn" type="button" data-retry-subscription-id="${escapeHtml(sub.id)}" ${subRetrying ? 'disabled aria-busy="true"' : ""}>${subRetrying ? "重试中…" : "重试此订阅"}</button>
+    </article>`;
+  }).join("")}</div>` : "";
+  const detailLines = [];
+  if (failedDelivery) {
+    detailLines.push(`<p class="failure-detail-summary">${escapeHtml(formatFailedDeliverySummary(data, failedDelivery))}</p>`);
+  }
+  if (conversationError) {
+    detailLines.push(`<p class="failure-detail-error">${escapeHtml(conversationError)}</p>`);
+  }
+  const detailBoxHtml = detailLines.length ? `<div class="failure-detail-box">${detailLines.join("")}</div>` : "";
+  const pausedHint = data?.replyEnabled === false
+    ? "当前会话已关闭回复；点击重试会清除错误状态，重新开启「允许回复」后继续执行。"
+    : state?.agentDispatch?.enabled === false
+      ? "Agent 总开关已暂停；点击重试会清除错误状态，恢复总开关后继续执行。"
+      : "";
+  const pausedHtml = pausedHint ? `<p class="failure-paused-note">${escapeHtml(pausedHint)}</p>` : "";
+  return `<section class="failure-state" role="alert" aria-label="处理失败与重试">
+    <div class="failure-state-head">
+      <div class="failure-state-title">
+        <span class="failure-icon" aria-hidden="true">!</span>
+        <div>
+          <strong>${escapeHtml(headline)}</strong>
+          <span class="failure-subtitle">${escapeHtml(subtitle)}</span>
+        </div>
+      </div>
+      <button class="button retry-prominent" type="button" data-retry-conversation ${targetRetrying ? 'disabled aria-busy="true"' : ""}>${RETRY_ICON_SVG}<span>${targetRetrying ? "正在重试…" : "立即重试"}</span></button>
+    </div>
+    ${subItemsHtml}
+    ${detailBoxHtml}
+    ${pausedHtml}
+  </section>`;
 }
 
 function renderSpeakerGreeting(activity) {
@@ -1010,11 +1187,14 @@ function renderSourceProgress(data) {
 function renderSubscriptions(item) {
   if (!item || item.kind === "source") return;
   const subscriptions = item.data.subscriptions || [];
+  const targetRunning = Boolean(getActiveReply(item.data).running);
   els.subscriptionCount.textContent = String(subscriptions.length);
   els.subscriptionList.innerHTML = subscriptions.length ? subscriptions.map((subscription) => {
     const pending = Number(subscription.state?.pendingCount || 0);
     const deadline = subscription.state?.collectionDeadline;
-    const subscriptionError = subscription.state?.lastError || "";
+    const subscriptionError = String(subscription.state?.lastError || "").trim();
+    const lastErrorAt = subscription.state?.lastErrorAt || "";
+    const hasFailed = subscription.enabled !== false && Boolean(subscriptionError);
     const mode = `自动处理 · 本轮最后一条消息后等待 ${subscription.collectionDelayMinutes} 分钟`;
     const intake = subscription.intakeMode === "ADMIN_ONLY"
       ? "群管触发 · 前 10 条 + 等待期全部消息"
@@ -1023,7 +1203,15 @@ function renderSubscriptions(item) {
       ?.find((candidate) => candidate.subscriptionId === subscription.id);
     const status = !subscription.enabled ? "已停用" : sourceProgress
       ? sourceProgressLabel(sourceProgress.status) : subscriptionError ? "失败 · 可重试" : pending ? `${pending} 条待处理` : "已启用";
-    return `<article class="subscription-card"><div class="subscription-card-head"><strong>${escapeHtml(subscription.sourceGroupName || `QQ群 ${subscription.sourceGroupId}`)}</strong><span class="subscription-pill">${escapeHtml(status)}</span></div><p>${escapeHtml(mode)}<br>${escapeHtml(intake)}${deadline ? `<br>预计处理：${escapeHtml(formatTime(deadline))}` : ""}${subscriptionError ? `<br>错误：${escapeHtml(subscriptionError)}` : ""}</p><div class="subscription-card-actions"><button type="button" data-edit-subscription="${escapeHtml(subscription.id)}">编辑</button><button class="delete" type="button" data-delete-subscription="${escapeHtml(subscription.id)}">删除</button></div></article>`;
+    const isFailedStyle = hasFailed || sourceProgress?.status === "failed";
+    const isRetrying = retryingTargetKey === item.key || retryingSubscriptionIds.has(subscription.id);
+    const errorHtml = subscriptionError
+      ? `<div class="subscription-error-note"><strong>错误${lastErrorAt ? ` · ${escapeHtml(formatTime(lastErrorAt))}` : ""}</strong><span>${escapeHtml(subscriptionError)}</span></div>`
+      : "";
+    const retryBtnHtml = hasFailed
+      ? `<button class="retry-sub-btn" type="button" data-retry-subscription-id="${escapeHtml(subscription.id)}" ${isRetrying || targetRunning ? 'disabled aria-busy="true"' : ""}>${isRetrying ? "重试中…" : "重试"}</button>`
+      : "";
+    return `<article class="subscription-card${isFailedStyle ? " failed" : ""}"><div class="subscription-card-head"><strong>${escapeHtml(subscription.sourceGroupName || `QQ群 ${subscription.sourceGroupId}`)}</strong><span class="subscription-pill${isFailedStyle ? " failed" : ""}">${escapeHtml(status)}</span></div><p>${escapeHtml(mode)}<br>${escapeHtml(intake)}${pending ? `<br>待汇总：${pending} 条` : ""}${deadline ? `<br>预计处理：${escapeHtml(formatTime(deadline))}` : ""}</p>${errorHtml}<div class="subscription-card-actions">${retryBtnHtml}<button type="button" data-edit-subscription="${escapeHtml(subscription.id)}">编辑</button><button class="delete" type="button" data-delete-subscription="${escapeHtml(subscription.id)}">删除</button></div></article>`;
   }).join("") : '<p class="empty compact">当前会话还没有订阅通知群</p>';
   refreshSourceOptions(item, null);
 }
@@ -1217,6 +1405,62 @@ async function postTargetAction(action) {
   const segment = item.kind === "private" ? "private" : "groups";
   await api(`/api/qq/${segment}/${encodeURIComponent(item.data.targetId)}/${action}`, { method: "POST", body: "{}" });
   scheduleRefresh();
+}
+
+async function retryCurrentConversation() {
+  const item = currentTarget();
+  if (!item || retryingTargetKey || getActiveReply(item.data).running) return;
+  retryingTargetKey = item.key;
+  conversationSignature = "";
+  renderSelected(item);
+  renderConversation(item);
+  renderSubscriptions(item);
+  let actionError = null;
+  try {
+    await postTargetAction("retry");
+    await refresh();
+  } catch (error) {
+    actionError = error;
+  } finally {
+    retryingTargetKey = "";
+    conversationSignature = "";
+    const current = currentTarget();
+    if (current) {
+      renderSelected(current);
+      renderConversation(current);
+      renderSubscriptions(current);
+    }
+    if (actionError) showError(actionError);
+  }
+}
+
+async function retrySubscription(subscriptionId) {
+  const id = String(subscriptionId || "").trim();
+  const item = currentTarget();
+  if (!id || !item || retryingTargetKey || retryingSubscriptionIds.has(id) || getActiveReply(item.data).running) return;
+  retryingSubscriptionIds.add(id);
+  conversationSignature = "";
+  renderSelected(item);
+  renderConversation(item);
+  renderSubscriptions(item);
+  let actionError = null;
+  try {
+    await api(`/api/qq/subscriptions/${encodeURIComponent(id)}/retry`, { method: "POST", body: "{}" });
+    scheduleRefresh();
+    await refresh();
+  } catch (error) {
+    actionError = error;
+  } finally {
+    retryingSubscriptionIds.delete(id);
+    conversationSignature = "";
+    const current = currentTarget();
+    if (current) {
+      renderSelected(current);
+      renderConversation(current);
+      renderSubscriptions(current);
+    }
+    if (actionError) showError(actionError);
+  }
 }
 
 function selectTarget(key) {
@@ -1741,7 +1985,17 @@ els.conversation.addEventListener("scroll", () => {
 }, { passive: true });
 els.jumpToLatest.addEventListener("click", () => scrollToLatest(true));
 els.sessionButton.addEventListener("click", () => postTargetAction("session").catch(showError));
-els.retryButton.addEventListener("click", () => postTargetAction("retry").catch(showError));
+els.workspace.addEventListener("click", (event) => {
+  const subRetryButton = event.target.closest("[data-retry-subscription-id]");
+  if (subRetryButton) {
+    retrySubscription(subRetryButton.dataset.retrySubscriptionId);
+    return;
+  }
+  const conversationRetryButton = event.target.closest("[data-retry-conversation]");
+  if (conversationRetryButton) {
+    retryCurrentConversation();
+  }
+});
 els.resetButton.addEventListener("click", () => triggerResetConversation());
 els.cancelButton.addEventListener("click", async () => {
   const item = currentTarget();
@@ -2312,8 +2566,16 @@ els.subscriptionForm.addEventListener("submit", async (event) => {
 });
 
 function showError(error) {
+  const message = error?.message || String(error || "操作失败");
   els.groupError.hidden = false;
-  els.groupError.textContent = error.message;
+  if (els.groupErrorTitle) els.groupErrorTitle.textContent = "操作失败";
+  if (els.groupErrorText) els.groupErrorText.textContent = message;
+  else els.groupError.textContent = message;
+  if (els.groupErrorRetryButton) {
+    const item = currentTarget();
+    const canRetry = Boolean(item && collectTargetErrors(item.data).hasErrors && !getActiveReply(item.data).running);
+    els.groupErrorRetryButton.hidden = !canRetry;
+  }
 }
 
 function setStickerGalleryActionStatus(message, tone = "") {

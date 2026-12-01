@@ -285,6 +285,7 @@ public struct SubscriptionStateDetail: Codable, Equatable, Sendable {
     public var lastConsumedMessageId: String?
     public var lastCompletedAt: String?
     public var lastError: String?
+    public var lastErrorAt: String?
 }
 
 public struct SubscriptionItem: Codable, Equatable, Sendable, Identifiable {
@@ -300,6 +301,24 @@ public struct SubscriptionItem: Codable, Equatable, Sendable, Identifiable {
     public var createdAt: String?
     public var updatedAt: String?
     public var state: SubscriptionStateDetail?
+
+    public var resolvedSourceName: String {
+        if let name = sourceGroupName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            return name
+        }
+        return "群 \(sourceGroupId)"
+    }
+
+    public var trimmedLastError: String? {
+        guard let raw = state?.lastError?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        return raw
+    }
+
+    public var hasError: Bool {
+        trimmedLastError != nil
+    }
 }
 
 public struct ConversationTarget: Codable, Equatable, Sendable, Identifiable {
@@ -366,6 +385,59 @@ public struct ConversationTarget: Codable, Equatable, Sendable, Identifiable {
         default: return "未检测"
         }
     }
+
+    public var failedSubscriptions: [SubscriptionItem] {
+        (subscriptions ?? []).filter { sub in
+            sub.enabled && sub.hasError
+        }
+    }
+
+    public var hasSubscriptionErrors: Bool {
+        !failedSubscriptions.isEmpty
+    }
+
+    private var rawConversationError: String? {
+        for candidate in [lastError, resumeError, activeReply?.error] {
+            if let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return nil
+    }
+
+    /// Returns `lastError ?? resumeError ?? activeReply?.error` unless it is identical to
+    /// a failed subscription's `lastError`, avoiding verbatim duplication in the same card.
+    public var deduplicatedConversationError: String? {
+        guard let candidate = rawConversationError else { return nil }
+        let duplicateInSubscription = failedSubscriptions.contains { sub in
+            sub.trimmedLastError == candidate
+        }
+        return duplicateInSubscription ? nil : candidate
+    }
+
+    public var hasAnyConversationError: Bool {
+        hasSubscriptionErrors
+            || rawConversationError != nil
+            || failedDelivery != nil
+    }
+
+    public var primaryErrorSummary: String? {
+        if failedSubscriptions.count == 1, let sub = failedSubscriptions.first, let err = sub.trimmedLastError {
+            return "消息订阅报错（来源群：\(sub.resolvedSourceName)）：\(err)"
+        }
+        if failedSubscriptions.count > 1 {
+            let names = failedSubscriptions.prefix(2).map(\.resolvedSourceName).joined(separator: "、")
+            let suffix = failedSubscriptions.count > 2 ? " 等" : ""
+            return "\(failedSubscriptions.count) 个消息订阅执行失败（\(names)\(suffix)）"
+        }
+        if let err = deduplicatedConversationError {
+            return err
+        }
+        if failedDelivery != nil {
+            return "消息发送未完成，点击立即重试以补发"
+        }
+        return nil
+    }
 }
 
 public struct SubscriberProgress: Codable, Equatable, Sendable, Identifiable {
@@ -380,6 +452,7 @@ public struct SubscriberProgress: Codable, Equatable, Sendable, Identifiable {
     public var collectionDeadline: String?
     public var lastCompletedAt: String?
     public var lastError: String?
+    public var lastErrorAt: String?
 }
 
 public struct SourceGroupMessage: Codable, Equatable, Sendable, Identifiable {

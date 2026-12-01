@@ -161,11 +161,11 @@ private struct ConversationSidebarRow: View {
                     .padding(.vertical, 2)
                     .background(Color.accentColor.opacity(0.2), in: Capsule())
             }
-            if target.lastError != nil || target.failedDelivery != nil {
+            if target.hasAnyConversationError {
                 Circle()
                     .fill(Color.red)
                     .frame(width: 7, height: 7)
-                    .help(target.lastError ?? "发送未完成")
+                    .help(target.primaryErrorSummary ?? "发送未完成")
             }
             if isHovering || isSelected {
                 Button(role: .destructive) {

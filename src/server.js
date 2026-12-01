@@ -942,10 +942,23 @@ async function handleAuthorizedApi(req, res, url, rawBody) {
       throw new HttpError(409, "私聊正在共享群上下文，请先解除关联；群会话重置须在对应群操作");
     }
     if (targetAction[3] === "retry") {
+      const clearedErrors = new Set(
+        subscriptionStore.listSubscriptions({ targetType, targetId, enabled: true })
+          .map((item) => item.state?.lastError)
+          .filter(Boolean)
+      );
       const failedSubscriptions = await subscriptionStore.retryFailedForTarget(targetType, targetId);
       if (failedSubscriptions > 0) {
+        await clearStaleSubscriptionTargetError(targetType, targetId, clearedErrors);
         const manager = targetType === "private" ? privateTriggerManager : triggerManager;
         await manager.request(targetId, "subscription_auto", {});
+        recordEvent({
+          type: "subscription-retry-requested",
+          targetType,
+          targetId,
+          count: failedSubscriptions,
+          at: new Date().toISOString()
+        });
         sendJson(res, 202, { status: "accepted", targetType, targetId, subscriptionRetries: failedSubscriptions });
         return;
       }
@@ -1129,6 +1142,38 @@ async function handleAuthorizedApi(req, res, url, rawBody) {
     await checkSubscriptionSchedule();
     recordEvent({ type: "subscription-updated", subscription: result.subscription, at: new Date().toISOString() });
     sendJson(res, body.id ? 200 : 201, result.subscription);
+    return;
+  }
+  const retrySubscription = url.pathname.match(/^\/api\/qq\/subscriptions\/([^/]+)\/retry$/);
+  if (req.method === "POST" && retrySubscription) {
+    const id = decodeURIComponent(retrySubscription[1]);
+    const existing = subscriptionStore.listSubscriptions().find((item) => item.id === id) || null;
+    if (!existing) throw new HttpError(404, "Subscription not found");
+    assertTarget(existing.targetType, existing.targetId);
+    const clearedErrors = new Set(existing.state?.lastError ? [existing.state.lastError] : []);
+    let result;
+    try {
+      result = await subscriptionStore.retrySubscription(id);
+    } catch (error) {
+      if (error?.statusCode === 409 || error?.code === "SUBSCRIPTION_DISABLED") {
+        throw new HttpError(409, "通知订阅已停用，请先启用后再重试");
+      }
+      throw error;
+    }
+    if (!result) throw new HttpError(404, "Subscription not found");
+    const { targetType, targetId } = result.subscription;
+    await clearStaleSubscriptionTargetError(targetType, targetId, clearedErrors);
+    const manager = targetType === "private" ? privateTriggerManager : triggerManager;
+    await manager.request(targetId, "subscription_auto", {});
+    recordEvent({
+      type: "subscription-retry-requested",
+      targetType,
+      targetId,
+      subscriptionId: id,
+      count: 1,
+      at: new Date().toISOString()
+    });
+    sendJson(res, 202, { status: "accepted", subscriptionId: id, targetType, targetId });
     return;
   }
   const deleteSubscription = url.pathname.match(/^\/api\/qq\/subscriptions\/([^/]+)\/delete$/);
@@ -1601,6 +1646,22 @@ function publicState() {
       events: recentEvents
     }
   };
+}
+
+async function clearStaleSubscriptionTargetError(targetType, targetId, clearedErrors) {
+  if (!clearedErrors?.size) return;
+  const targetStore = targetType === "private" ? privateStore : store;
+  const targetWorker = targetType === "private" ? privateWorker : worker;
+  const conversation = targetStore.ensureGroup(targetId);
+  if (!conversation.failedDelivery && conversation.lastError && clearedErrors.has(conversation.lastError)) {
+    conversation.lastError = null;
+    conversation.resumeError = null;
+    await targetStore.save();
+  }
+  const live = targetWorker.live.get(String(targetId));
+  if (live?.status === "error" && live.error && clearedErrors.has(live.error)) {
+    targetWorker.live.set(String(targetId), { ...live, status: "idle", error: null });
+  }
 }
 
 async function checkSubscriptionSchedule() {

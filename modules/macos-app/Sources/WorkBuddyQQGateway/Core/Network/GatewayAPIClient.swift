@@ -256,6 +256,10 @@ public actor GatewayAPIClient {
         try await postEmpty("/api/qq/subscriptions/\(encoded(id))/delete")
     }
 
+    public func retrySubscription(id: String) async throws {
+        try await postEmpty("/api/qq/subscriptions/\(encoded(id))/retry")
+    }
+
     // MARK: - Persona & Portability
 
     public func updatePersonaName(_ name: String) async throws -> PersonaNameUpdateResponse {

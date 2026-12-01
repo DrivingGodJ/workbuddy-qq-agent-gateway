@@ -25,6 +25,35 @@ struct StatusPill: View {
     }
 }
 
+struct RetryActionButton: View {
+    let title: String
+    let isRetrying: Bool
+    let isDisabled: Bool
+    var fullWidth: Bool = false
+    var controlSize: ControlSize = .regular
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                if isRetrying {
+                    ProgressView()
+                        .controlSize(controlSize == .small ? .mini : .small)
+                } else {
+                    Image(systemName: "arrow.clockwise")
+                }
+                Text(isRetrying ? "正在重试…" : title)
+                    .fontWeight(.semibold)
+            }
+            .frame(maxWidth: fullWidth ? .infinity : nil)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(.orange)
+        .controlSize(controlSize)
+        .disabled(isRetrying || isDisabled)
+    }
+}
+
 struct ErrorBannerView: View {
     let message: String
     var onDismiss: (() -> Void)?

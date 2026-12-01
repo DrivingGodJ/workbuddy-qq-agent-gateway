@@ -14,11 +14,28 @@ struct ConversationInspector: View {
     @Bindable var appState: AppState
     @State private var selectedTab: InspectorTab = .settings
 
+    private func tabTitle(for tab: InspectorTab) -> String {
+        switch tab {
+        case .subscriptions:
+            let count = target.failedSubscriptions.count
+            if count == 1 { return "订阅 (!)" }
+            if count > 1 { return "订阅 (\(count)!)" }
+            return tab.rawValue
+        case .session:
+            if target.hasAnyConversationError && target.failedSubscriptions.isEmpty {
+                return "会话 (!)"
+            }
+            return tab.rawValue
+        default:
+            return tab.rawValue
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             Picker("检查器标签", selection: $selectedTab) {
                 ForEach(InspectorTab.allCases) { tab in
-                    Text(tab.rawValue).tag(tab)
+                    Text(tabTitle(for: tab)).tag(tab)
                 }
             }
             .pickerStyle(.segmented)
@@ -479,12 +496,19 @@ private struct ConversationSubscriptionsTab: View {
                     .padding(.vertical, 12)
             } else {
                 ForEach(subscriptions) { sub in
+                    let isRetryingThis = appState.isRetryingSubscription(sub.id)
+                    let isRetryDisabled = appState.isTargetBusy(target)
+                        || appState.isRetryingConversation(target)
+                        || isRetryingThis
                     GroupBox {
                         VStack(alignment: .leading, spacing: 6) {
-                            HStack {
-                                Text(sub.sourceGroupName ?? "群 \(sub.sourceGroupId)")
+                            HStack(spacing: 6) {
+                                Text(sub.resolvedSourceName)
                                     .font(.callout.weight(.semibold))
                                 Spacer()
+                                if sub.enabled && sub.hasError {
+                                    StatusPill(text: "失败", color: .red, systemImage: "exclamationmark.triangle.fill")
+                                }
                                 StatusPill(text: sub.enabled ? "已启用" : "已停用", color: sub.enabled ? .green : .secondary)
                             }
                             Text("来源群号：\(sub.sourceGroupId)")
@@ -498,12 +522,34 @@ private struct ConversationSubscriptionsTab: View {
                                     .font(.caption)
                                     .foregroundStyle(.orange)
                             }
-                            if let err = sub.state?.lastError {
-                                Text(err)
-                                    .font(.caption)
-                                    .foregroundStyle(.red)
+                            if let err = sub.trimmedLastError {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(err)
+                                        .font(.caption)
+                                        .foregroundStyle(.red)
+                                        .textSelection(.enabled)
+                                    if let errAt = sub.state?.lastErrorAt, !errAt.isEmpty {
+                                        Text("失败时间：\(DateFormatting.shortTime(errAt))")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                .padding(8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
                             }
-                            HStack {
+                            HStack(spacing: 8) {
+                                if sub.enabled && sub.hasError {
+                                    RetryActionButton(
+                                        title: "重试",
+                                        isRetrying: isRetryingThis,
+                                        isDisabled: isRetryDisabled,
+                                        controlSize: .small
+                                    ) {
+                                        Task { await appState.retrySubscription(sub) }
+                                    }
+                                    .help("重试此消息订阅")
+                                }
                                 Button("编辑") {
                                     editingSubscription = sub
                                     showFormSheet = true
@@ -681,10 +727,31 @@ private struct ConversationMaintenanceTab: View {
                     Task { await runAction("session") }
                 }
                 .frame(maxWidth: .infinity)
-                Button("重试待处理消息") {
-                    Task { await runAction("retry") }
+                if target.hasAnyConversationError {
+                    RetryActionButton(
+                        title: "重试待处理消息",
+                        isRetrying: appState.isRetryingConversation(target),
+                        isDisabled: appState.isTargetBusy(target),
+                        fullWidth: true
+                    ) {
+                        Task { await appState.retryConversation(target) }
+                    }
+                } else {
+                    Button {
+                        Task { await appState.retryConversation(target) }
+                    } label: {
+                        HStack(spacing: 5) {
+                            if appState.isRetryingConversation(target) {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                            }
+                            Text(appState.isRetryingConversation(target) ? "正在重试…" : "重试待处理消息")
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .disabled(appState.isTargetBusy(target) || appState.isRetryingConversation(target))
                 }
-                .frame(maxWidth: .infinity)
                 Button("新建当前会话（清空工作区与记录）", role: .destructive) {
                     appState.pendingResetTarget = target
                 }

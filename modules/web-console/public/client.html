@@ -147,7 +147,15 @@
             </button>
           </div>
 
-          <p id="groupError" class="error-text" role="alert" hidden></p>
+          <div id="groupError" class="error-banner" role="alert" hidden>
+            <div class="error-banner-copy">
+              <strong id="groupErrorTitle" class="error-banner-title"></strong>
+              <span id="groupErrorText" class="error-banner-text"></span>
+            </div>
+            <div class="error-banner-actions">
+              <button id="groupErrorRetryButton" class="button retry-prominent error-banner-retry" type="button" data-retry-conversation>立即重试</button>
+            </div>
+          </div>
 
           <form id="composer" class="composer">
             <label class="sr-only" for="promptInput">向当前 Agent 会话发送 OWNER 消息</label>
@@ -167,7 +175,7 @@
           <div id="mobileReplyControls" class="phone-only"></div>
           <div class="inspector-tabs" role="tablist" aria-label="会话操作分类">
             <button id="inspectorTabBtnConfig" class="inspector-tab selected" type="button" role="tab" aria-selected="true" data-inspector-tab="config">参数</button>
-            <button id="inspectorTabBtnSubscriptions" class="inspector-tab" type="button" role="tab" aria-selected="false" data-inspector-tab="subscriptions">订阅 <span id="subscriptionCount" class="inline-count">0</span></button>
+            <button id="inspectorTabBtnSubscriptions" class="inspector-tab" type="button" role="tab" aria-selected="false" data-inspector-tab="subscriptions">订阅 <span id="subscriptionCount" class="inline-count">0</span><span id="subscriptionErrorBadge" class="inline-count error-count" hidden>0</span></button>
             <button id="inspectorTabBtnSession" class="inspector-tab" type="button" role="tab" aria-selected="false" data-inspector-tab="session">会话</button>
             <button id="inspectorTabBtnDiagnostics" class="inspector-tab" type="button" role="tab" aria-selected="false" data-inspector-tab="diagnostics">诊断</button>
           </div>
@@ -264,7 +272,7 @@
                 </dl>
                 <div class="stack-actions">
                   <button id="sessionButton" class="button ghost" type="button">查看会话 ID</button>
-                  <button id="retryButton" class="button ghost" type="button">重试待处理消息</button>
+                  <button id="retryButton" class="button ghost" type="button" data-retry-conversation>重试待处理消息</button>
                   <button id="resetButton" class="button danger" type="button">新建会话（清空工作区与记录）</button>
                 </div>
                 <div class="target-remove-section">

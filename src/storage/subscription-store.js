@@ -26,7 +26,10 @@ export class SubscriptionStore {
     for (const subscription of Object.values(this.state.subscriptions)) {
       subscription.state.processingUntilSequence = null;
       subscription.state.processingUntilMessageId = null;
-      if (isTransientTurnCollision(subscription.state.lastError)) subscription.state.lastError = null;
+      if (isTransientTurnCollision(subscription.state.lastError)) {
+        subscription.state.lastError = null;
+        subscription.state.lastErrorAt = null;
+      }
       for (const collection of subscription.state.collections) {
         if (collection.status === "processing") collection.status = "collecting";
       }
@@ -228,6 +231,7 @@ export class SubscriptionStore {
     let changed = false;
     const subscriptions = Object.values(this.state.subscriptions)
       .filter((item) => item.enabled && item.targetType === targetType && item.targetId === String(targetId))
+      .filter((item) => !item.state.lastError)
       .filter((item) => !mode || item.mode === mode);
     if (mode === SUBSCRIPTION_MODE.AUTO) subscriptions.sort((left, right) => {
       const dueAt = (item) => Math.min(...item.state.collections
@@ -321,6 +325,7 @@ export class SubscriptionStore {
       subscription.state.processingUntilSequence = null;
       subscription.state.processingUntilMessageId = null;
       subscription.state.lastError = null;
+      subscription.state.lastErrorAt = null;
       const now = this.clock();
       subscription.state.notifiedFingerprints = recentNotificationReceipts([
         ...(subscription.state.notifiedFingerprints || []),
@@ -340,10 +345,13 @@ export class SubscriptionStore {
 
   async failClaims(contexts, error) {
     const transientCollision = isTransientTurnCollision(error?.message || error);
+    const errorMessage = transientCollision ? null : (String(error?.message || error || "").slice(0, 2000) || null);
+    const failedAt = errorMessage ? this.clock().toISOString() : null;
     for (const context of contexts || []) {
       const subscription = this.state.subscriptions[context.subscriptionId];
       if (!subscription) continue;
-      subscription.state.lastError = transientCollision ? null : String(error?.message || error).slice(0, 2000);
+      subscription.state.lastError = errorMessage;
+      subscription.state.lastErrorAt = failedAt;
       if (transientCollision) {
         this.transientRetryAt.set(targetKey(subscription.targetType, subscription.targetId), this.clock().getTime() + 10_000);
       }
@@ -357,9 +365,13 @@ export class SubscriptionStore {
       if (!subscription.enabled || subscription.targetType !== targetType || subscription.targetId !== String(targetId)) continue;
       if (!subscription.state.lastError) continue;
       subscription.state.lastError = null;
+      subscription.state.lastErrorAt = null;
       count += 1;
     }
-    if (count) await this.save();
+    if (count) {
+      this.transientRetryAt.delete(targetKey(targetType, targetId));
+      await this.save();
+    }
     return count;
   }
 
@@ -369,10 +381,34 @@ export class SubscriptionStore {
       if (!subscription.enabled || subscription.targetType !== targetType || subscription.targetId !== String(targetId)) continue;
       if (!rateLimitResumeAt(subscription.state.lastError)) continue;
       subscription.state.lastError = null;
+      subscription.state.lastErrorAt = null;
       count += 1;
     }
-    if (count) await this.save();
+    if (count) {
+      this.transientRetryAt.delete(targetKey(targetType, targetId));
+      await this.save();
+    }
     return count;
+  }
+
+  async retrySubscription(id) {
+    const subscription = this.state.subscriptions[String(id || "")];
+    if (!subscription) return null;
+    if (!subscription.enabled) {
+      const error = new Error("Subscription is disabled");
+      error.code = "SUBSCRIPTION_DISABLED";
+      error.statusCode = 409;
+      throw error;
+    }
+    const hadError = Boolean(subscription.state.lastError || subscription.state.lastErrorAt);
+    subscription.state.lastError = null;
+    subscription.state.lastErrorAt = null;
+    this.transientRetryAt.delete(targetKey(subscription.targetType, subscription.targetId));
+    await this.save();
+    return {
+      subscription: this.publicSubscription(subscription),
+      hadError
+    };
   }
 
   publicSources(metadata = {}, targetViews = {}, { dispatchEnabled = true } = {}) {
@@ -442,7 +478,8 @@ export class SubscriptionStore {
         processingUntilMessageId: subscription.state.processingUntilMessageId,
         lastConsumedMessageId: subscription.state.lastConsumedMessageId,
         lastCompletedAt: subscription.state.lastCompletedAt,
-        lastError: subscription.state.lastError
+        lastError: subscription.state.lastError,
+        lastErrorAt: subscription.state.lastErrorAt || null
       }
     };
   }
@@ -616,7 +653,10 @@ function subscriptionProgress(subscription, source, target, { dispatchEnabled, n
     pendingCount,
     collectionDeadline,
     lastCompletedAt: subscription.state.lastCompletedAt || null,
-    lastError: subscription.state.lastError || (delivery && !target?.activeReply?.running ? target?.lastError || "QQ 发送尚未完成" : null)
+    lastError: subscription.state.lastError || (delivery && !target?.activeReply?.running ? target?.lastError || "QQ 发送尚未完成" : null),
+    lastErrorAt: subscription.state.lastError
+      ? (subscription.state.lastErrorAt || null)
+      : (delivery && !target?.activeReply?.running ? target?.failedDelivery?.failedAt || null : null)
   };
 }
 
@@ -636,7 +676,8 @@ function createSubscriptionState(latestSequence = 0) {
     processingUntilMessageId: null,
     contextByTrigger: {},
     notifiedFingerprints: [],
-    lastError: null
+    lastError: null,
+    lastErrorAt: null
   };
 }
 
@@ -675,7 +716,11 @@ function normalizeState(value, now) {
         lastCompletedAt: raw.state?.lastCompletedAt || (raw.state?.collections || [])
           .filter((item) => item.status === "completed" && item.completedAt)
           .map((item) => item.completedAt).sort().at(-1) || null,
-        contextByTrigger: normalizeContextMap(raw.state?.contextByTrigger)
+        contextByTrigger: normalizeContextMap(raw.state?.contextByTrigger),
+        lastError: raw.state?.lastError ? String(raw.state.lastError).slice(0, 2000) : null,
+        lastErrorAt: raw.state?.lastError && typeof raw.state?.lastErrorAt === "string" && raw.state.lastErrorAt.trim()
+          ? raw.state.lastErrorAt.trim()
+          : null
       }
     };
     // Migrate legacy background subscriptions without resetting notices,
