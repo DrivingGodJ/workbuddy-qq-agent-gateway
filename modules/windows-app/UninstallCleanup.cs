@@ -69,7 +69,7 @@ internal static class UninstallCleanup
         foreach (var (target, directory) in files)
         {
             if (target is null) continue;
-            if (directory) Directory.Delete(target, recursive: true);
+            if (directory) DeleteDirectoryClearingReadOnly(target);
             else File.Delete(target);
         }
         InstallerIntegration.RemoveAutoStart();
@@ -214,7 +214,7 @@ internal static class UninstallCleanup
         string? imageId = null;
         if (deleteImage)
         {
-            imageReference ??= DesktopSettings.Load().Image;
+            imageReference ??= TryLoadSavedImage();
             imageId = await InspectImageAsync(Run, imageReference);
             if (imageId is not null)
             {
@@ -233,6 +233,35 @@ internal static class UninstallCleanup
         }
     }
 
+    private static void DeleteDirectoryClearingReadOnly(string target)
+    {
+        var remaining = new Stack<DirectoryInfo>();
+        remaining.Push(new DirectoryInfo(target));
+        while (remaining.TryPop(out var dir))
+        {
+            foreach (var item in dir.EnumerateFileSystemInfos())
+            {
+                if ((item.Attributes & FileAttributes.ReadOnly) != 0)
+                    item.Attributes &= ~FileAttributes.ReadOnly;
+                if (item is DirectoryInfo child) remaining.Push(child);
+            }
+        }
+        var rootInfo = new DirectoryInfo(target);
+        if ((rootInfo.Attributes & FileAttributes.ReadOnly) != 0)
+            rootInfo.Attributes &= ~FileAttributes.ReadOnly;
+        Directory.Delete(target, recursive: true);
+    }
+
+    private static string? TryLoadSavedImage()
+    {
+        try { return DesktopSettings.Load().Image; }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException
+            or System.Security.Cryptography.CryptographicException or JsonException)
+        {
+            return null;
+        }
+    }
+
     private static bool HasSnowLumaSetupRecord()
     {
         try { return !string.IsNullOrWhiteSpace(DesktopSettings.Load().Image); }
@@ -244,7 +273,7 @@ internal static class UninstallCleanup
         }
     }
 
-    private static async Task<string?> InspectImageAsync(Func<string[], Task<string>> run, string reference)
+    private static async Task<string?> InspectImageAsync(Func<string[], Task<string>> run, string? reference)
     {
         if (string.IsNullOrWhiteSpace(reference)) return null;
         try

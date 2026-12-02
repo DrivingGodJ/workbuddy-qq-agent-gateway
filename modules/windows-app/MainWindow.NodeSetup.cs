@@ -4,7 +4,7 @@ namespace WorkBuddyQQGateway;
 
 public sealed partial class MainWindow
 {
-    private static StackPanel BuildNodeSetupControls(Func<Func<Task>, Task> runStepAsync, Func<Func<Task>, Task> runSetupAsync,
+    private StackPanel BuildNodeSetupControls(Func<Func<Task>, Task> runStepAsync, Func<Func<Task>, Task> runSetupAsync,
         Action<SetupProgress> progress, TextBlock message)
     {
         var panel = new StackPanel { Spacing = 6 };

@@ -130,7 +130,7 @@ public sealed partial class MainWindow
                     MinHeight = 24
                 };
                 ToolTipService.SetToolTip(addButton, kind == "group" ? "从机器人已加入的群添加白名单" : "添加私聊 QQ 号白名单");
-                addButton.Click += async (_, _) => await OpenAddTargetAsync(kind);
+                addButton.Click += async (_, _) => await RunUiActionAsync(() => OpenAddTargetAsync(kind));
                 Grid.SetColumn(addButton, 1);
                 sectionHeader.Children.Add(addButton);
             }
@@ -295,7 +295,7 @@ public sealed partial class MainWindow
         }
     }
 
-    private static Button HeaderIconButton(string glyph, string label, bool enabled, Func<Task> run, bool destructive = false)
+    private Button HeaderIconButton(string glyph, string label, bool enabled, Func<Task> run, bool destructive = false)
     {
         var content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5 };
         var icon = new FontIcon { Glyph = glyph, FontSize = 13 };
@@ -312,6 +312,10 @@ public sealed partial class MainWindow
         {
             button.IsEnabled = false;
             try { await run(); }
+            catch (Exception error)
+            {
+                if (!quitting) ShowStatus("操作失败", error.Message, InfoBarSeverity.Error);
+            }
             finally { button.IsEnabled = enabled; }
         };
         return button;
@@ -454,7 +458,7 @@ public sealed partial class MainWindow
         });
     }
 
-    private static Button TargetButton(string label, Func<Task> run, bool enabled)
+    private Button TargetButton(string label, Func<Task> run, bool enabled)
     {
         var button = Button(label, run);
         button.IsEnabled = enabled;
@@ -519,6 +523,7 @@ public sealed partial class MainWindow
 
     private async Task OpenAddTargetAsync(string kind)
     {
+        if (dialogOpen || quitting || Root.XamlRoot is null) return;
         var page = new StackPanel { Spacing = 10, MinWidth = 420 };
         var choice = new ComboBox { Header = kind == "group" ? "选择机器人已加入的群" : "从机器人好友列表选择（可选）", HorizontalAlignment = HorizontalAlignment.Stretch };
         var status = Muted("");
@@ -565,6 +570,6 @@ public sealed partial class MainWindow
             finally { deferral.Complete(); }
         };
         _ = LoadAsync();
-        await dialog.ShowAsync();
+        await ShowDialogSafelyAsync(dialog);
     }
 }

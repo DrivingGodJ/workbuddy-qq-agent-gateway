@@ -29,9 +29,9 @@ internal static class WindowsDependencySetup
         new("华为云 PyPI 镜像", "https://repo.huaweicloud.com/repository/pypi/simple")
     ];
 
-    public static async Task<string> PrepareLoginCliAsync(string root, Action<SetupProgress> progress)
+    public static async Task<string> PrepareLoginCliAsync(string root, Action<SetupProgress> progress, CancellationToken cancellation = default)
     {
-        await LoginCliGate.WaitAsync();
+        await LoginCliGate.WaitAsync(cancellation);
         try
         {
             var directory = Path.Combine(root, "login-cli-" + LoginCliVersion);
@@ -39,13 +39,16 @@ internal static class WindowsDependencySetup
             if (File.Exists(executable)) return executable;
 
             var log = Path.Combine(GatewayRuntime.LogsDirectory, "sdk-setup.log");
+            Directory.CreateDirectory(root);
             using var staging = new InstallerStaging(root, log);
             var archive = Path.Combine(staging.DirectoryPath, "login-cli.zip");
-            await InstallerSources.DownloadAsync(archive, LoginCliSha256, LoginCliSources, progress, log, TimeSpan.FromMinutes(4));
+            await InstallerSources.DownloadAsync(archive, LoginCliSha256, LoginCliSources, progress, log, TimeSpan.FromMinutes(4), cancellation);
             progress(new("正在解压 WorkBuddy 登录工具…"));
             var extracted = Path.Combine(staging.DirectoryPath, "login-cli");
-            await Task.Run(() => ZipFile.ExtractToDirectory(archive, extracted));
+            await Task.Run(() => ZipFile.ExtractToDirectory(archive, extracted), cancellation);
+            cancellation.ThrowIfCancellationRequested();
             if (!File.Exists(Path.Combine(extracted, "codebuddy.exe"))) throw new IOException("登录工具压缩包缺少程序文件。");
+            if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
             Directory.Move(extracted, directory);
             return executable;
         }
@@ -79,10 +82,12 @@ internal static class WindowsDependencySetup
                 progress(new("正在解压 Python 3.13…"));
                 var extracted = Path.Combine(staging.DirectoryPath, "extracted");
                 await Task.Run(() => ZipFile.ExtractToDirectory(archive, extracted));
+                if (Directory.Exists(tools)) Directory.Delete(tools, recursive: true);
                 Directory.Move(Path.Combine(extracted, "tools"), tools);
             }
+            if (Directory.Exists(venv)) Directory.Delete(venv, recursive: true);
             await RetryAsync("创建 Python 环境", progress, log,
-                () => PythonAsync(basePython, ["-I", "-m", "venv", venv], 4, log));
+                () => PythonAsync(basePython, ["-I", "-m", "venv", "--clear", venv], 4, log));
             using var wheels = new InstallerStaging(root, log);
             await DownloadSdkAsync(python, requirements, wheels.DirectoryPath, progress, log);
             await RetryAsync("安装 WorkBuddy SDK 和图像组件", progress, log,
@@ -123,7 +128,7 @@ internal static class WindowsDependencySetup
 
     private static async Task PythonAsync(string python, string[] arguments, int minutes, string log, Action<string>? onOutputLine = null)
     {
-        var output = await GatewayRuntime.RunAsync(python, arguments, minutes, environment: new()
+        var output = await GatewayRuntime.RunAsync(python, ["-X", "utf8", ..arguments], minutes, environment: new()
         {
             ["PYTHONUTF8"] = "1",
             ["PIP_CONFIG_FILE"] = "nul"

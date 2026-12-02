@@ -230,7 +230,7 @@ public sealed partial class MainWindow
         ToolTipService.SetToolTip(removeButton, canDelete
             ? "删除会话并清理工作目录与记录"
             : (target.Linked ? "请先解除共享群上下文关联" : "会话运行中，暂不可删除"));
-        removeButton.Click += async (_, _) => await DeleteTargetAsync(target);
+        removeButton.Click += async (_, _) => await RunUiActionAsync(() => DeleteTargetAsync(target));
 
         var rowGrid = new Grid { ColumnSpacing = 2 };
         rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -246,20 +246,20 @@ public sealed partial class MainWindow
             Icon = new FontIcon { Glyph = "\uE72C" },
             IsEnabled = canReset
         };
-        resetItem.Click += async (_, _) => await ResetTargetAsync(target);
+        resetItem.Click += async (_, _) => await RunUiActionAsync(() => ResetTargetAsync(target));
         var toggleItem = new MenuFlyoutItem
         {
             Text = replyEnabled ? "暂停回复当前会话" : "允许回复当前会话",
             Icon = new FontIcon { Glyph = replyEnabled ? "\uE74F" : "\uE767" }
         };
-        toggleItem.Click += async (_, _) => await RunWorkspaceActionAsync(target.Route + "/reply-enabled", new { enabled = !replyEnabled });
+        toggleItem.Click += async (_, _) => await RunUiActionAsync(() => RunWorkspaceActionAsync(target.Route + "/reply-enabled", new { enabled = !replyEnabled }));
         var deleteItem = new MenuFlyoutItem
         {
             Text = "删除网关会话…",
             Icon = new FontIcon { Glyph = "\uE74D" },
             IsEnabled = canDelete
         };
-        deleteItem.Click += async (_, _) => await DeleteTargetAsync(target);
+        deleteItem.Click += async (_, _) => await RunUiActionAsync(() => DeleteTargetAsync(target));
         flyout.Items.Add(resetItem);
         flyout.Items.Add(toggleItem);
         flyout.Items.Add(new MenuFlyoutSeparator());
@@ -757,7 +757,7 @@ public sealed partial class MainWindow
             Style = (Style)Application.Current.Resources["AccentButtonStyle"],
             IsEnabled = !isRetryDisabled
         };
-        retryBtn.Click += async (_, _) => await RetryTargetAsync(target);
+        retryBtn.Click += async (_, _) => await RunUiActionAsync(() => RetryTargetAsync(target));
         Grid.SetColumn(retryBtn, 1);
         footerGrid.Children.Add(retryBtn);
         rootStack.Children.Add(footerGrid);
@@ -817,7 +817,7 @@ public sealed partial class MainWindow
                 IsEnabled = subEnabled && !target.Busy && !isRetryingTarget && !retryingThis
             };
             ToolTipService.SetToolTip(btn, subEnabled ? "重试此消息订阅" : "该订阅已停用，请先启用后再重试");
-            btn.Click += async (_, _) => await RetrySubscriptionAsync(sub);
+            btn.Click += async (_, _) => await RunUiActionAsync(() => RetrySubscriptionAsync(sub));
             Grid.SetColumn(btn, 2);
             topRow.Children.Add(btn);
         }

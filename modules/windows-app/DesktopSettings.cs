@@ -5,6 +5,7 @@ namespace WorkBuddyQQGateway;
 
 internal sealed class DesktopSettings
 {
+    private static readonly object SaveGate = new();
     public string OwnerQq { get; set; } = "";
     public string BotQq { get; set; } = "";
     public string HubToken { get; set; } = NewToken();
@@ -41,13 +42,27 @@ internal sealed class DesktopSettings
 
     public void Save()
     {
-        Directory.CreateDirectory(DataDirectory);
         var bytes = JsonSerializer.SerializeToUtf8Bytes(this);
         try
         {
-            var temporary = SettingsFile + ".new";
-            File.WriteAllBytes(temporary, ProtectedData.Protect(bytes, null, DataProtectionScope.CurrentUser));
-            File.Move(temporary, SettingsFile, overwrite: true);
+            var encrypted = ProtectedData.Protect(bytes, null, DataProtectionScope.CurrentUser);
+            lock (SaveGate)
+            {
+                Directory.CreateDirectory(DataDirectory);
+                var temporary = Path.Combine(DataDirectory, $"desktop.dpapi.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp");
+                try
+                {
+                    File.WriteAllBytes(temporary, encrypted);
+                    File.Move(temporary, SettingsFile, overwrite: true);
+                }
+                catch
+                {
+                    try { if (File.Exists(temporary)) File.Delete(temporary); }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                    throw;
+                }
+            }
         }
         finally { CryptographicOperations.ZeroMemory(bytes); }
     }

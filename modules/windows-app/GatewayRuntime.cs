@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
@@ -28,7 +29,16 @@ internal sealed partial class GatewayRuntime(DesktopSettings settings) : IDispos
     private readonly SemaphoreSlim gate = new(1);
     private Process? process;
     public string? LastLog { get; private set; }
-    public bool Running => process is { HasExited: false };
+    public bool Running
+    {
+        get
+        {
+            var current = Volatile.Read(ref process);
+            if (current is null) return false;
+            try { return !current.HasExited; }
+            catch (Exception error) when (error is InvalidOperationException or ObjectDisposedException or Win32Exception) { return false; }
+        }
+    }
 
     public static string? Node => FindExecutable("node.exe",
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "nodejs", "node.exe"),
@@ -89,6 +99,7 @@ internal sealed partial class GatewayRuntime(DesktopSettings settings) : IDispos
             Set(start, "WORKBUDDY_QQ_HA_TOKEN", settings.HomeAssistantToken);
             Set(start, "WORKBUDDY_QQ_HA_GREETING_SPEAKER", settings.HomeAssistantSpeaker);
             Set(start, "WORKBUDDY_QQ_SPEAKER_WEATHER_LOCATION", settings.SpeakerLocation);
+            LastLog = null;
             var child = new Process { StartInfo = start };
             child.OutputDataReceived += (_, e) => WriteLog(e.Data);
             child.ErrorDataReceived += (_, e) => WriteLog(e.Data);
@@ -96,10 +107,18 @@ internal sealed partial class GatewayRuntime(DesktopSettings settings) : IDispos
             process = child;
             child.BeginOutputReadLine();
             child.BeginErrorReadLine();
-            for (int i = 0; i < 36 && Running; i++)
+            try
             {
-                if (await OwnHealthAsync()) return;
-                await Task.Delay(250, cancellation);
+                for (int i = 0; i < 36 && Running; i++)
+                {
+                    if (await OwnHealthAsync()) return;
+                    await Task.Delay(250, cancellation);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                StopProcess();
+                throw;
             }
             StopProcess();
             throw new IOException("网关启动失败。请检查端口和日志。" + (LastLog is { Length: > 0 } ? "\n" + LastLog : ""));
@@ -123,9 +142,11 @@ internal sealed partial class GatewayRuntime(DesktopSettings settings) : IDispos
         {
             using var deadline = new CancellationTokenSource(TimeSpan.FromMilliseconds(800));
             var health = await client.GetFromJsonAsync<JsonElement>(Origin + "/api/health", deadline.Token);
-            return health.TryGetProperty("pid", out var pid) && pid.TryGetInt32(out var value) && value == process?.Id;
+            var current = Volatile.Read(ref process);
+            if (current is null) return false;
+            return health.TryGetProperty("pid", out var pid) && pid.TryGetInt32(out var value) && value == current.Id;
         }
-        catch (Exception e) when (e is HttpRequestException or OperationCanceledException or JsonException) { return false; }
+        catch (Exception e) when (e is HttpRequestException or OperationCanceledException or JsonException or ObjectDisposedException or InvalidOperationException) { return false; }
     }
 
     public async Task<JsonElement> ApiAsync(string path, object? body = null, CancellationToken cancellation = default)
@@ -136,9 +157,20 @@ internal sealed partial class GatewayRuntime(DesktopSettings settings) : IDispos
         using var response = await client.SendAsync(request, cancellation);
         if (!response.IsSuccessStatusCode)
         {
-            var error = await response.Content.ReadFromJsonAsync<JsonElement>(cancellationToken: cancellation);
-            throw new InvalidOperationException(error.TryGetProperty("error", out var detail)
-                ? detail.GetString() : $"HTTP {(int)response.StatusCode}");
+            var rawError = await response.Content.ReadAsStringAsync(cancellation);
+            string? detail = null;
+            if (!string.IsNullOrWhiteSpace(rawError))
+            {
+                try
+                {
+                    var error = JsonSerializer.Deserialize<JsonElement>(rawError);
+                    if (error.ValueKind == JsonValueKind.Object && error.TryGetProperty("error", out var detailProp))
+                        detail = detailProp.GetString();
+                }
+                catch (JsonException) { }
+            }
+            throw new InvalidOperationException(string.IsNullOrWhiteSpace(detail)
+                ? $"HTTP {(int)response.StatusCode}" : detail);
         }
         return await response.Content.ReadFromJsonAsync<JsonElement>(cancellationToken: cancellation);
     }
@@ -173,8 +205,8 @@ internal sealed partial class GatewayRuntime(DesktopSettings settings) : IDispos
     public static Task PreparePythonAsync(Action<SetupProgress> progress) => WindowsDependencySetup.PrepareSdkAsync(
         PythonDirectory, Path.Combine(Gateway, "modules", "workbuddy-agent", "windows-requirements.txt"), progress);
 
-    public static Task<string> PrepareLoginCliAsync(Action<SetupProgress> progress) =>
-        WindowsDependencySetup.PrepareLoginCliAsync(PythonDirectory, progress);
+    public static Task<string> PrepareLoginCliAsync(Action<SetupProgress> progress, CancellationToken cancellation = default) =>
+        WindowsDependencySetup.PrepareLoginCliAsync(PythonDirectory, progress, cancellation);
 
     public static string? FindExistingLoginCli()
     {
@@ -420,7 +452,8 @@ internal sealed partial class GatewayRuntime(DesktopSettings settings) : IDispos
         }
         catch (OperationCanceledException)
         {
-            if (!command.HasExited) command.Kill(entireProcessTree: true);
+            try { if (!command.HasExited) command.Kill(entireProcessTree: true); }
+            catch (Exception killError) when (killError is InvalidOperationException or Win32Exception) { }
             cancellation.ThrowIfCancellationRequested();
             throw new IOException(Path.GetFileName(executable) + " 执行超时");
         }
@@ -488,11 +521,16 @@ internal sealed partial class GatewayRuntime(DesktopSettings settings) : IDispos
 
     private void StopProcess()
     {
-        if (process is null) return;
-        if (!process.HasExited) process.Kill(entireProcessTree: true);
-        process.WaitForExit(3500);
-        process.Dispose();
-        process = null;
+        var current = Interlocked.Exchange(ref process, null);
+        if (current is null) return;
+        try
+        {
+            if (!current.HasExited) current.Kill(entireProcessTree: true);
+        }
+        catch (Exception error) when (error is InvalidOperationException or Win32Exception) { }
+        try { current.WaitForExit(3500); }
+        catch (Exception error) when (error is InvalidOperationException or Win32Exception) { }
+        current.Dispose();
     }
 
     public void Dispose()

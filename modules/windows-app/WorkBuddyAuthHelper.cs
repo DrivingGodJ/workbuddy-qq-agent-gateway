@@ -221,7 +221,7 @@ internal sealed partial class WorkBuddyAuthHelper
             try
             {
                 onStage?.Invoke("正在准备 WorkBuddy 登录工具…");
-                var cli = await GatewayRuntime.PrepareLoginCliAsync(progress => onProgress?.Invoke(progress));
+                var cli = await GatewayRuntime.PrepareLoginCliAsync(progress => onProgress?.Invoke(progress), sessionCts.Token);
                 sessionCts.Token.ThrowIfCancellationRequested();
 
                 Directory.CreateDirectory(GatewayRuntime.RuntimeDirectory);
@@ -294,7 +294,7 @@ internal sealed partial class WorkBuddyAuthHelper
             try
             {
                 onStage?.Invoke("正在准备 WorkBuddy 登录工具…");
-                var cli = await GatewayRuntime.PrepareLoginCliAsync(progress => onProgress?.Invoke(progress));
+                var cli = await GatewayRuntime.PrepareLoginCliAsync(progress => onProgress?.Invoke(progress), sessionCts.Token);
                 sessionCts.Token.ThrowIfCancellationRequested();
 
                 Directory.CreateDirectory(GatewayRuntime.RuntimeDirectory);
@@ -436,154 +436,166 @@ internal sealed partial class WorkBuddyAuthHelper
         var lastProbeAt = DateTimeOffset.MinValue;
         var probeRunning = 0;
         var probeConfirmedLogin = 0;
+        Task? activeProbeTask = null;
         var succeeded = false;
         string? loginError = null;
         var deadline = DateTimeOffset.UtcNow + LoginTimeout;
 
-        while (DateTimeOffset.UtcNow < deadline)
+        try
         {
-            sessionCts.Token.ThrowIfCancellationRequested();
-            if (Volatile.Read(ref probeConfirmedLogin) != 0)
+            while (DateTimeOffset.UtcNow < deadline)
             {
-                succeeded = true;
-                break;
-            }
-
-            var delta = pty.ReadDelta(ref cursor);
-            if (delta.Length > 0)
-            {
-                accumulated.Append(delta);
-                var strippedDelta = StripAnsi(delta).Trim();
-                if (strippedDelta.Length > 0) onLog?.Invoke(strippedDelta);
-            }
-
-            var raw = accumulated.ToString();
-            var clean = StripAnsi(raw);
-            var cleanLower = clean.ToLowerInvariant();
-
-            if (!trustedFolder && (cleanLower.Contains("do you trust", StringComparison.Ordinal)
-                || cleanLower.Contains("trust folder", StringComparison.Ordinal)))
-            {
-                trustedFolder = true;
-                onStage?.Invoke("已自动确认工作目录，正在拉起登录菜单…");
-                pty.Send("\r");
-            }
-
-            var menuSearchSlice = menuScanOffset < cleanLower.Length ? cleanLower[menuScanOffset..] : string.Empty;
-            if (!selectedMethod && menuSearchSlice.Contains("select login method", StringComparison.Ordinal))
-            {
-                selectedMethod = true;
-                onStage?.Invoke($"已自动选择{GetDisplayLabel(site)}，正在获取登录链接…");
-                if (site == WorkBuddyLoginSite.Chinese)
-                {
-                    pty.Send("\r");
-                }
-                else
-                {
-                    pty.Send("\x1b[B");
-                    await Task.Delay(200, sessionCts.Token);
-                    pty.Send("\r");
-                }
-            }
-
-            if (!selectedMethod && !sentSlashCommand
-                && (cleanLower.Contains("codebuddy code", StringComparison.Ordinal)
-                    || cleanLower.Contains("tips for getting started", StringComparison.Ordinal)))
-            {
-                if (bannerSeenAt is null)
-                {
-                    bannerSeenAt = DateTimeOffset.UtcNow;
-                }
-                else if (DateTimeOffset.UtcNow - bannerSeenAt.Value >= TimeSpan.FromSeconds(1.8))
-                {
-                    sentSlashCommand = true;
-                    menuScanOffset = cleanLower.Length;
-                    if (switchAccount)
-                    {
-                        effectiveAlreadyLoggedIn = false;
-                        onStage?.Invoke("检测到已有登录会话，正在退出当前账号并拉起登录菜单…");
-                        pty.Send("/logout");
-                    }
-                    else
-                    {
-                        effectiveAlreadyLoggedIn = true;
-                        onStage?.Invoke("检测到已有会话，正在唤起账号登录选择菜单…");
-                        pty.Send("/login");
-                    }
-                    await Task.Delay(150, sessionCts.Token);
-                    pty.Send("\r");
-                }
-            }
-
-            if (openedUrl is null && ExtractLoginUrl(raw) is { } url)
-            {
-                openedUrl = url;
-                urlCapturedRawLength = raw.Length;
-                onAuthUrl?.Invoke(url);
-                onStage?.Invoke("已在浏览器打开登录页面，请完成授权（可随时点「取消登录」）…");
-            }
-
-            if (selectedMethod && openedUrl is not null && raw.Length > urlCapturedRawLength)
-            {
-                var afterUrlLower = StripAnsi(raw[urlCapturedRawLength..]).ToLowerInvariant();
-                if (LoginSuccessMarkers.Any(marker => afterUrlLower.Contains(marker, StringComparison.Ordinal))
-                    || afterUrlLower.Contains("tips for getting started", StringComparison.Ordinal)
-                    || afterUrlLower.Contains("codebuddy code", StringComparison.Ordinal))
+                sessionCts.Token.ThrowIfCancellationRequested();
+                if (Volatile.Read(ref probeConfirmedLogin) != 0)
                 {
                     succeeded = true;
                     break;
                 }
-                if (afterUrlLower.Contains("failed to login", StringComparison.Ordinal))
-                {
-                    loginError = "登录失败，请重试或切换为手动终端登录。";
-                    break;
-                }
-            }
 
-            if (!effectiveAlreadyLoggedIn && openedUrl is not null && DateTimeOffset.UtcNow - lastProbeAt >= ProbeInterval)
-            {
-                if (Interlocked.CompareExchange(ref probeRunning, 1, 0) == 0)
+                var delta = pty.ReadDelta(ref cursor);
+                if (delta.Length > 0)
                 {
-                    lastProbeAt = DateTimeOffset.UtcNow;
-                    _ = Task.Run(async () =>
+                    accumulated.Append(delta);
+                    var strippedDelta = StripAnsi(delta).Trim();
+                    if (strippedDelta.Length > 0) onLog?.Invoke(strippedDelta);
+                }
+
+                var raw = accumulated.ToString();
+                var clean = StripAnsi(raw);
+                var cleanLower = clean.ToLowerInvariant();
+
+                if (!trustedFolder && (cleanLower.Contains("do you trust", StringComparison.Ordinal)
+                    || cleanLower.Contains("trust folder", StringComparison.Ordinal)))
+                {
+                    trustedFolder = true;
+                    onStage?.Invoke("已自动确认工作目录，正在拉起登录菜单…");
+                    pty.Send("\r");
+                }
+
+                var menuSearchSlice = menuScanOffset < cleanLower.Length ? cleanLower[menuScanOffset..] : string.Empty;
+                if (!selectedMethod && menuSearchSlice.Contains("select login method", StringComparison.Ordinal))
+                {
+                    selectedMethod = true;
+                    onStage?.Invoke($"已自动选择{GetDisplayLabel(site)}，正在获取登录链接…");
+                    if (site == WorkBuddyLoginSite.Chinese)
                     {
-                        try
-                        {
-                            var probe = await RunCliProcessAsync(
-                                cli,
-                                ["-p", "ping", "--model", "__probe__", "--permission-mode", "plan"],
-                                TimeSpan.FromSeconds(12),
-                                sessionCts.Token);
-                            if (ParseAuthProbeOutput(probe.CombinedOutput).LoggedIn)
-                            {
-                                Interlocked.Exchange(ref probeConfirmedLogin, 1);
-                            }
-                        }
-                        catch { }
-                        finally { Interlocked.Exchange(ref probeRunning, 0); }
-                    }, CancellationToken.None);
+                        pty.Send("\r");
+                    }
+                    else
+                    {
+                        pty.Send("\x1b[B");
+                        await Task.Delay(200, sessionCts.Token);
+                        pty.Send("\r");
+                    }
                 }
+
+                if (!selectedMethod && !sentSlashCommand
+                    && (cleanLower.Contains("codebuddy code", StringComparison.Ordinal)
+                        || cleanLower.Contains("tips for getting started", StringComparison.Ordinal)))
+                {
+                    if (bannerSeenAt is null)
+                    {
+                        bannerSeenAt = DateTimeOffset.UtcNow;
+                    }
+                    else if (DateTimeOffset.UtcNow - bannerSeenAt.Value >= TimeSpan.FromSeconds(1.8))
+                    {
+                        sentSlashCommand = true;
+                        menuScanOffset = cleanLower.Length;
+                        if (switchAccount)
+                        {
+                            effectiveAlreadyLoggedIn = false;
+                            onStage?.Invoke("检测到已有登录会话，正在退出当前账号并拉起登录菜单…");
+                            pty.Send("/logout");
+                        }
+                        else
+                        {
+                            effectiveAlreadyLoggedIn = true;
+                            onStage?.Invoke("检测到已有会话，正在唤起账号登录选择菜单…");
+                            pty.Send("/login");
+                        }
+                        await Task.Delay(150, sessionCts.Token);
+                        pty.Send("\r");
+                    }
+                }
+
+                if (openedUrl is null && ExtractLoginUrl(raw) is { } url)
+                {
+                    openedUrl = url;
+                    urlCapturedRawLength = raw.Length;
+                    onAuthUrl?.Invoke(url);
+                    onStage?.Invoke("已在浏览器打开登录页面，请完成授权（可随时点「取消登录」）…");
+                }
+
+                if (selectedMethod && openedUrl is not null && raw.Length > urlCapturedRawLength)
+                {
+                    var afterUrlLower = StripAnsi(raw[urlCapturedRawLength..]).ToLowerInvariant();
+                    if (LoginSuccessMarkers.Any(marker => afterUrlLower.Contains(marker, StringComparison.Ordinal))
+                        || afterUrlLower.Contains("tips for getting started", StringComparison.Ordinal)
+                        || afterUrlLower.Contains("codebuddy code", StringComparison.Ordinal))
+                    {
+                        succeeded = true;
+                        break;
+                    }
+                    if (afterUrlLower.Contains("failed to login", StringComparison.Ordinal))
+                    {
+                        loginError = "登录失败，请重试或切换为手动终端登录。";
+                        break;
+                    }
+                }
+
+                if (!effectiveAlreadyLoggedIn && openedUrl is not null && DateTimeOffset.UtcNow - lastProbeAt >= ProbeInterval)
+                {
+                    if (Interlocked.CompareExchange(ref probeRunning, 1, 0) == 0)
+                    {
+                        lastProbeAt = DateTimeOffset.UtcNow;
+                        activeProbeTask = Task.Run(async () =>
+                        {
+                            try
+                            {
+                                var probe = await RunCliProcessAsync(
+                                    cli,
+                                    ["-p", "ping", "--model", "__probe__", "--permission-mode", "plan"],
+                                    TimeSpan.FromSeconds(12),
+                                    sessionCts.Token);
+                                if (ParseAuthProbeOutput(probe.CombinedOutput).LoggedIn)
+                                {
+                                    Interlocked.Exchange(ref probeConfirmedLogin, 1);
+                                }
+                            }
+                            catch { }
+                            finally { Interlocked.Exchange(ref probeRunning, 0); }
+                        }, CancellationToken.None);
+                    }
+                }
+
+                if (pty.HasExited) break;
+                await Task.Delay(120, sessionCts.Token);
             }
 
-            if (pty.HasExited) break;
-            await Task.Delay(120, sessionCts.Token);
+            sessionCts.Token.ThrowIfCancellationRequested();
+
+            if (succeeded)
+            {
+                pty.Send("/exit");
+                await Task.Delay(150, CancellationToken.None);
+                pty.Send("\r");
+                await Task.Delay(350, CancellationToken.None);
+                return true;
+            }
+
+            if (loginError is not null) throw new IOException(loginError);
+            if (DateTimeOffset.UtcNow >= deadline)
+                throw new IOException("等待浏览器扫码登录超时（180秒），请重试或切换为手动终端登录。");
+            throw new IOException("登录进程意外退出，请重试或切换为手动终端登录。");
         }
-
-        sessionCts.Token.ThrowIfCancellationRequested();
-
-        if (succeeded)
+        finally
         {
-            pty.Send("/exit");
-            await Task.Delay(150, CancellationToken.None);
-            pty.Send("\r");
-            await Task.Delay(350, CancellationToken.None);
-            return true;
+            try { sessionCts.Cancel(); } catch (ObjectDisposedException) { }
+            if (activeProbeTask is not null)
+            {
+                try { await activeProbeTask; } catch { }
+            }
         }
-
-        if (loginError is not null) throw new IOException(loginError);
-        if (DateTimeOffset.UtcNow >= deadline)
-            throw new IOException("等待浏览器扫码登录超时（180秒），请重试或切换为手动终端登录。");
-        throw new IOException("登录进程意外退出，请重试或切换为手动终端登录。");
     }
 
     private void AttachActive(CancellationTokenSource cts, WindowsPseudoConsole? pty)

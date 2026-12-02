@@ -763,6 +763,19 @@ public sealed partial class MainWindow
         dialog.PrimaryButtonText = action;
         dialog.CloseButtonText = "取消";
         dialog.DefaultButton = ContentDialogButton.Close;
-        return await dialog.ShowAsync() == ContentDialogResult.Primary;
+        return await ShowDialogSafelyAsync(dialog) == ContentDialogResult.Primary;
+    }
+
+    private async Task ShowNoticeAsync(string title, string description, string closeText = "完成", string? copyText = null)
+    {
+        var dialog = CreateDialog(title, Body(description));
+        dialog.CloseButtonText = closeText;
+        if (!string.IsNullOrWhiteSpace(copyText))
+        {
+            dialog.PrimaryButtonText = "复制";
+            dialog.DefaultButton = ContentDialogButton.Close;
+        }
+        if (await ShowDialogSafelyAsync(dialog) == ContentDialogResult.Primary && !string.IsNullOrWhiteSpace(copyText))
+            TryCopy(copyText);
     }
 }

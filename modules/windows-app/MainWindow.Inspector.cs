@@ -136,7 +136,7 @@ public sealed partial class MainWindow
         var data = target!.Data;
         var detail = inspectorTab switch
         {
-            0 => $"{data.Get("agentConfig")}/{data.Get("contextLink")}/{data.Text("botRole")}",
+            0 => $"{data.Get("agentConfig")}/{data.Get("effectiveAgentConfig")}/{data.Get("contextLink")}/{data.Text("botRole")}",
             1 when showSubscriptionForm && subscriptionEditTarget == target.Key =>
                 "edit:" + (editingSubscription?.Text("id") ?? "new"),
             1 => $"{data.Get("subscriptions")}/{target.Busy}",
@@ -160,6 +160,7 @@ public sealed partial class MainWindow
         var stack = new StackPanel { Spacing = 9 };
         var ai = gatewayState.Get("ai");
         var config = target.Data.Get("agentConfig");
+        var modelConfig = target.Linked ? (target.Data.Get("effectiveAgentConfig") ?? config) : config;
         Action? refreshLinkButtons = null;
         if (target.Kind == "private")
         {
@@ -233,7 +234,7 @@ public sealed partial class MainWindow
         var model = Picker("模型", [], "");
         var catalogNote = Muted("");
         var effort = Picker("思考强度", [], "");
-        var context = Picker("自动压缩阈值", AiOptions(ai, "contextTokenOptions"), config.Text("contextTokenLimit", "auto"));
+        var context = Picker("自动压缩阈值", AiOptions(ai, "contextTokenOptions"), modelConfig.Text("contextTokenLimit", "auto"));
         var permission = Picker("执行权限（独立设置）", AiOptions(ai, "permissionModeOptions", kind: target.Kind), config.Text("permissionMode", "workspaceWrite"));
         var calendar = SettingToggle("iCloud 日历自动化权限", config.On("calendarRemindersEnabled"));
         var ha = Picker("智能家居与小爱发言权限", AiOptions(ai, "homeAssistantPermissionOptions", kind: target.Kind), config.Text("homeAssistantPermission", "owner"));
@@ -252,8 +253,8 @@ public sealed partial class MainWindow
                 options.Add(new Choice(selected, selected));
             SetChoices(effort, options, selected);
         }
-        BindModelPicker(model, catalogNote, config.Text("model", ai.Text("model", "auto")),
-            () => SelectEfforts(FirstText(Selected(effort), config.Text("reasoningEffort", "low"))));
+        BindModelPicker(model, catalogNote, modelConfig.Text("model", ai.Text("model", "auto")),
+            () => SelectEfforts(FirstText(Selected(effort), modelConfig.Text("reasoningEffort", "low"))));
         model.IsEnabled = effort.IsEnabled = context.IsEnabled = !target.Linked;
         foreach (var control in new UIElement[] { model, catalogNote, effort, context, permission, calendar, calendarNote, ha, haNote }) stack.Children.Add(control);
         if (target.Linked) stack.Children.Add(Muted("模型、思考强度与压缩阈值跟随目标群聊。"));
@@ -356,7 +357,7 @@ public sealed partial class MainWindow
         var saveParameters = ActionButton("保存修改", status, async () =>
         {
             if (CurrentTarget?.Key != target.Key || CurrentTarget.Busy) return "请等待当前任务结束。";
-            if (greetingControls.IsEnabled && greetings.Any(x => !System.Text.RegularExpressions.Regex.IsMatch(x.Time.Text, "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$") || x.Days.All(d => d.IsChecked != true)))
+            if (greetingControls.IsEnabled && greetings.Any(x => !System.Text.RegularExpressions.Regex.IsMatch(x.Time.Text.Trim(), "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$") || x.Days.All(d => d.IsChecked != true)))
                 return "请填写 HH:mm，并至少选一天。";
             var pending = ReadParameters();
             var mode = pending.Text("permissionMode");
@@ -570,8 +571,9 @@ public sealed partial class MainWindow
             try
             {
                 var r = await runtime.ApiAsync(target.Route + "/session", new { });
-                string value = r.TryGetProperty("threadId", out var t) ? t.ToString() : thread;
-                await ConfirmAsync("会话 ID", value, "完成");
+                string value = r.TryGetProperty("threadId", out var t) && t.ValueKind == System.Text.Json.JsonValueKind.String
+                    ? t.GetString()! : thread;
+                await ShowNoticeAsync("会话 ID", value, "完成", copyText: value != "尚未创建" ? value : null);
             }
             catch (Exception error) { ShowStatus("读取会话 ID 失败", error.Message, InfoBarSeverity.Error); }
         }));

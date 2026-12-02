@@ -12,11 +12,8 @@ public sealed partial class MainWindow
 
     private async Task OpenOnboardingAsync()
     {
-        if (dialogOpen) return;
-        dialogOpen = true;
-        try
-        {
-            var stepIndex = 0;
+        if (dialogOpen || quitting || Root.XamlRoot is null) return;
+        var stepIndex = 0;
             var busy = false;
             var workBuddyBlocking = false;
             var closed = false;
@@ -51,7 +48,7 @@ public sealed partial class MainWindow
                 await RunStepAsync(async () =>
                 {
                     await ConnectAsync();
-                    if (!runtime.Running) throw new InvalidOperationException("网关启动失败，请检查运行依赖。");
+                    if (!runtime.Running) throw new InvalidOperationException(lastConnectError ?? "网关启动失败，请检查运行依赖。");
                     dialog.Hide();
                 });
             };
@@ -197,17 +194,32 @@ public sealed partial class MainWindow
                         {
                             var adminId = owner.Text.Trim();
                             var botId = bot.Text.Trim();
-                            if (!Regex.IsMatch(adminId, "^[0-9]{5,14}$") || !Regex.IsMatch(botId, "^[0-9]{5,14}$") || adminId == botId)
-                                throw new ArgumentException("请填写两个不同的 5–14 位 QQ 号。");
+                            if (!Regex.IsMatch(adminId, "^[1-9][0-9]{4,11}$") || !Regex.IsMatch(botId, "^[1-9][0-9]{4,11}$") || adminId == botId)
+                                throw new ArgumentException("请填写两个不同的 5–12 位有效 QQ 号（不能以 0 开头）。");
                             if (string.IsNullOrEmpty(settings.Image)) throw new InvalidOperationException("请返回上一步准备 SnowLuma 容器。");
+                            bool wasConfigured = settings.Configured;
+                            var previousOwner = settings.OwnerQq;
+                            var previousBot = settings.BotQq;
                             settings.OwnerQq = adminId;
                             settings.BotQq = botId;
-                            settings.Save();
-                            owner.IsReadOnly = bot.IsReadOnly = true;
                             manuallyStopped = false;
-                            await runtime.StartAsync();
-                            await runtime.ConfigureSnowLumaAsync(ReportProgress);
-                            message.Text = "OneBot 配置已同步。请打开扫码桌面登录 QQ 小号。";
+                            try
+                            {
+                                await runtime.StartAsync();
+                                await runtime.ConfigureSnowLumaAsync(ReportProgress);
+                                settings.Save();
+                                owner.IsReadOnly = bot.IsReadOnly = true;
+                                message.Text = "OneBot 配置已同步。请打开扫码桌面登录 QQ 小号。";
+                            }
+                            catch
+                            {
+                                if (!wasConfigured)
+                                {
+                                    settings.OwnerQq = previousOwner;
+                                    settings.BotQq = previousBot;
+                                }
+                                throw;
+                            }
                         })));
                         page.Children.Add(Row(
                             Button("打开 QQ 扫码桌面 (noVNC)", () => ShowLocalWebAsync(GatewayRuntime.VncUri, "QQ 登录桌面")),
@@ -242,10 +254,8 @@ public sealed partial class MainWindow
 
             Render(0);
             poll.Start();
-            try { await dialog.ShowAsync(); }
+            try { await ShowDialogSafelyAsync(dialog); }
             finally { closed = true; poll.Stop(); workBuddyAuth?.Dispose(); }
-        }
-        finally { dialogOpen = false; }
     }
 
     private void SetStartAtLogin(bool enabled)

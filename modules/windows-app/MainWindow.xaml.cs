@@ -17,6 +17,7 @@ public sealed partial class MainWindow : Window
     private readonly DispatcherTimer qqStartupTimer = new() { Interval = TimeSpan.FromSeconds(1) };
     private TrayIcon? tray;
     private bool workspaceReady, dialogOpen, starting, checking, stopping, quitting, manuallyStopped;
+    private string? lastConnectError;
     private bool qqBannerDismissed;
     private DateTimeOffset qqWarningAfter = DateTimeOffset.MaxValue;
     private int missedQqChecks;
@@ -55,15 +56,33 @@ public sealed partial class MainWindow : Window
     private async void InitializeDesktop(object sender, RoutedEventArgs e)
     {
         Root.Loaded -= InitializeDesktop;
-        try { tray = new TrayIcon(this, Activate, () => _ = OpenSettingsAsync(0), Quit); }
-        catch (Exception error) { ShowStatus("系统托盘不可用", error.Message, InfoBarSeverity.Warning); }
-        if (!settings.Configured) ShowSetup();
-        _ = StartRuntimeDependenciesAsync();
-        if (settings.Configured) await ConnectAsync();
+        try
+        {
+            bool startInBackground = Environment.GetCommandLineArgs()
+                .Any(arg => string.Equals(arg, "--background", StringComparison.OrdinalIgnoreCase));
+            try { tray = new TrayIcon(this, RestoreAndActivate, () => _ = RunUiActionAsync(() => OpenSettingsAsync(0)), Quit); }
+            catch (Exception error) { ShowStatus("系统托盘不可用", error.Message, InfoBarSeverity.Warning); }
+            if (startInBackground && tray is not null) AppWindow.Hide();
+            if (!settings.Configured) ShowSetup();
+            _ = StartRuntimeDependenciesAsync();
+            if (settings.Configured) await ConnectAsync();
+            if (quitting) return;
+            monitor.Start();
+            if (settings.Configured && settings.CheckUpdates) _ = CheckUpdatesAsync(false);
+        }
+        catch (Exception error)
+        {
+            if (!quitting) ShowStatus("初始化失败", error.Message, InfoBarSeverity.Error);
+        }
+    }
+
+    private void RestoreAndActivate()
+    {
         if (quitting) return;
-        monitor.Start();
-        if (settings.Configured && settings.CheckUpdates) _ = CheckUpdatesAsync(false);
-        if (Environment.GetCommandLineArgs().Contains("--background") && tray is not null) AppWindow.Hide();
+        if (AppWindow.Presenter is OverlappedPresenter overlapped && overlapped.State == OverlappedPresenterState.Minimized)
+            overlapped.Restore();
+        AppWindow.Show();
+        Activate();
     }
 
     private async Task StartRuntimeDependenciesAsync()
@@ -116,6 +135,7 @@ public sealed partial class MainWindow : Window
     {
         if (starting || quitting || stopping) return;
         starting = true;
+        lastConnectError = null;
         try
         {
             await runtime.StartAsync();
@@ -137,6 +157,7 @@ public sealed partial class MainWindow : Window
         catch (Exception error)
         {
             if (quitting) return;
+            lastConnectError = error.Message;
             ShowStatus("连接网关失败", error.Message, InfoBarSeverity.Error);
             if (!workspaceReady)
             {
@@ -188,9 +209,9 @@ public sealed partial class MainWindow : Window
         else if (settings.Configured) { manuallyStopped = false; await ConnectAsync(); }
     }
 
-    private async void PreferencesClicked(object sender, RoutedEventArgs e) => await OpenSettingsAsync(0);
-    private async void OnboardingClicked(object sender, RoutedEventArgs e) => await OpenOnboardingAsync();
-    private async void OpenLoginClicked(object sender, RoutedEventArgs e) => await ShowLocalWebAsync(GatewayRuntime.VncUri, "QQ 登录桌面");
+    private async void PreferencesClicked(object sender, RoutedEventArgs e) => await RunUiActionAsync(() => OpenSettingsAsync(0));
+    private async void OnboardingClicked(object sender, RoutedEventArgs e) => await RunUiActionAsync(OpenOnboardingAsync);
+    private async void OpenLoginClicked(object sender, RoutedEventArgs e) => await RunUiActionAsync(() => ShowLocalWebAsync(GatewayRuntime.VncUri, "QQ 登录桌面"));
     private async void ProbeLoginClicked(object sender, RoutedEventArgs e) => await ProbeQqAsync(true);
 
     private async Task MonitorAsync()
@@ -241,11 +262,12 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void ShowStatus(string title, string message, InfoBarSeverity severity)
+    private void ShowStatus(string title, string message, InfoBarSeverity severity, Button? actionButton = null)
     {
         StatusBanner.Title = title;
         StatusBanner.Message = message;
         StatusBanner.Severity = severity;
+        StatusBanner.ActionButton = actionButton;
         StatusBanner.IsOpen = true;
     }
 
@@ -311,7 +333,11 @@ public sealed partial class MainWindow : Window
         }
         finally
         {
-            DisposeDesktop();
+            try { DisposeDesktop(); }
+            catch (Exception error)
+            {
+                WindowsDependencySetup.Log(Path.Combine(GatewayRuntime.LogsDirectory, "docker-lifecycle.log"), error.Message);
+            }
             (Application.Current as App)?.ReleaseSingleInstance();
             Application.Current.Exit();
             Environment.Exit(0);
@@ -341,10 +367,37 @@ public sealed partial class MainWindow : Window
 
     private void Quit() => _ = QuitAsync(stopDockerDesktop: !settings.KeepDockerDesktopRunningAfterExit);
 
+    private async Task RunUiActionAsync(Func<Task> action)
+    {
+        try { await action(); }
+        catch (Exception error)
+        {
+            if (!quitting) ShowStatus("操作失败", error.Message, InfoBarSeverity.Error);
+        }
+    }
+
     internal static void OpenExternal(Uri uri) => Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true });
+    internal void TryOpenExternal(Uri uri, TextBlock? status = null)
+    {
+        try { OpenExternal(uri); }
+        catch (Exception error)
+        {
+            if (status is not null) status.Text = "打开链接失败 · " + error.Message;
+            else ShowStatus("打开链接失败", error.Message, InfoBarSeverity.Warning);
+        }
+    }
     internal static void OpenFolder(string path)
     {
         Directory.CreateDirectory(path);
         Process.Start(new ProcessStartInfo("explorer.exe", "\"" + path + "\"") { UseShellExecute = true });
+    }
+    internal void TryOpenFolder(string path, TextBlock? status = null)
+    {
+        try { OpenFolder(path); }
+        catch (Exception error)
+        {
+            if (status is not null) status.Text = "打开目录失败 · " + error.Message;
+            else ShowStatus("打开目录失败", error.Message, InfoBarSeverity.Warning);
+        }
     }
 }

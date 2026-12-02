@@ -7,18 +7,21 @@ internal sealed record InstallerSource(string Name, string Url);
 internal static class InstallerSources
 {
     public static async Task DownloadAsync(string destination, string sha256, IReadOnlyList<InstallerSource> sources,
-        Action<SetupProgress> progress, string log, TimeSpan transferTimeout)
+        Action<SetupProgress> progress, string log, TimeSpan transferTimeout, CancellationToken cancellation = default)
     {
+        cancellation.ThrowIfCancellationRequested();
         var failures = new List<string>();
         using var transport = new SocketsHttpHandler { ConnectTimeout = TimeSpan.FromSeconds(8) };
         using var http = new HttpClient(transport) { Timeout = Timeout.InfiniteTimeSpan };
         foreach (var source in sources)
         {
+            cancellation.ThrowIfCancellationRequested();
             var message = failures.Count == 0 ? $"正在从{source.Name}下载" : $"正在切换到{source.Name}下载";
             progress(new(message + "…"));
             try
             {
-                using var transfer = new CancellationTokenSource(transferTimeout);
+                using var transfer = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+                transfer.CancelAfter(transferTimeout);
                 using var headers = CancellationTokenSource.CreateLinkedTokenSource(transfer.Token);
                 headers.CancelAfter(TimeSpan.FromSeconds(18));
                 using var response = await http.GetAsync(source.Url, HttpCompletionOption.ResponseHeadersRead, headers.Token);
@@ -51,6 +54,7 @@ internal static class InstallerSources
             }
             catch (Exception error) when (error is IOException or HttpRequestException or OperationCanceledException)
             {
+                cancellation.ThrowIfCancellationRequested();
                 var detail = source.Name + "：" + error.Message;
                 failures.Add(detail);
                 WindowsDependencySetup.Log(log, detail);

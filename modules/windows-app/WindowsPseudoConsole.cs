@@ -114,6 +114,11 @@ internal sealed class WindowsPseudoConsole : IDisposable
     public void Terminate()
     {
         if (Volatile.Read(ref disposed) != 0) return;
+        TerminateCore();
+    }
+
+    private void TerminateCore()
+    {
         try
         {
             if (!job.IsClosed && !job.IsInvalid) TerminateJobObject(job, 1);
@@ -150,7 +155,7 @@ internal sealed class WindowsPseudoConsole : IDisposable
     public void Dispose()
     {
         if (Interlocked.Exchange(ref disposed, 1) != 0) return;
-        Terminate();
+        TerminateCore();
         try { job.Dispose(); } catch (ObjectDisposedException) { }
         lock (sendLock)
         {

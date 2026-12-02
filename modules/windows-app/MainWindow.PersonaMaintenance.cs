@@ -147,8 +147,8 @@ public sealed partial class MainWindow
         page.Children.Add(status);
         page.Children.Add(Heading("日志和数据"));
         page.Children.Add(InlineActions(
-            Button("打开日志目录", () => { OpenFolder(GatewayRuntime.LogsDirectory); return Task.CompletedTask; }),
-            Button("打开数据目录", () => { OpenFolder(DesktopSettings.DataDirectory); return Task.CompletedTask; })));
+            Button("打开日志目录", () => { TryOpenFolder(GatewayRuntime.LogsDirectory, status); return Task.CompletedTask; }),
+            Button("打开数据目录", () => { TryOpenFolder(DesktopSettings.DataDirectory, status); return Task.CompletedTask; })));
         page.Children.Add(Heading("卸载"));
         var uninstaller = InstallerIntegration.Uninstaller;
         if (uninstaller is not null)
@@ -179,11 +179,11 @@ public sealed partial class MainWindow
     private static double ReadSize(JsonNode? node, string key) => double.TryParse(node.Text(key),
         System.Globalization.CultureInfo.InvariantCulture, out var value) ? value : 0;
 
-    private static void InlineConfirm(StackPanel host, string message, string action, Func<Task> operation)
+    private void InlineConfirm(StackPanel host, string message, string action, Func<Task> operation)
     {
         host.Children.Clear();
         host.Children.Add(Body(message));
-        host.Children.Add(InlineActions(Button(action, async () => { await operation(); host.Children.Clear(); }),
+        host.Children.Add(InlineActions(Button(action, async () => { try { await operation(); } finally { host.Children.Clear(); } }),
             Button("取消", () => { host.Children.Clear(); return Task.CompletedTask; })));
     }
 }

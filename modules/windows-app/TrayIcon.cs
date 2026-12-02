@@ -61,7 +61,9 @@ internal sealed class TrayIcon : IDisposable
                 AppendMenu(popup, 0, 3, "退出");
                 GetCursorPos(out var point);
                 SetForegroundWindow(hwnd);
-                switch (TrackPopupMenu(popup, 0x0102, point.X, point.Y, 0, hwnd, 0))
+                var selection = TrackPopupMenu(popup, 0x0102, point.X, point.Y, 0, hwnd, 0);
+                PostMessage(hwnd, 0, 0, 0);
+                switch (selection)
                 {
                     case 1: show(); break;
                     case 2: show(); settings(); break;
@@ -126,4 +128,5 @@ internal sealed class TrayIcon : IDisposable
     [DllImport("user32.dll")] private static extern bool DestroyMenu(nint menu);
     [DllImport("user32.dll")] private static extern bool GetCursorPos(out Point point);
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(nint hwnd);
+    [DllImport("user32.dll")] private static extern bool PostMessage(nint hwnd, uint msg, nuint wparam, nint lparam);
 }

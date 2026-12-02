@@ -550,9 +550,9 @@ public sealed partial class MainWindow
         {
             if (disposed) return;
             disposed = true;
-            var wasLoggingIn = activeTask == "login";
+            var wasActiveCli = activeTask is "login" or "logout";
             try { activeCts?.Cancel(); } catch { }
-            if (wasLoggingIn) WorkBuddyAuthHelper.Shared.CancelActiveLogin();
+            if (wasActiveCli) WorkBuddyAuthHelper.Shared.CancelActiveLogin();
             if (lastBlocking)
             {
                 lastBlocking = false;

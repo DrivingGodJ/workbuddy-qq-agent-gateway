@@ -1,7 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
-using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.UI;
 using Microsoft.UI.Xaml;
@@ -15,8 +14,14 @@ namespace WorkBuddyQQGateway;
 
 public sealed partial class MainWindow
 {
+    private const string GitHubRepository = "DrivingGodJ/workbuddy-qq-agent-gateway";
+    private static readonly Uri GitHubReleasesUri = new($"https://github.com/{GitHubRepository}/releases");
+    private static readonly Uri GitHubLatestReleaseUri = new($"https://github.com/{GitHubRepository}/releases/latest");
+    private static readonly Uri GitHubReleasesApiUri = new($"https://api.github.com/repos/{GitHubRepository}/releases?per_page=15");
     private static readonly string[] SettingsPages =
         ["服务与启动", "账号与登录", "人格与模型", "局域网面板", "智能家居与权限", "存储、日志与卸载"];
+    private bool checkingUpdates;
+    private Task<ReleaseCandidate?>? activeUpdateCheck;
 
     private ContentDialog CreateDialog(string title, FrameworkElement content)
     {
@@ -28,44 +33,56 @@ public sealed partial class MainWindow
         return dialog;
     }
 
-    private async Task OpenSettingsAsync(int selected)
+    private async Task<ContentDialogResult?> ShowDialogSafelyAsync(ContentDialog dialog)
     {
-        if (dialogOpen) return;
+        if (dialogOpen || quitting || Root.XamlRoot is null) return null;
         dialogOpen = true;
         try
         {
-            var panel = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch };
-            var scroller = Scroll(panel);
-            scroller.Padding = new Thickness(18, 8, 10, 0);
-            var pages = NavigationPanel(190, scroller);
-            pages.Width = Math.Clamp(Root.ActualWidth - 90, 440, 790);
-            pages.Height = Math.Clamp(Root.ActualHeight - 180, 340, 510);
-            string[] icons = ["\uE713", "\uE77B", "\uE8D4", "\uE774", "\uE72E", "\uEDA2"];
-            for (int index = 0; index < SettingsPages.Length; index++)
-                pages.MenuItems.Add(NavigationItem(SettingsPages[index], index, icons[index]));
-            var dialog = CreateDialog("设置", pages);
-            WorkBuddyAuthSection? activeAuthSection = null;
-            pages.SelectionChanged += (_, args) =>
-            {
-                if (args.SelectedItem is not NavigationViewItem { Tag: int index }) return;
-                activeAuthSection?.Dispose();
-                activeAuthSection = null;
-                scroller.ChangeView(null, 0, null, disableAnimation: true);
-                panel.Content = index switch
-                {
-                    0 => GeneralPage(dialog),
-                    1 => AccountsPage(out activeAuthSection),
-                    2 => NativePersonaPage(),
-                    3 => LanPage(),
-                    4 => PermissionsPage(),
-                    _ => NativeMaintenancePage()
-                };
-            };
-            pages.SelectedItem = pages.MenuItems[selected];
-            try { await dialog.ShowAsync(); }
-            finally { activeAuthSection?.Dispose(); }
+            dialog.XamlRoot ??= Root.XamlRoot;
+            return await dialog.ShowAsync();
+        }
+        catch (Exception error)
+        {
+            if (!quitting) ShowStatus("无法打开弹窗", error.Message, InfoBarSeverity.Error);
+            return null;
         }
         finally { dialogOpen = false; }
+    }
+
+    private async Task OpenSettingsAsync(int selected)
+    {
+        if (dialogOpen || quitting || Root.XamlRoot is null) return;
+        var panel = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch };
+        var scroller = Scroll(panel);
+        scroller.Padding = new Thickness(18, 8, 10, 0);
+        var pages = NavigationPanel(190, scroller);
+        pages.Width = Math.Clamp(Root.ActualWidth - 90, 440, 790);
+        pages.Height = Math.Clamp(Root.ActualHeight - 180, 340, 510);
+        string[] icons = ["\uE713", "\uE77B", "\uE8D4", "\uE774", "\uE72E", "\uEDA2"];
+        for (int index = 0; index < SettingsPages.Length; index++)
+            pages.MenuItems.Add(NavigationItem(SettingsPages[index], index, icons[index]));
+        var dialog = CreateDialog("设置", pages);
+        WorkBuddyAuthSection? activeAuthSection = null;
+        pages.SelectionChanged += (_, args) =>
+        {
+            if (args.SelectedItem is not NavigationViewItem { Tag: int index }) return;
+            activeAuthSection?.Dispose();
+            activeAuthSection = null;
+            scroller.ChangeView(null, 0, null, disableAnimation: true);
+            panel.Content = index switch
+            {
+                0 => GeneralPage(dialog),
+                1 => AccountsPage(out activeAuthSection),
+                2 => NativePersonaPage(),
+                3 => LanPage(),
+                4 => PermissionsPage(),
+                _ => NativeMaintenancePage()
+            };
+        };
+        pages.SelectedItem = pages.MenuItems[selected];
+        try { await ShowDialogSafelyAsync(dialog); }
+        finally { activeAuthSection?.Dispose(); }
     }
 
     private StackPanel GeneralPage(ContentDialog dialog)
@@ -74,9 +91,9 @@ public sealed partial class MainWindow
         var line = Body(runtime.Running ? "网关正在运行" : "网关未启动");
         page.Children.Add(line);
         page.Children.Add(Row(
-            ActionButton("启动", line, async () => { manuallyStopped = false; await ConnectAsync(); return runtime.Running ? "网关已启动" : "网关启动失败，请查看主窗口提示。"; }),
+            ActionButton("启动", line, async () => { manuallyStopped = false; await ConnectAsync(); return runtime.Running ? "网关已启动" : (lastConnectError ?? "网关启动失败，请查看主窗口提示。"); }),
             ActionButton("停止", line, async () => { await StopGatewayAsync(); return "网关已停止。"; }),
-            ActionButton("重启", line, async () => { await StopGatewayAsync(); manuallyStopped = false; await ConnectAsync(); return runtime.Running ? "网关已重新启动" : "网关启动失败。"; }),
+            ActionButton("重启", line, async () => { await StopGatewayAsync(); manuallyStopped = false; await ConnectAsync(); return runtime.Running ? "网关已重新启动" : (lastConnectError ?? "网关启动失败。"); }),
             Button("安装向导", async () => { dialog.Hide(); await NextDialogAsync(OpenOnboardingAsync); })));
         var options = new[]
         {
@@ -98,7 +115,32 @@ public sealed partial class MainWindow
             ApplyPowerMode();
             return Task.FromResult("已保存启动设置。");
         }));
-        page.Children.Add(Button("检查更新", async () => { await CheckUpdatesAsync(true, line); }));
+        page.Children.Add(Heading("软件更新"));
+        page.Children.Add(Muted($"当前版本 v{CurrentVersionText}"));
+        var updateStatus = Body("");
+        Uri? latestReleaseUri = null;
+        var downloadButton = new Button
+        {
+            Content = "前往下载",
+            Style = Application.Current.Resources["AccentButtonStyle"] as Style,
+            Visibility = Visibility.Collapsed
+        };
+        downloadButton.Click += (_, _) =>
+        {
+            if (latestReleaseUri is not null) TryOpenExternal(latestReleaseUri, updateStatus);
+        };
+        var checkUpdatesButton = new Button { Content = "检查更新" };
+        checkUpdatesButton.Click += async (_, _) =>
+        {
+            await CheckUpdatesAsync(
+                manual: true,
+                statusLabel: updateStatus,
+                checkButton: checkUpdatesButton,
+                downloadButton: downloadButton,
+                onReleaseFound: uri => latestReleaseUri = uri);
+        };
+        page.Children.Add(Row(checkUpdatesButton, downloadButton));
+        page.Children.Add(updateStatus);
         page.Children.Add(Heading("SnowLuma 容器"));
         var containerStatus = Muted("");
         page.Children.Add(InlineActions(
@@ -150,12 +192,16 @@ public sealed partial class MainWindow
         var password = new PasswordBox { Header = "面板密码", PlaceholderText = "6–128 位，留空保留已保存的密码" };
         var state = Body("");
         var address = new StackPanel { Spacing = 4 };
+        Button? save = null;
         void Show(JsonElement info)
         {
             enabled.IsOn = info.GetProperty("enabled").GetBoolean();
             port.Text = info.GetProperty("port").ToString();
+            var lastError = info.TryGetProperty("lastError", out var errProp) && errProp.ValueKind == JsonValueKind.String
+                ? errProp.GetString() : null;
             state.Text = info.GetProperty("running").GetBoolean()
-                ? $"局域网面板运行中 · {info.GetProperty("activeSessions")} 个设备已登录" : "局域网面板未启用";
+                ? $"局域网面板运行中 · {info.GetProperty("activeSessions")} 个设备已登录"
+                : (enabled.IsOn && !string.IsNullOrWhiteSpace(lastError) ? "局域网面板启动失败 · " + lastError : "局域网面板未启用");
             address.Children.Clear();
             foreach (var item in info.GetProperty("urls").EnumerateArray())
             {
@@ -166,14 +212,15 @@ public sealed partial class MainWindow
                     _ => null
                 };
                 if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https")) continue;
-                address.Children.Add(Row(Button(uri.AbsoluteUri, () => { OpenExternal(uri); return Task.CompletedTask; }),
-                    Button("复制", () => { Copy(uri.AbsoluteUri); return Task.CompletedTask; })));
+                address.Children.Add(Row(Button(uri.AbsoluteUri, () => { TryOpenExternal(uri, state); return Task.CompletedTask; }),
+                    Button("复制", () => { TryCopy(uri.AbsoluteUri, state, "已复制面板地址。"); return Task.CompletedTask; })));
             }
+            if (save is not null) save.IsEnabled = true;
         }
         page.Children.Add(enabled);
         page.Children.Add(port);
         page.Children.Add(password);
-        var save = ActionButton("保存并应用", state, async () =>
+        save = ActionButton("保存并应用", state, async () =>
             {
                 if (!int.TryParse(port.Text, out int number) || number is < 1024 or > 65535 || number == GatewayRuntime.CallbackPort)
                     throw new ArgumentException("请填写 1024–65535 的可用端口。");
@@ -190,7 +237,7 @@ public sealed partial class MainWindow
             }),
             Button("复制密码", () =>
             {
-                if (password.Password.Length > 0) { Copy(password.Password); state.Text = "已复制输入框中的密码。"; }
+                if (password.Password.Length > 0) TryCopy(password.Password, state, "已复制输入框中的密码。");
                 return Task.CompletedTask;
             }),
             ActionButton("踢出已登录设备", state, async () =>
@@ -203,7 +250,7 @@ public sealed partial class MainWindow
         save.IsEnabled = false;
         page.Loaded += async (_, _) =>
         {
-            try { Show(await runtime.ApiAsync("/api/lan-panel/status")); save.IsEnabled = true; }
+            try { Show(await runtime.ApiAsync("/api/lan-panel/status")); }
             catch (Exception error) { state.Text = error.Message; }
         };
         return page;
@@ -393,15 +440,15 @@ public sealed partial class MainWindow
                 appleId.Text = password.Password = "";
                 return "已断开 iCloud 日历。";
             }),
-            Button("管理应用专用密码", () => { OpenExternal(new Uri("https://account.apple.com/")); return Task.CompletedTask; })));
+            Button("管理应用专用密码", () => { TryOpenExternal(new Uri("https://account.apple.com/"), state); return Task.CompletedTask; })));
         page.Children.Add(state);
     }
 
     private async Task NextDialogAsync(Func<Task> action)
     {
         // The old ContentDialog must finish dismissing before another dialog opens.
-        while (dialogOpen) await Task.Delay(30);
-        await action();
+        while (dialogOpen && !quitting) await Task.Delay(30);
+        if (!quitting) await action();
     }
 
     private async Task<string> QqStatusAsync()
@@ -411,39 +458,295 @@ public sealed partial class MainWindow
             return login.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.String
                 ? error.GetString()! : "QQ 小号尚未上线。";
         var data = login.GetProperty("login");
-        return "QQ 已上线 · " + (data.TryGetProperty("nickname", out var name) ? name.ToString() : settings.BotQq);
+        var nickname = data.TryGetProperty("nickname", out var name) && name.ValueKind == JsonValueKind.String
+            ? name.GetString() : null;
+        return "QQ 已上线 · " + (!string.IsNullOrWhiteSpace(nickname) ? nickname : settings.BotQq);
     }
 
-    private async Task CheckUpdatesAsync(bool manual, TextBlock? label = null)
+    private sealed record ReleaseCandidate(string Tag, Version Version, Uri ReleaseUri);
+
+    private static Version? CurrentAssemblyVersion
     {
+        get
+        {
+            var version = typeof(MainWindow).Assembly.GetName().Version;
+            if (version is null || version.Major < 0 || version.Minor < 0) return null;
+            return new Version(version.Major, version.Minor, Math.Max(0, version.Build), Math.Max(0, version.Revision));
+        }
+    }
+
+    private static string CurrentVersionText => CurrentAssemblyVersion is { } version
+        ? (version.Revision > 0
+            ? $"{version.Major}.{version.Minor}.{version.Build}.{version.Revision}"
+            : $"{version.Major}.{version.Minor}.{version.Build}")
+        : "0.0.0";
+
+    private async Task CheckUpdatesAsync(
+        bool manual,
+        TextBlock? statusLabel = null,
+        Button? checkButton = null,
+        Button? downloadButton = null,
+        Action<Uri?>? onReleaseFound = null)
+    {
+        if (checkingUpdates)
+        {
+            if (manual && activeUpdateCheck is not null)
+                await RunManualUpdateUiAsync(activeUpdateCheck, statusLabel, checkButton, downloadButton, onReleaseFound);
+            return;
+        }
+
+        checkingUpdates = true;
+        var checkTask = FetchLatestWindowsReleaseAsync();
+        activeUpdateCheck = checkTask;
         try
         {
-            using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(8) };
-            client.DefaultRequestHeaders.UserAgent.ParseAdd("WorkBuddy-QQ-Gateway-Windows");
-            var releases = await client.GetFromJsonAsync<JsonElement>(
-                "https://api.github.com/repos/DrivingGodJ/workbuddy-qq-agent-gateway/releases?per_page=25");
-            var available = releases.EnumerateArray()
-                .Where(release => release.GetProperty("assets").EnumerateArray().Any(asset =>
-                    asset.GetProperty("name").GetString()?.EndsWith("-win-x64-setup.exe", StringComparison.OrdinalIgnoreCase) == true))
-                .Select(release => release.GetProperty("tag_name").ToString())
-                .Select(tag => (Tag: tag, Version: ParseWindowsRelease(tag)))
-                .OrderByDescending(release => release.Version)
-                .FirstOrDefault();
-            var current = typeof(MainWindow).Assembly.GetName().Version;
-            bool newer = available.Version is { } version && current is not null && version > current;
-            if (newer) ShowStatus("有新的 Windows 版本", available.Tag + " 已发布，可在 GitHub Releases 下载。", InfoBarSeverity.Informational);
-            if (manual && label is not null) label.Text = newer ? "发现 Windows 更新 " + available.Tag : "当前没有可用的 Windows 更新。";
+            if (manual)
+            {
+                await RunManualUpdateUiAsync(checkTask, statusLabel, checkButton, downloadButton, onReleaseFound);
+                return;
+            }
+
+            var latest = await checkTask;
+            ApplyUpdateResult(latest, manual: false, statusLabel: null, downloadButton: null, onReleaseFound: null);
         }
-        catch (Exception error) { if (manual && label is not null) label.Text = "更新检查失败 · " + error.Message; }
+        catch
+        {
+            // Background startup update checks must stay silent when offline or rate-limited.
+        }
+        finally
+        {
+            checkingUpdates = false;
+            activeUpdateCheck = null;
+        }
     }
+
+    private async Task RunManualUpdateUiAsync(
+        Task<ReleaseCandidate?> checkTask,
+        TextBlock? statusLabel,
+        Button? checkButton,
+        Button? downloadButton,
+        Action<Uri?>? onReleaseFound)
+    {
+        if (checkButton is not null)
+        {
+            checkButton.IsEnabled = false;
+            checkButton.Content = "正在检查…";
+        }
+        if (statusLabel is not null) statusLabel.Text = "正在检查 GitHub 最新版本…";
+        if (downloadButton is not null) downloadButton.Visibility = Visibility.Collapsed;
+        try
+        {
+            var latest = await checkTask;
+            ApplyUpdateResult(latest, manual: true, statusLabel, downloadButton, onReleaseFound);
+        }
+        catch (Exception error)
+        {
+            onReleaseFound?.Invoke(null);
+            if (downloadButton is not null) downloadButton.Visibility = Visibility.Collapsed;
+            if (statusLabel is not null) statusLabel.Text = "更新检查失败 · " + error.Message;
+        }
+        finally
+        {
+            if (checkButton is not null)
+            {
+                checkButton.Content = "检查更新";
+                checkButton.IsEnabled = true;
+            }
+        }
+    }
+
+    private void ApplyUpdateResult(
+        ReleaseCandidate? latest,
+        bool manual,
+        TextBlock? statusLabel,
+        Button? downloadButton,
+        Action<Uri?>? onReleaseFound)
+    {
+        var current = CurrentAssemblyVersion;
+        var currentText = CurrentVersionText;
+        bool newer = latest is not null && current is not null && latest.Version > current;
+        if (newer && latest is not null)
+        {
+            onReleaseFound?.Invoke(latest.ReleaseUri);
+            if (downloadButton is not null) downloadButton.Visibility = Visibility.Visible;
+
+            var bannerButton = new Button
+            {
+                Content = "前往下载",
+                Style = Application.Current.Resources["AccentButtonStyle"] as Style
+            };
+            bannerButton.Click += (_, _) => TryOpenExternal(latest.ReleaseUri);
+            ShowStatus(
+                "有新的 Windows 版本",
+                $"{latest.Tag} 已发布（当前 v{currentText}），可点击「前往下载」打开 GitHub 发布页。",
+                InfoBarSeverity.Informational,
+                bannerButton);
+
+            if (manual && statusLabel is not null)
+                statusLabel.Text = $"发现新版本 {latest.Tag}（当前 v{currentText}），点击「前往下载」打开 GitHub 发布页。";
+            return;
+        }
+
+        onReleaseFound?.Invoke(null);
+        if (downloadButton is not null) downloadButton.Visibility = Visibility.Collapsed;
+        if (manual && statusLabel is not null)
+        {
+            var latestTag = latest?.Tag ?? $"v{currentText}";
+            statusLabel.Text = $"当前已是最新版本（{latestTag}）。";
+        }
+    }
+
+    private static async Task<ReleaseCandidate?> FetchLatestWindowsReleaseAsync()
+    {
+        using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(12) };
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("WorkBuddy-QQ-Gateway-Windows");
+
+        Exception? primaryError = null;
+        try
+        {
+            var redirectCandidate = await TryFetchLatestRedirectAsync(client);
+            if (redirectCandidate is not null) return redirectCandidate;
+        }
+        catch (Exception error)
+        {
+            primaryError = error;
+        }
+
+        try
+        {
+            var apiCandidate = await TryFetchLatestFromApiAsync(client);
+            if (apiCandidate is not null) return apiCandidate;
+            if (primaryError is not null) throw primaryError;
+            return null;
+        }
+        catch
+        {
+            if (primaryError is not null) throw primaryError;
+            throw;
+        }
+    }
+
+    private static async Task<ReleaseCandidate?> TryFetchLatestRedirectAsync(HttpClient client)
+    {
+        HttpResponseMessage? response = null;
+        try
+        {
+            using var headRequest = new HttpRequestMessage(HttpMethod.Head, GitHubLatestReleaseUri);
+            response = await client.SendAsync(headRequest, HttpCompletionOption.ResponseHeadersRead);
+            if (!response.IsSuccessStatusCode)
+            {
+                response.Dispose();
+                response = null;
+            }
+        }
+        catch (HttpRequestException)
+        {
+            response?.Dispose();
+            response = null;
+        }
+
+        if (response is null)
+        {
+            using var getRequest = new HttpRequestMessage(HttpMethod.Get, GitHubLatestReleaseUri);
+            response = await client.SendAsync(getRequest, HttpCompletionOption.ResponseHeadersRead);
+        }
+
+        using (response)
+        {
+            if (!response.IsSuccessStatusCode) return null;
+            return TryExtractReleaseFromRedirectUri(response.RequestMessage?.RequestUri, out var candidate)
+                ? candidate
+                : null;
+        }
+    }
+
+    private static bool TryExtractReleaseFromRedirectUri(Uri? finalUri, out ReleaseCandidate? candidate)
+    {
+        candidate = null;
+        if (finalUri is null ||
+            !string.Equals(finalUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(finalUri.Host, "github.com", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        const string prefix = $"/{GitHubRepository}/releases/tag/";
+        var path = finalUri.AbsolutePath;
+        if (!path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return false;
+
+        var rawTag = path[prefix.Length..].Trim('/');
+        if (string.IsNullOrWhiteSpace(rawTag) || rawTag.Contains('/')) return false;
+
+        var tag = Uri.UnescapeDataString(rawTag);
+        if (ParseWindowsRelease(tag) is not { } version) return false;
+
+        candidate = new ReleaseCandidate(tag, version, BuildTagReleaseUri(tag));
+        return true;
+    }
+
+    private static async Task<ReleaseCandidate?> TryFetchLatestFromApiAsync(HttpClient client)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, GitHubReleasesApiUri);
+        request.Headers.Accept.ParseAdd("application/vnd.github+json");
+        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
+        response.EnsureSuccessStatusCode();
+        await using var stream = await response.Content.ReadAsStreamAsync();
+        using var document = await JsonDocument.ParseAsync(stream);
+        if (document.RootElement.ValueKind != JsonValueKind.Array) return null;
+
+        ReleaseCandidate? preferred = null;
+        ReleaseCandidate? fallback = null;
+        foreach (var release in document.RootElement.EnumerateArray())
+        {
+            if (release.TryGetProperty("draft", out var draft) && draft.ValueKind == JsonValueKind.True) continue;
+            if (release.TryGetProperty("prerelease", out var prerelease) && prerelease.ValueKind == JsonValueKind.True) continue;
+            if (!release.TryGetProperty("tag_name", out var tagElement) || tagElement.ValueKind != JsonValueKind.String) continue;
+
+            var tag = tagElement.GetString();
+            if (string.IsNullOrWhiteSpace(tag) || ParseWindowsRelease(tag) is not { } version) continue;
+
+            var releaseUri = release.TryGetProperty("html_url", out var htmlUrlElement)
+                && htmlUrlElement.ValueKind == JsonValueKind.String
+                && Uri.TryCreate(htmlUrlElement.GetString(), UriKind.Absolute, out var parsedUri)
+                && string.Equals(parsedUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
+                ? parsedUri
+                : BuildTagReleaseUri(tag);
+
+            var candidate = new ReleaseCandidate(tag, version, releaseUri);
+            bool hasWindowsSetup = release.TryGetProperty("assets", out var assets)
+                && assets.ValueKind == JsonValueKind.Array
+                && assets.EnumerateArray().Any(asset =>
+                    asset.TryGetProperty("name", out var nameElement)
+                    && nameElement.ValueKind == JsonValueKind.String
+                    && nameElement.GetString()?.EndsWith("-win-x64-setup.exe", StringComparison.OrdinalIgnoreCase) == true);
+
+            if (hasWindowsSetup)
+            {
+                if (preferred is null || candidate.Version > preferred.Version) preferred = candidate;
+            }
+            else if (fallback is null || candidate.Version > fallback.Version)
+            {
+                fallback = candidate;
+            }
+        }
+        return preferred ?? fallback;
+    }
+
+    private static Uri BuildTagReleaseUri(string tag) =>
+        new($"{GitHubReleasesUri.AbsoluteUri}/tag/{Uri.EscapeDataString(tag)}");
 
     private static Version? ParseWindowsRelease(string tag)
     {
-        var parts = tag.TrimStart('v').Split("-windows.", StringSplitOptions.None);
-        if (!Version.TryParse(parts[0], out var version) || version.Build < 0) return null;
-        if (parts.Length == 1) return new Version(version.Major, version.Minor, version.Build, 0);
-        return parts.Length == 2 && int.TryParse(parts[1], out int revision) && revision >= 0
-            ? new Version(version.Major, version.Minor, version.Build, revision) : null;
+        if (string.IsNullOrWhiteSpace(tag)) return null;
+        var normalized = tag.Trim().TrimStart('v', 'V');
+        var parts = normalized.Split("-windows.", StringSplitOptions.None);
+        if (!Version.TryParse(parts[0], out var version) || version.Major < 0 || version.Minor < 0 || version.Build < 0)
+            return null;
+        if (parts.Length == 1)
+            return new Version(version.Major, version.Minor, version.Build, Math.Max(0, version.Revision));
+        return parts.Length == 2 && version.Revision < 0 && int.TryParse(parts[1], out int revision) && revision >= 0
+            ? new Version(version.Major, version.Minor, version.Build, revision)
+            : null;
     }
 
     private Task ShowLocalWebAsync(Uri uri, string title)
@@ -456,9 +759,9 @@ public sealed partial class MainWindow
             : "在浏览器中打开 SnowLuma 的本机管理页。"));
         content.Children.Add(Muted(uri.AbsoluteUri));
         var status = Muted("");
-        var toolbar = InlineActions(Button("浏览器打开", () => { OpenExternal(uri); return Task.CompletedTask; }));
+        var toolbar = InlineActions(Button("浏览器打开", () => { TryOpenExternal(uri, status); return Task.CompletedTask; }));
         if (uri == GatewayRuntime.VncUri)
-            toolbar.Children.Add(Button("复制 VNC 密码", () => { Copy(settings.VncPassword); status.Text = "已复制 VNC 密码。"; return Task.CompletedTask; }));
+            toolbar.Children.Add(Button("复制 VNC 密码", () => { TryCopy(settings.VncPassword, status, "已复制 VNC 密码。"); return Task.CompletedTask; }));
         toolbar.Children.Add(Button("完成", () => { window.Close(); return Task.CompletedTask; }));
         content.Children.Add(toolbar);
         content.Children.Add(status);
@@ -472,6 +775,20 @@ public sealed partial class MainWindow
         var data = new DataPackage();
         data.SetText(value);
         Clipboard.SetContent(data);
+    }
+
+    private void TryCopy(string value, TextBlock? status = null, string? success = null)
+    {
+        try
+        {
+            Copy(value);
+            if (status is not null && success is not null) status.Text = success;
+        }
+        catch (Exception error)
+        {
+            if (status is not null) status.Text = "复制失败 · " + error.Message;
+            else ShowStatus("复制失败", error.Message, InfoBarSeverity.Warning);
+        }
     }
 
     private void ApplyPowerMode()
@@ -499,19 +816,23 @@ public sealed partial class MainWindow
     private static ToggleSwitch SettingToggle(string label, bool state) => new() { Header = label, IsOn = state };
     private static FlowPanel Row(params UIElement[] children) => InlineActions(children);
 
-    private static Button Button(string text, Func<Task> run)
+    private Button Button(string text, Func<Task> run)
     {
         var button = new Button { Content = text };
         button.Click += async (_, _) =>
         {
             button.IsEnabled = false;
             try { await run(); }
+            catch (Exception error)
+            {
+                if (!quitting) ShowStatus("操作失败", error.Message, InfoBarSeverity.Error);
+            }
             finally { button.IsEnabled = true; }
         };
         return button;
     }
 
-    private static Button ActionButton(string text, TextBlock status, Func<Task<string>> run) => Button(text, async () =>
+    private Button ActionButton(string text, TextBlock status, Func<Task<string>> run) => Button(text, async () =>
     {
         try { status.Text = "正在处理…"; status.Text = await run(); }
         catch (Exception error) { status.Text = error.Message; }

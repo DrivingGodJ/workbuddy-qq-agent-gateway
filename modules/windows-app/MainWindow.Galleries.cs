@@ -164,13 +164,15 @@ public sealed partial class MainWindow
     };
 
     private bool stickerBlacklist;
-    private string editingStickerId = "";
+    private string editingStickerId = "", lastStickerContext = "";
+    private readonly Dictionary<string, string> stickerNoteDrafts = [];
     private TextBox stickerSearch = null!;
     private FlowPanel stickerCards = null!;
     private TextBlock stickerStats = null!, stickerRecognition = null!, stickerCuration = null!, stickerFeedback = null!;
     private Button stickerLibrary = null!, stickerBlocked = null!;
     private FlowPanel stickerCleanup = null!;
     private readonly Dictionary<string, Task<byte[]>> stickerImages = [];
+    private readonly Queue<string> stickerImageOrder = new();
 
     private Grid BuildStickerPage()
     {
@@ -209,7 +211,8 @@ public sealed partial class MainWindow
         var candidates = stickers.Get("candidates").Items().ToArray();
         var blocked = stickers.Get("excludedItems").Items().ToArray();
         var query = stickerSearch.Text.Trim();
-        var key = $"{stickerBlacklist}/{query}/{editingStickerId}/{stickers}";
+        var contextKey = $"{stickerBlacklist}/{query}/{editingStickerId}";
+        var key = $"{contextKey}/{stickers}";
         if (key == lastStickers) return;
         lastStickers = key;
         stickerLibrary.Content = $"表情库 {items.Length + candidates.Length}";
@@ -230,6 +233,8 @@ public sealed partial class MainWindow
             "failed" => "筛选失败 · " + curation.Text("error"),
             _ => "每天北京时间 05:00 检查。超过 100 个时启动筛选。"
         };
+        if (editingStickerId.Length > 0 && contextKey == lastStickerContext && stickerCards.Children.Count > 0) return;
+        lastStickerContext = contextKey;
         stickerCards.Children.Clear();
         var visible = stickerBlacklist ? blocked.Select(x => (Item: x, Candidate: false))
             : candidates.Select(x => (Item: x, Candidate: true)).Concat(items.Select(x => (Item: x, Candidate: false)));
@@ -269,21 +274,22 @@ public sealed partial class MainWindow
         }
         else if (!candidate && editingStickerId == id)
         {
-            var note = Field("使用场景备注", item.Text("usage"));
+            var note = Field("使用场景备注", stickerNoteDrafts.GetValueOrDefault(id, item.Text("usage")));
             note.MaxLength = 80;
             note.TextWrapping = TextWrapping.Wrap;
+            note.TextChanged += (_, _) => stickerNoteDrafts[id] = note.Text;
             stack.Children.Add(note);
             stack.Children.Add(InlineActions(ActionButton("保存备注", stickerFeedback, async () =>
             {
                 var ok = await RunWorkspaceActionAsync(StickerRoute(id, "update"), new { usage = note.Text.Trim() }, stickerFeedback);
-                if (ok) { editingStickerId = ""; RenderStickers(); }
+                if (ok) { stickerNoteDrafts.Remove(id); editingStickerId = ""; RenderStickers(); }
                 return ok ? "备注已保存。" : stickerFeedback.Text;
-            }), Button("取消", () => { editingStickerId = ""; RenderStickers(); return Task.CompletedTask; })));
+            }), Button("取消", () => { stickerNoteDrafts.Remove(id); editingStickerId = ""; RenderStickers(); return Task.CompletedTask; })));
         }
         else if (!candidate)
         {
             stack.Children.Add(InlineActions(
-                Button("修改备注", () => { editingStickerId = id; RenderStickers(); return Task.CompletedTask; }),
+                Button("修改备注", () => { editingStickerId = id; stickerNoteDrafts[id] = item.Text("usage"); RenderStickers(); return Task.CompletedTask; }),
                 Button("移入黑名单", () => StickerActionAsync(item, "blacklist", "移入黑名单？", "以后收到时不再自动收录，可在黑名单中恢复。")),
                 Button("彻底删除并忘记", () => StickerActionAsync(item, "forget", "彻底删除并忘记？", "将清理网关记录、去重指纹和表情库副本。"))));
         }
@@ -296,9 +302,11 @@ public sealed partial class MainWindow
         {
             if (!stickerImages.TryGetValue(version, out var operation))
             {
-                if (stickerImages.Count >= 120) stickerImages.Clear();
+                while (stickerImages.Count >= 120 && stickerImageOrder.TryDequeue(out var oldest))
+                    stickerImages.Remove(oldest);
                 operation = runtime.StickerImageAsync(id);
                 stickerImages[version] = operation;
+                stickerImageOrder.Enqueue(version);
             }
             var bytes = await operation;
             using var stream = new InMemoryRandomAccessStream();

@@ -4,7 +4,7 @@ namespace WorkBuddyQQGateway;
 
 public sealed partial class MainWindow
 {
-    private static StackPanel BuildDockerSetupControls(Func<Func<Task>, Task> runStepAsync, Func<Func<Task>, Task> runSetupAsync,
+    private StackPanel BuildDockerSetupControls(Func<Func<Task>, Task> runStepAsync, Func<Func<Task>, Task> runSetupAsync,
         Action<SetupProgress> progress, TextBlock message)
     {
         var panel = new StackPanel { Spacing = 6 };
@@ -25,7 +25,7 @@ public sealed partial class MainWindow
                 return Task.CompletedTask;
             })),
             Button("检测 Linux 引擎", () => runStepAsync(async () => state.Text = await DockerDesktopSetup.DetectAsync())),
-            Button("官方安装说明", () => LaunchUrlAsync("https://docs.docker.com/desktop/setup/install/windows-install/"))));
+            Button("官方安装说明", () => runStepAsync(() => LaunchUrlAsync("https://docs.docker.com/desktop/setup/install/windows-install/")))));
         return panel;
     }
 }
