@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 
 namespace WorkBuddyQQGateway;
@@ -8,6 +9,7 @@ public sealed partial class MainWindow
 {
     private string lastHeader = "", retryTarget = "";
     private readonly HashSet<string> retrySubscriptions = [];
+    private readonly HashSet<string> savingReplies = [];
     private static JsonNode[] FailedSubscriptions(Target target) => target.Data.Get("subscriptions").Items()
         .Where(x => x.On("enabled", true) && x.Get("state").Text("lastError").Length > 0).ToArray();
 
@@ -138,10 +140,31 @@ public sealed partial class MainWindow
             if (active)
             {
                 var replies = target!.Data.On("replyEnabled", true);
-                var reply = Button(replies ? "允许回复" : "不回复", async () =>
-                    await RunWorkspaceActionAsync(target.Route + "/reply-enabled", new { enabled = !replies }));
-                if (replies) reply.Background = WindowPalette.Positive.Brush;
-                headerActions.Children.Add(reply);
+                var reply = new ToggleSwitch { IsOn = replies, OnContent = "", OffContent = "", MinWidth = 0,
+                    IsEnabled = !savingReplies.Contains(target.Key) };
+                AutomationProperties.SetName(reply, "允许回复");
+                reply.Toggled += async (_, _) =>
+                {
+                    if (!reply.IsEnabled || !savingReplies.Add(target.Key)) return;
+                    reply.IsEnabled = false;
+                    try
+                    {
+                        if (!await RunWorkspaceActionAsync(target.Route + "/reply-enabled", new { enabled = reply.IsOn }))
+                            reply.IsOn = replies;
+                    }
+                    finally
+                    {
+                        savingReplies.Remove(target.Key);
+                        lastHeader = "";
+                        QueueRender();
+                    }
+                };
+                var replyLabel = Body("允许回复");
+                replyLabel.VerticalAlignment = VerticalAlignment.Center;
+                var replySetting = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+                replySetting.Children.Add(replyLabel);
+                replySetting.Children.Add(reply);
+                headerActions.Children.Add(replySetting);
                 headerActions.Children.Add(TargetButton("新建会话", () => ResetTargetAsync(target), !target.Busy && !target.Linked));
                 headerActions.Children.Add(TargetButton("删除会话", () => DeleteTargetAsync(target), !target.Busy && !target.Linked));
                 headerActions.Children.Add(TargetButton("立即终止", async () => await RunWorkspaceActionAsync("/api/qq/agent/cancel",

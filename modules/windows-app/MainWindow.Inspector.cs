@@ -30,6 +30,51 @@ public sealed partial class MainWindow
         => ai.Get(list).Items().Where(x => kind is null || x.Get("targetTypes").Items().Any(t => t.ToString() == kind))
             .Select(x => new Choice(x.Text(key), x.Text(name, x.Text(key)), x.Text("description")));
 
+    private event Action? ModelCatalogChanged;
+    private string lastModelCatalog = "";
+    private bool updatingModelPicker;
+
+    private void NotifyModelCatalogChanged()
+    {
+        var ai = gatewayState.Get("ai");
+        var key = ai.Text("modelCatalogSource") + "/" + ai.Get("availableModels")?.ToJsonString();
+        if (key == lastModelCatalog) return;
+        lastModelCatalog = key;
+        ModelCatalogChanged?.Invoke();
+    }
+
+    private void BindModelPicker(ComboBox picker, TextBlock note, string initialSelection, Action? afterRefresh = null)
+    {
+        string previous = "";
+        void Update()
+        {
+            var ai = gatewayState.Get("ai");
+            var source = ai.Text("modelCatalogSource");
+            note.Text = source switch
+            {
+                "account" => "账号模型列表 · 自动更新",
+                "cached" => "显示上次取得的模型列表，将自动重试同步。",
+                _ => "暂显示初始列表。登录 WorkBuddy 后自动同步。"
+            };
+            if (picker.IsDropDownOpen) return;
+            var key = source + "/" + ai.Get("availableModels")?.ToJsonString();
+            if (key == previous) return;
+            previous = key;
+            var selected = FirstText(Selected(picker), initialSelection);
+            var choices = AiOptions(ai, "availableModels", "model", "displayName").Where(model => model.Value.Length > 0).ToList();
+            if (selected.Length != 0 && !choices.Any(item => item.Value == selected))
+                choices.Insert(0, new Choice(selected, selected + "（当前目录未列出）"));
+            updatingModelPicker = true;
+            try { SetChoices(picker, choices, selected); }
+            finally { updatingModelPicker = false; }
+            afterRefresh?.Invoke();
+        }
+        picker.Loaded += (_, _) => { ModelCatalogChanged += Update; Update(); };
+        picker.Unloaded += (_, _) => ModelCatalogChanged -= Update;
+        picker.DropDownClosed += (_, _) => Update();
+        Update();
+    }
+
     private string inspectorTabSignature = "";
     private Button? configSave;
     private JsonNode? editingSubscription;
@@ -122,9 +167,8 @@ public sealed partial class MainWindow
             }));
             stack.Children.Add(linkStatus);
         }
-        var models = ai.Get("availableModels").Items().ToArray();
-        var modelOptions = models.Select(x => new Choice(x.Text("model"), x.Text("displayName", x.Text("model")), x.Text("description"))).Where(x => x.Value.Length > 0);
-        var model = Picker("模型", modelOptions, config.Text("model", ai.Text("model", "auto")));
+        var model = Picker("模型", [], "");
+        var catalogNote = Muted("");
         var effort = Picker("思考强度", [], "");
         var context = Picker("自动压缩阈值", AiOptions(ai, "contextTokenOptions"), config.Text("contextTokenLimit", "auto"));
         var permission = Picker("执行权限（独立设置）", AiOptions(ai, "permissionModeOptions", kind: target.Kind), config.Text("permissionMode", "workspaceWrite"));
@@ -136,7 +180,7 @@ public sealed partial class MainWindow
         var description = Muted("");
         void SelectEfforts(string choice)
         {
-            var item = models.FirstOrDefault(x => x.Text("model") == Selected(model));
+            var item = gatewayState.Get("ai").Get("availableModels").Items().FirstOrDefault(x => x.Text("model") == Selected(model));
             var options = item.Get("supportedReasoningEfforts").Items().Select(x =>
                 new Choice(x.Text("reasoningEffort", x.ToString()), x.Text("reasoningEffort", x.ToString()), x.Text("description")));
             SetChoices(effort, options.DefaultIfEmpty(new Choice(FirstText(choice, "low"), FirstText(choice, "low"))),
@@ -146,10 +190,20 @@ public sealed partial class MainWindow
             new[] { model, effort, context, permission, ha }.Select(x => (x.SelectedItem as Choice)?.Description)
                 .Where(x => !string.IsNullOrEmpty(x)));
         SelectEfforts(config.Text("reasoningEffort", "low"));
-        model.SelectionChanged += (_, _) => { SelectEfforts(""); Explain(); };
+        model.SelectionChanged += (_, _) =>
+        {
+            if (updatingModelPicker) return;
+            SelectEfforts("");
+            Explain();
+        };
         foreach (var box in new[] { effort, context, permission, ha }) box.SelectionChanged += (_, _) => Explain();
+        BindModelPicker(model, catalogNote, config.Text("model", ai.Text("model", "auto")), () =>
+        {
+            SelectEfforts(Selected(effort));
+            Explain();
+        });
         model.IsEnabled = effort.IsEnabled = context.IsEnabled = !target.Linked;
-        foreach (var control in new UIElement[] { model, effort, context, permission, calendar, ha }) stack.Children.Add(control);
+        foreach (var control in new UIElement[] { model, catalogNote, effort, context, permission, calendar, ha }) stack.Children.Add(control);
         if (target.Linked) stack.Children.Add(Muted("模型、思考强度与压缩阈值跟随目标群聊。"));
         if (target.Kind == "group")
         {

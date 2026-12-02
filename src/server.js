@@ -308,6 +308,8 @@ const agent = new WorkBuddyClient({
 });
 console.log(`agent engine: workbuddy (model=${defaultModel}, effort=${defaultEffort})`);
 let availableModels = fallbackWorkBuddyModels(defaultModel, defaultEffort);
+let modelCatalogSource = "fallback";
+let modelCatalogRefresh;
 const automationClient = isWindows ? new (await import("./automation/icloud-calendar.js")).ICloudCalendarClient({
   appleId: process.env.WORKBUDDY_QQ_ICLOUD_ID,
   password: process.env.WORKBUDDY_QQ_ICLOUD_PASSWORD
@@ -547,7 +549,8 @@ if (isWindows && callbackPort && oneBotAccessToken) {
     }
   }).listen(callbackPort, "0.0.0.0");
 }
-refreshAvailableModels().catch((error) => console.warn(`Unable to refresh WorkBuddy model catalog: ${error.message}`));
+queueModelCatalogRefresh();
+if (isWindows) setInterval(() => queueModelCatalogRefresh({ refreshAccount: true }), 60_000).unref();
 
 async function handleApi(req, res, url) {
   if (req.method === "OPTIONS") {
@@ -604,9 +607,12 @@ async function handleAuthorizedApi(req, res, url, rawBody) {
     return;
   }
   if (req.method === "GET" && url.pathname === "/api/state") {
-    if (url.searchParams.get("refresh") === "1") {
-      await refreshGroupMetadata({ force: true }).catch((error) => console.warn(`On-demand metadata refresh failed: ${error.message}`));
-    }
+    const forceRefresh = url.searchParams.get("refresh") === "1";
+    await Promise.all([
+      forceRefresh && refreshGroupMetadata({ force: true }).catch((error) => console.warn(`On-demand metadata refresh failed: ${error.message}`)),
+      isWindows && (forceRefresh || url.searchParams.get("refreshModels") === "1")
+        && queueModelCatalogRefresh({ refreshAccount: true, force: true })
+    ]);
     sendJson(res, 200, publicState());
     return;
   }
@@ -1658,6 +1664,7 @@ function publicState() {
       autoCompactTokenLimit,
       autoCompactTokenScope,
       availableModels,
+      modelCatalogSource,
       contextTokenOptions,
       permissionModeOptions,
       homeAssistantPermissionOptions,
@@ -2023,8 +2030,22 @@ function reservationTarget(targetType, conversation) {
   };
 }
 
-async function refreshAvailableModels() {
-  const listed = await agent.listModels();
+function queueModelCatalogRefresh(options) {
+  modelCatalogRefresh ??= refreshAvailableModels(options)
+    .catch((error) => console.warn(`Unable to refresh WorkBuddy model catalog: ${error.message}`))
+    .finally(() => { modelCatalogRefresh = undefined; });
+  return modelCatalogRefresh;
+}
+
+async function refreshAvailableModels(options) {
+  const listed = await agent.listModels(options);
+  const previousSource = modelCatalogSource;
+  const source = agent.modelCatalogSource;
+  if (source === "fallback" && previousSource !== "fallback") {
+    modelCatalogSource = "cached";
+    if (previousSource !== "cached") broadcast({ type: "model-catalog", state: publicState() });
+    return;
+  }
   const normalized = listed
     .filter((item) => !item.hidden && (item.model || item.id))
     .map((item) => ({
@@ -2044,8 +2065,12 @@ async function refreshAvailableModels() {
     const fallback = fallbackWorkBuddyModels(defaultModel, defaultEffort);
     normalized.push(...fallback.filter((item) => item.model === defaultModel));
   }
-  if (normalized.length) availableModels = normalized;
-  await ensureStickerLabelModelAvailable();
+  if (!normalized.length) return;
+  modelCatalogSource = source;
+  const changed = previousSource !== source || JSON.stringify(availableModels) !== JSON.stringify(normalized);
+  if (!changed) return;
+  availableModels = normalized;
+  if (source === "account") await ensureStickerLabelModelAvailable();
   broadcast({ type: "model-catalog", state: publicState() });
 }
 

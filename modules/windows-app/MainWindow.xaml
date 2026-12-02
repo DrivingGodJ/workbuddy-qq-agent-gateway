@@ -31,7 +31,13 @@
                     </StackPanel>
                 </StackPanel>
             </CommandBar.Content>
-            <AppBarToggleButton x:Name="DispatchButton" Icon="Play" Label="Agent 派发" Click="DispatchClicked" IsEnabled="False" />
+            <AppBarElementContainer VerticalAlignment="Center">
+                <StackPanel Orientation="Horizontal" Spacing="6" Margin="6,0" VerticalAlignment="Center">
+                    <TextBlock Text="Agent 派发" VerticalAlignment="Center" />
+                    <ToggleSwitch x:Name="DispatchSwitch" AutomationProperties.Name="Agent 派发总开关"
+                                  MinWidth="0" OnContent="" OffContent="" IsEnabled="False" Toggled="DispatchToggled" />
+                </StackPanel>
+            </AppBarElementContainer>
             <AppBarButton x:Name="ServiceButton" Icon="World" Label="正在连接" Click="ServiceClicked" />
             <AppBarButton Icon="Refresh" Label="刷新" Click="RefreshClicked" />
             <AppBarButton x:Name="InspectorButton" Icon="View" Label="收起操作栏" Click="InspectorClicked" IsEnabled="False" />

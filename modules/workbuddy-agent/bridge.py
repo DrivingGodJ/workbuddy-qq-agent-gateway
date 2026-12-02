@@ -85,6 +85,8 @@ IMAGE_REDUCTION_ATTEMPTS = [
 ]
 # model/list 最多等账号探测多久（网关启动后立刻会拉一次目录）
 MODEL_PROBE_WAIT_S = 30.0
+MODEL_CATALOG_REFRESH_S = 300.0
+MODEL_CATALOG_RETRY_S = 60.0
 # thread_id -> SDK session_id 的落盘映射，桥重启后靠它续接会话
 # Must be captured before os.environ.clear() strips host variables.
 SESSION_MAP_PATH = os.environ.get("WB_AGENT_SESSION_MAP_PATH") or os.path.join(
@@ -426,7 +428,8 @@ class Bridge:
         self.models: list = list(FALLBACK_MODELS)
         self.account: Dict[str, Any] = {}
         self.sdk_version = "unknown"
-        self._loaded_models = False
+        self.model_catalog_source = "fallback"
+        self.next_model_probe_at = 0.0
         self.probe_task: Optional[asyncio.Task] = None
         # The SDK occasionally acknowledges interrupt without ending its response
         # iterator.  Keep both waits bounded so one stale turn cannot block a QQ
@@ -454,7 +457,7 @@ class Bridge:
         if not shutil.which("node"):
             log("警告：PATH 里找不到 node，CLI 可能起不来（把 node 目录加进 PATH，或用 WB_AGENT_ENV_KEEP 放行）")
         # 顺带把账号与模型白名单捞一次（失败不影响启动）
-        self.probe_task = asyncio.create_task(self._probe_account())
+        self._schedule_model_probe()
         return {
             "ok": True,
             "engine": "workbuddy",
@@ -463,12 +466,17 @@ class Bridge:
             "account": self.account,
         }
 
-    async def _probe_account(self) -> None:
-        """用一次极短的会话拿账号信息与模型白名单，失败就静默保留兜底值。"""
-        if self._loaded_models:
+    def _schedule_model_probe(self, *, force: bool = False) -> None:
+        if self.probe_task is not None and not self.probe_task.done():
             return
-        self._loaded_models = True
-        self.account = {"probed": False, "loggedIn": False, "modelCount": len(self.models), "error": None}
+        if force or time.monotonic() >= self.next_model_probe_at:
+            self.probe_task = asyncio.create_task(self._probe_account())
+
+    async def _probe_account(self) -> None:
+        """刷新账号模型，临时失败时沿用此前取得的目录。"""
+        self.next_model_probe_at = time.monotonic() + MODEL_CATALOG_RETRY_S
+        if self.model_catalog_source == "account":
+            self.model_catalog_source = "cached"
         try:
             from codebuddy_agent_sdk import CodeBuddyAgentOptions, query
         except Exception as exc:
@@ -480,21 +488,31 @@ class Bridge:
                 cwd=os.getcwd(), model="__probe__", permission_mode="plan",
                 request_timeout_ms=CONTROL_TIMEOUT_MS,
             )
-            async for _ in query(prompt="ping", options=opts):
-                pass
+            async with asyncio.timeout(25):
+                async for message in query(prompt="ping", options=opts):
+                    if error := model_message_error(message):
+                        raise RuntimeError(error)
             self.account = {"probed": True, "loggedIn": True, "modelCount": len(self.models), "error": None}
         except Exception as exc:
             text = str(exc)
-            harvested = []
-            for line in text.splitlines():
-                line = line.strip()
-                if line.startswith("- "):
-                    harvested.append(line[2:].strip())
-            if harvested:
-                self.models = harvested
-                log(f"模型白名单已探测到 {len(harvested)} 个")
             lower = text.lower()
             auth_failed = any(marker in lower for marker in ("authentication required", "not logged in", "unauthorized", "login required"))
+            harvested = []
+            if not auth_failed:
+                for line in text.splitlines():
+                    item = re.fullmatch(r"\s*-\s+`?([\w][\w./:-]*)`?\s*", line, re.ASCII)
+                    if item:
+                        harvested.append(item[1])
+                if not harvested:
+                    inline = re.search(r"currently supported models\s*:\s*\(?([^\r\n)]+)", text, re.IGNORECASE)
+                    if inline:
+                        harvested = [part.strip() for part in inline[1].split(",")
+                                     if re.fullmatch(r"[\w][\w./:-]*", part.strip(), re.ASCII)]
+            if harvested:
+                self.models = list(dict.fromkeys(harvested))
+                self.model_catalog_source = "account"
+                self.next_model_probe_at = time.monotonic() + MODEL_CATALOG_REFRESH_S
+                log(f"模型白名单已探测到 {len(self.models)} 个")
             self.account = {
                 "probed": True,
                 "loggedIn": (not auth_failed) and (bool(harvested) or "not found" in lower or "currently supported models" in lower),
@@ -1666,14 +1684,9 @@ class Bridge:
     # ---------------- 列表 ----------------
 
     async def model_list(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        """按网关 model/list 协议形状返回模型目录。
-
-        网关的 refreshAvailableModels 会要求每个条目携带 supportedReasoningEfforts，
-        所以这里统一带上支持档位，以免模型目录退化为默认兜底名单。
-
-        网关是在启动后立刻拉一次目录的，此时账号探测（要跑一次 CLI 往返）可能还没回来，
-        所以这里有限度地等它一下，避免目录短暂显示成兜底名单。
-        """
+        """按网关 model/list 协议形状返回模型目录。"""
+        if params.get("refreshAccount"):
+            self._schedule_model_probe(force=params.get("force") is True)
         if self.probe_task is not None and not self.probe_task.done():
             try:
                 # shield：等超时也不能把探测任务本身取消掉
@@ -1686,7 +1699,7 @@ class Bridge:
                 "id": model_id,
                 "model": model_id,
                 "displayName": model_id,
-                "description": "WorkBuddy 当前账号实时可用模型；CLI 未公开逐模型思考档位矩阵",
+                "description": "WorkBuddy 账号模型目录" if self.model_catalog_source != "fallback" else "WorkBuddy 初始候选模型",
                 "hidden": False,
                 "isDefault": model_id == "auto"
                 or (index == 0 and "auto" not in self.models),
@@ -1700,7 +1713,7 @@ class Bridge:
                 ],
                 "reasoningCapabilitySource": "workbuddy-cli-global",
             })
-        return {"data": data, "nextCursor": None}
+        return {"data": data, "nextCursor": None, "source": self.model_catalog_source}
 
     async def thread_loaded_list(self, params: Dict[str, Any]) -> Dict[str, Any]:
         return {"data": list(self.sessions.keys()), "nextCursor": None}

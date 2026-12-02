@@ -62,10 +62,10 @@ const DEFAULT_VENV_PYTHON = path.join(MODULE_ROOT, ".venv", ...(isWindows ? ["Sc
  */
 const UNSUPPORTED_LEGACY_MODEL_PATTERN = /^(gpt-|o[0-9])/i;
 
-function normalizeModel(model) {
+function normalizeModel(model, catalog) {
   const value = typeof model === "string" ? model.trim() : "";
   if (!value || value === "N/A") return null;
-  return UNSUPPORTED_LEGACY_MODEL_PATTERN.test(value) ? null : value;
+  return UNSUPPORTED_LEGACY_MODEL_PATTERN.test(value) && !catalog?.has(value) ? null : value;
 }
 
 // Unknown tools are deliberately not replay-safe, including Bash and subagents.
@@ -341,7 +341,7 @@ export class WorkBuddyClient {
     const response = await this.request("thread/start", {
       threadId: threadId || undefined,
       cwd: cwd || this.cwd,
-      model: normalizeModel(model),
+      model: normalizeModel(model, this.accountModels),
       // effort 必须在建会话时就传：桥里它是 CLI 启动参数，轮次阶段变更会触发
       // client 重建，第一轮就重建是「空回复」的来源之一
       effort: effort || null,
@@ -372,7 +372,7 @@ export class WorkBuddyClient {
       await this.request("thread/resume", {
         threadId,
         cwd: cwd || this.cwd,
-        model: normalizeModel(model),
+        model: normalizeModel(model, this.accountModels),
         effort: effort || null,
         threadSandbox,
         contextTokenLimit,
@@ -451,7 +451,7 @@ export class WorkBuddyClient {
       groupId: String(groupId),
       prompt,
       imagePaths,
-      model: normalizeModel(model),
+      model: normalizeModel(model, this.accountModels),
       effort: effort || null,
       contextTokenLimit,
       workingMode: "agent",
@@ -603,9 +603,13 @@ export class WorkBuddyClient {
     return [...new Set([...this.activeByGroup.keys(), ...[...this.recoveries.values()].map((item) => item.groupId)])];
   }
 
-  async listModels() {
+  async listModels({ refreshAccount = false, force = false } = {}) {
     await this.ensureProcess();
-    const response = await this.request("model/list", {}, 30_000);
+    const response = await this.request("model/list", { refreshAccount, force }, 35_000);
+    this.modelCatalogSource = response?.source || "fallback";
+    if (["account", "cached"].includes(this.modelCatalogSource)) {
+      this.accountModels = new Set((response?.data || []).map((item) => item.model || item.id));
+    }
     return response?.data || [];
   }
 

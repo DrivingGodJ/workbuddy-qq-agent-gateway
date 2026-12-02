@@ -66,6 +66,39 @@ class BridgeRecoveryTests(unittest.IsolatedAsyncioTestCase):
             is_error=False, num_turns=1, session_id="test", result="")
         self.assertIsNone(BRIDGE_MODULE.model_message_error(success))
 
+    async def test_model_catalog_retries_after_login_and_keeps_last_confirmed_models(self) -> None:
+        from codebuddy_agent_sdk import ResultMessage
+        bridge = BRIDGE_MODULE.Bridge()
+        responses = iter([
+            "Authentication required. Please use /login",
+            "Model not found. Currently supported models:\n- auto\n- gpt-5.6-sol",
+            "Model not found. Currently supported models: (auto, new-model)",
+            "Temporary upstream failure",
+        ])
+
+        async def query(*, prompt, options):
+            self.assertEqual(options.model, "__probe__")
+            yield ResultMessage(subtype="error_during_execution", duration_ms=0, duration_api_ms=0,
+                is_error=True, num_turns=0, session_id="catalog-fixture", errors=[next(responses)])
+
+        with patch("codebuddy_agent_sdk.query", query):
+            initial = await bridge.model_list({"refreshAccount": True})
+            self.assertEqual(initial["source"], "fallback")
+            self.assertFalse(bridge.account["loggedIn"])
+            self.assertEqual((await bridge.model_list({"refreshAccount": True}))["source"], "fallback")
+
+            bridge.next_model_probe_at = 0.0
+            signed_in = await bridge.model_list({"refreshAccount": True})
+            self.assertEqual(signed_in["source"], "account")
+            self.assertEqual([model["id"] for model in signed_in["data"]], ["auto", "gpt-5.6-sol"])
+            self.assertTrue(bridge.account["loggedIn"])
+
+            latest = await bridge.model_list({"refreshAccount": True, "force": True})
+            self.assertEqual([model["id"] for model in latest["data"]], ["auto", "new-model"])
+            cached = await bridge.model_list({"refreshAccount": True, "force": True})
+            self.assertEqual(cached["source"], "cached")
+            self.assertEqual([model["id"] for model in cached["data"]], ["auto", "new-model"])
+
     async def test_terminal_empty_stream_retires_client_without_replaying_or_completing(self) -> None:
         from codebuddy_agent_sdk import ResultMessage
         bridge = BRIDGE_MODULE.Bridge()

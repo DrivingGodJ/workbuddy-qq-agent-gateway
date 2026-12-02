@@ -4,6 +4,8 @@
 
 The Windows desktop app uses native WinUI 3 controls. Conversations use the original three-column arrangement with the list, chat, and inspector. Narrow windows switch between these panes. The conversation retry appears above the composer when a subscription fails. Individual subscriptions have their own retry action. The LAN panel remains available through a phone browser.
 
+The Agent Dispatch switch in the title bar controls dispatch globally. Allow Replies applies to the current conversation. Model lists sync automatically after WorkBuddy sign-in and refresh periodically while the gateway is running.
+
 ## Launch
 
 - Use Windows 10 version 2004 or later on x64. A live setup requires Node.js 22 or later, Docker Desktop running Linux containers, and two separate QQ accounts.

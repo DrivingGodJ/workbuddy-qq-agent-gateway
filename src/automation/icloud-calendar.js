@@ -4,10 +4,15 @@ import { SaxesParser } from "saxes";
 
 const dav = "DAV:";
 const cal = "urn:ietf:params:xml:ns:caldav";
+const globalCalDav = "https://caldav.icloud.com/";
+const mainlandCalDav = "https://caldav.icloud.com.cn/";
+const calDavHost = /^(?:(?:[a-z0-9-]+\.)+|p\d+-)?caldav\.icloud\.com(?:\.cn)?$/i;
 const names = ["学习", "社团", "活动"];
 const day = 86_400_000;
 const timezone = "Asia/Shanghai";
 const shanghaiDate = new Intl.DateTimeFormat("sv-SE", { timeZone: timezone, dateStyle: "short" });
+
+class ICloudAuthenticationError extends Error {}
 
 function multistatus(xml) {
   const root = { children: [] };
@@ -129,9 +134,7 @@ export class ICloudCalendarClient {
     const signal = AbortSignal.timeout(12_000);
     for (let redirects = 0; redirects < 5; redirects++) {
       const target = new URL(url);
-      if (target.protocol !== "https:" || target.username || target.password || target.port
-        || !/^(?:[a-z0-9-]+\.)*caldav\.icloud\.com$/i.test(target.hostname)
-          && !/^p\d+-caldav\.icloud\.com$/i.test(target.hostname)) {
+      if (target.protocol !== "https:" || target.username || target.password || target.port || !calDavHost.test(target.hostname)) {
         throw new Error("iCloud 返回的日历地址无效");
       }
       const response = await this.fetchImpl(target, { method, body, redirect: "manual", signal,
@@ -144,7 +147,7 @@ export class ICloudCalendarClient {
       }
       if (status.includes(response.status)) return { response, target };
       await response.body?.cancel();
-      if (response.status === 401) throw new Error("iCloud 登录失败，请检查 Apple ID 和应用专用密码");
+      if (response.status === 401) throw new ICloudAuthenticationError("iCloud 登录失败，请检查 Apple ID 和应用专用密码");
       if (response.status === 403) throw new Error("iCloud 拒绝访问此日历，请检查日历权限");
       throw new Error("iCloud 日历请求失败（HTTP " + response.status + "）");
     }
@@ -158,7 +161,15 @@ export class ICloudCalendarClient {
   }
 
   async discoverHome() {
-    const { target, rows } = await this.propfind("https://caldav.icloud.com/", "<d:current-user-principal/>");
+    const discoveryProperty = "<d:current-user-principal/>";
+    let root;
+    try {
+      root = await this.propfind(globalCalDav, discoveryProperty);
+    } catch (error) {
+      if (!(error instanceof ICloudAuthenticationError)) throw error;
+      root = await this.propfind(mainlandCalDav, discoveryProperty);
+    }
+    const { target, rows } = root;
     const principal = child(property(rows[0], dav, "current-user-principal"), dav, "href")?.text.trim();
     if (!principal) throw new Error("iCloud 未返回日历账号地址");
     const result = await this.propfind(new URL(principal, target), "<c:calendar-home-set/>");

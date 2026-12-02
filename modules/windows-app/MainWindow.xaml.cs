@@ -17,6 +17,7 @@ public sealed partial class MainWindow : Window
     private TrayIcon? tray;
     private bool workspaceReady, dialogOpen, starting, checking, stopping, quitting, manuallyStopped;
     private bool qqBannerDismissed;
+    private bool updatingDispatchSwitch, savingDispatch;
     private bool pauseSnowLuma;
     private Process? codeBuddyTerminal;
     private int monitorTicks;
@@ -102,7 +103,8 @@ public sealed partial class MainWindow : Window
             StartLiveEvents();
             Workspace.Visibility = Visibility.Visible;
             Welcome.Visibility = Visibility.Collapsed;
-            ConversationTab.IsEnabled = QzoneTab.IsEnabled = StickersTab.IsEnabled = DispatchButton.IsEnabled = true;
+            ConversationTab.IsEnabled = QzoneTab.IsEnabled = StickersTab.IsEnabled = true;
+            UpdateDispatchSwitch();
             InspectorButton.IsEnabled = activeTab == "conversationsTabButton";
             SetupBanner.IsOpen = false;
             StatusBanner.IsOpen = false;
@@ -133,12 +135,30 @@ public sealed partial class MainWindow : Window
         ShowWorkspacePage();
     }
 
-    private async void DispatchClicked(object sender, RoutedEventArgs e)
+    private async void DispatchToggled(object sender, RoutedEventArgs e)
     {
-        await RunWorkspaceActionAsync("/api/qq/agent-dispatch", new { enabled = DispatchButton.IsChecked });
-        DispatchButton.IsChecked = gatewayState.Get("agentDispatch").On("enabled", true);
+        if (updatingDispatchSwitch || savingDispatch || gatewayState is null || !runtime.Running) return;
+        savingDispatch = true;
+        DispatchSwitch.IsEnabled = false;
+        try { await RunWorkspaceActionAsync("/api/qq/agent-dispatch", new { enabled = DispatchSwitch.IsOn }); }
+        finally
+        {
+            savingDispatch = false;
+            UpdateDispatchSwitch();
+        }
     }
 
+    private void UpdateDispatchSwitch()
+    {
+        if (savingDispatch) return;
+        updatingDispatchSwitch = true;
+        try
+        {
+            DispatchSwitch.IsOn = gatewayState.Get("agentDispatch").On("enabled", true);
+            DispatchSwitch.IsEnabled = runtime.Running && gatewayState is not null;
+        }
+        finally { updatingDispatchSwitch = false; }
+    }
     private void InspectorClicked(object sender, RoutedEventArgs e) => ToggleInspector();
 
     private async void RefreshClicked(object sender, RoutedEventArgs e)
@@ -209,6 +229,7 @@ public sealed partial class MainWindow : Window
         liveEvents?.Cancel();
         try { await runtime.StopAsync(); }
         finally { stopping = false; }
+        UpdateDispatchSwitch();
         ApplyPowerMode();
         ServiceButton.Label = "已停止";
         LoginBanner.IsOpen = false;

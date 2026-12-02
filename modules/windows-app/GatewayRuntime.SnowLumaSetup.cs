@@ -7,6 +7,24 @@ internal sealed partial class GatewayRuntime
     private const string OfficialSnowLumaImage = "ghcr.io/zhx57/snowluma:latest";
     private const string MirrorSnowLumaImage = "ghcr.nju.edu.cn/zhx57/snowluma:latest";
     private const string AffectedSnowLumaImageId = "sha256:0da99e4b5e1cf9649c187ea03857779259e2e3b4f75ab47f22a023a359cc9d3b";
+    private const string PrepareQqDirectories = """
+        if ! id snowluma >/dev/null 2>&1; then exit 0; fi
+        home="$(getent passwd snowluma | cut -d: -f6)"
+        if [ "$home" != /app ] || [ ! -d "$home/.local/share" ]; then exit 0; fi
+        uid="$(id -u snowluma)"
+        gid="$(id -g snowluma)"
+        storage="$home/.local/share/qq-files"
+        for folder in Documents Downloads; do
+            path="$home/$folder"
+            if [ -e "$path" ] || [ -L "$path" ]; then continue; fi
+            if [ -L "$storage" ]; then exit 0; fi
+            if [ ! -d "$storage" ]; then install -d -m 700 -o "$uid" -g "$gid" "$storage"; fi
+            target="$storage/$folder"
+            if [ -L "$target" ]; then continue; fi
+            if [ ! -d "$target" ]; then install -d -m 700 -o "$uid" -g "$gid" "$target"; fi
+            ln -s "$target" "$path"
+        done
+        """;
 
     private Task<string> CreateSnowLumaContainerAsync(string docker, string image, CancellationToken cancellation)
     {
@@ -104,5 +122,13 @@ internal sealed partial class GatewayRuntime
                 : "请在 Docker Desktop 查看该容器的启动日志。";
             throw new IOException($"SnowLuma 启动后退出（{string.Join(" ", state)}）。{reason}");
         }
+        await EnsureQqStorageAsync(docker, id, cancellation);
+    }
+
+    private static async Task EnsureQqStorageAsync(string docker, string id, CancellationToken cancellation)
+    {
+        var image = await DockerAsync(docker, ["inspect", "--format", "{{.Config.Image}}", id], cancellation: cancellation);
+        if (image.Trim() is not (OfficialSnowLumaImage or MirrorSnowLumaImage)) return;
+        await DockerAsync(docker, ["exec", "--user", "0", id, "sh", "-ec", PrepareQqDirectories], cancellation: cancellation);
     }
 }

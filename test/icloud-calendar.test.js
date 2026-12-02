@@ -54,11 +54,54 @@ test("iCloud calendar discovers the Apple account, queries events and makes writ
 });
 
 test("iCloud credentials only follow approved Apple CalDAV hosts", async () => {
+  for (const location of [
+    "https://icloud.com.example.invalid/login",
+    "https://p171-caldav.icloud.com.cn.example.invalid/login",
+    "https://p171-caldav.icloud.com.cn:8443/",
+    "https://p171-caldav.icloud.com.cn@wrong.example.invalid/",
+    "http://p171-caldav.icloud.com.cn/"
+  ]) {
+    const hosts = [];
+    const client = new ICloudCalendarClient({ fetchImpl: async (url) => {
+      hosts.push(url.host);
+      return new Response(null, { status: 302, headers: { location } });
+    } });
+    await assert.rejects(client.configure({ appleId: "sample@example.invalid", password: "abcd-efgh-ijkl-mnop" }), /地址无效/);
+    assert.deepEqual(hosts, ["caldav.icloud.com"]);
+  }
+});
+
+test("iCloud accepts mainland partition URLs from the global calendar service", async () => {
   const hosts = [];
+  const region = "p171-caldav.icloud.com.cn";
   const client = new ICloudCalendarClient({ fetchImpl: async (url) => {
     hosts.push(url.host);
-    return new Response(null, { status: 302, headers: { location: "https://icloud.com.example.invalid/login" } });
+    if (url.pathname === "/")
+      return multistatus("/", "<d:current-user-principal><d:href>/123/principal/</d:href></d:current-user-principal>");
+    if (url.pathname === "/123/principal/")
+      return multistatus(url.pathname, "<c:calendar-home-set><d:href>https://" + region + ":443/123/calendars/</d:href></c:calendar-home-set>");
+    return multistatus("/123/calendars/learn/", calendarXml);
   } });
-  await assert.rejects(client.configure({ appleId: "sample@example.invalid", password: "abcd-efgh-ijkl-mnop" }), /地址无效/);
-  assert.deepEqual(hosts, ["caldav.icloud.com"]);
+  const result = await client.configure({ appleId: "sample@example.invalid", password: "abcd-efgh-ijkl-mnop" });
+  assert.deepEqual(result.calendars, ["学习"]);
+  assert.deepEqual(hosts, ["caldav.icloud.com", "caldav.icloud.com", region]);
+});
+
+test("iCloud tries mainland discovery when the global service rejects authentication", async () => {
+  const hosts = [];
+  const region = "p171-caldav.icloud.com.cn";
+  const client = new ICloudCalendarClient({ fetchImpl: async (url) => {
+    hosts.push(url.host);
+    if (url.host === "caldav.icloud.com") return new Response(null, { status: 401 });
+    if (url.host === "caldav.icloud.com.cn")
+      return new Response(null, { status: 307, headers: { location: "https://" + region + "/" } });
+    if (url.pathname === "/")
+      return multistatus("/", "<d:current-user-principal><d:href>/123/principal/</d:href></d:current-user-principal>");
+    if (url.pathname === "/123/principal/")
+      return multistatus(url.pathname, "<c:calendar-home-set><d:href>/123/calendars/</d:href></c:calendar-home-set>");
+    return multistatus("/123/calendars/learn/", calendarXml);
+  } });
+  const result = await client.configure({ appleId: "sample@example.invalid", password: "abcd-efgh-ijkl-mnop" });
+  assert.deepEqual(result.calendars, ["学习"]);
+  assert.deepEqual(hosts, ["caldav.icloud.com", "caldav.icloud.com.cn", region, region, region]);
 });

@@ -98,9 +98,11 @@ public sealed partial class MainWindow
         page.Children.Add(status);
         page.Children.Add(Heading("临时任务模型"));
         page.Children.Add(Muted("用于新表情识图和表情库筛选，之后启动的临时任务生效。"));
-        var models = Picker("共用模型", AiOptions(gatewayState.Get("ai"), "availableModels", "model", "displayName"),
-            gatewayState.Get("qq").Get("stickers").Get("labeling").Text("model", "hy3"));
+        var models = Picker("共用模型", [], "");
+        var note = Muted("");
+        BindModelPicker(models, note, gatewayState.Get("qq").Get("stickers").Get("labeling").Text("model", "hy3"));
         page.Children.Add(models);
+        page.Children.Add(note);
         var modelStatus = Body("");
         page.Children.Add(ActionButton("保存共用模型", modelStatus, async () =>
         {

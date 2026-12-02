@@ -302,6 +302,7 @@ public sealed partial class MainWindow
         if (!File.Exists(GatewayRuntime.CodeBuddy)) return "尚未安装 WorkBuddy SDK。";
         string version = (await GatewayRuntime.RunAsync(GatewayRuntime.CodeBuddy, ["--version"])).Trim();
         if (!runtime.Running) return $"CLI {version} · 启动网关后可探测模型与登录状态。";
+        await runtime.ApiAsync("/api/state?refreshModels=1");
         var result = await runtime.ApiAsync("/api/maintenance");
         var engine = result.GetProperty("engine");
         if (!engine.TryGetProperty("account", out var account) || account.ValueKind != JsonValueKind.Object)

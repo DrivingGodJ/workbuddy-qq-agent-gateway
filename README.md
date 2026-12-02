@@ -7,7 +7,7 @@
 
 ## Windows 原生工作台
 
-Windows 版使用 WinUI 3，提供会话三栏、动态、表情和原生设置。可用 Apple ID 和应用专用密码连接 iCloud 日历。[下载 Windows x64 预览版](https://github.com/DrivingGodJ/workbuddy-qq-agent-gateway/releases/tag/v0.3.9-windows.1) · [Windows 启动与构建指南](docs/WINDOWS.zh-CN.md)
+Windows 版使用 WinUI 3，提供会话三栏、动态、表情和原生设置。可用 Apple ID 和应用专用密码连接 iCloud 日历。[下载 Windows x64 预览版](https://github.com/DrivingGodJ/workbuddy-qq-agent-gateway/releases/tag/v0.3.9-windows.2) · [Windows 启动与构建指南](docs/WINDOWS.zh-CN.md)
 
 ## macOS 原生工作台
 

@@ -196,7 +196,8 @@ public sealed partial class MainWindow
         DispatcherQueue.TryEnqueue(() =>
         {
             renderQueued = false;
-            DispatchButton.IsChecked = gatewayState.Get("agentDispatch").On("enabled", true);
+            UpdateDispatchSwitch();
+            NotifyModelCatalogChanged();
             var stickers = gatewayState.Get("qq").Get("stickers");
             var count = stickers.Get("items").Items().Count() + stickers.Get("candidates").Items().Count();
             StickersTab.Content = count > 0 ? $"表情包 ({count})" : "表情包";

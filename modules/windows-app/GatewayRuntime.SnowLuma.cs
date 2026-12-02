@@ -16,6 +16,8 @@ internal sealed partial class GatewayRuntime
         else if (string.IsNullOrEmpty(settings.Image)) return false;
 
         var container = await FindOwnedSnowLumaAsync(docker, cancellation);
+        if (startDockerDesktop && container is { State: "running" } running)
+            await EnsureQqStorageAsync(docker, running.Id, cancellation);
         if (container is null || container.Value.State is not ("created" or "exited")) return false;
         await ChangeContainerStateAsync(docker, ["start", container.Value.Id], cancellation);
         await WaitForSnowLumaAsync(docker, container.Value.Id, cancellation);

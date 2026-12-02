@@ -4,6 +4,7 @@ using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Controls;
 using Windows.Foundation;
 using Windows.Graphics;
 using Windows.UI;
@@ -100,14 +101,14 @@ public sealed partial class MainWindow
         if (Root.XamlRoot is null || TitleCommands.ActualWidth <= 0 || TitleCommands.ActualHeight <= 0) return;
         var bounds = BoundsInRoot(TitleCommands);
         double scale = Root.XamlRoot.RasterizationScale;
-        var regions = TitleBarButtons(TitleCommands)
+        var regions = TitleBarControls(TitleCommands)
             .Select(button => ButtonRegion(BoundsInRoot(button), bounds, scale))
             .OfType<RectInt32>()
             .Distinct()
             .ToArray();
         if (regions.SequenceEqual(titleBarButtonRegions)) return;
         titleBarInput ??= InputNonClientPointerSource.GetForWindowId(AppWindow.Id);
-        // SetTitleBar handles dragging for the whole bar. Only template and app buttons receive XAML input.
+        // SetTitleBar handles dragging outside interactive controls.
         titleBarInput.SetRegionRects(NonClientRegionKind.Passthrough, regions);
         titleBarButtonRegions = regions;
     }
@@ -115,16 +116,16 @@ public sealed partial class MainWindow
     private Rect BoundsInRoot(FrameworkElement element) => element.TransformToVisual(Root)
         .TransformBounds(new Rect(0, 0, element.ActualWidth, element.ActualHeight));
 
-    private static IEnumerable<ButtonBase> TitleBarButtons(DependencyObject element)
+    private static IEnumerable<FrameworkElement> TitleBarControls(DependencyObject element)
     {
         if (element is UIElement input && (input.Visibility == Visibility.Collapsed || !input.IsHitTestVisible)) yield break;
-        if (element is ButtonBase button)
+        if (element is (ButtonBase or ToggleSwitch) && element is FrameworkElement control)
         {
-            if (button.ActualWidth > 0 && button.ActualHeight > 0) yield return button;
+            if (control.ActualWidth > 0 && control.ActualHeight > 0) yield return control;
             yield break;
         }
         for (int i = 0; i < VisualTreeHelper.GetChildrenCount(element); i++)
-            foreach (var child in TitleBarButtons(VisualTreeHelper.GetChild(element, i)))
+            foreach (var child in TitleBarControls(VisualTreeHelper.GetChild(element, i)))
                 yield return child;
     }
 
