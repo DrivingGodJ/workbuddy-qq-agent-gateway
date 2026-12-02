@@ -15,7 +15,6 @@ public sealed partial class MainWindow
         var nickname = Field("AI 昵称", persona.Text("name"));
         nickname.MaxLength = 16;
         var status = Body("");
-        page.Children.Add(Muted("所有群聊、私聊和动态共用一份人格。"));
         page.Children.Add(nickname);
         page.Children.Add(ActionButton("保存昵称", status, async () =>
         {
@@ -25,7 +24,6 @@ public sealed partial class MainWindow
             return ok ? "昵称已保存，下轮回复生效。" : status.Text;
         }));
         page.Children.Add(Heading("固定口头禅"));
-        page.Children.Add(Muted("填写短句和使用场景。"));
         var fields = new List<(TextBox Text, TextBox When)>();
         var list = new StackPanel { Spacing = 7 };
         void AddRow(JsonNode? entry)
@@ -97,7 +95,6 @@ public sealed partial class MainWindow
         }));
         page.Children.Add(status);
         page.Children.Add(Heading("临时任务模型"));
-        page.Children.Add(Muted("用于新表情识图和表情库筛选，之后启动的临时任务生效。"));
         var models = Picker("共用模型", [], "");
         var note = Muted("");
         BindModelPicker(models, note, gatewayState.Get("qq").Get("stickers").Get("labeling").Text("model", "hy3"));
@@ -118,7 +115,7 @@ public sealed partial class MainWindow
     {
         var page = Page("存储、日志与卸载");
         var status = Body("");
-        var policy = Muted("QQ 临时媒体受保留时限和总占用限制，过期队列与日志会自动清理。");
+        var policy = Muted("过期缓存和日志会自动清理。");
         var sizes = new StackPanel { Spacing = 5 };
         page.Children.Add(Heading("存储与防膨胀清理"));
         page.Children.Add(policy);

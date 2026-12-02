@@ -7,7 +7,7 @@
 
 ## Native Windows workspace
 
-The WinUI 3 app includes a three-column conversation workspace, Qzone, stickers, and native settings. Connect iCloud Calendar with your Apple ID and an app-specific password. [Download the Windows x64 preview](https://github.com/DrivingGodJ/workbuddy-qq-agent-gateway/releases/tag/v0.3.9-windows.3) · [Windows setup and build guide](docs/WINDOWS.en.md)
+The WinUI 3 app includes a three-column conversation workspace, Qzone, stickers, and native settings. Connect iCloud Calendar with your Apple ID and an app-specific password. [Download the Windows x64 preview](https://github.com/DrivingGodJ/workbuddy-qq-agent-gateway/releases/tag/v0.3.9-windows.4) · [Windows setup and build guide](docs/WINDOWS.en.md)
 
 ## Native macOS workspace
 

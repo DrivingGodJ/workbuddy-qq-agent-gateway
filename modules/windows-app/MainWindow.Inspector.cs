@@ -52,10 +52,11 @@ public sealed partial class MainWindow
             var source = ai.Text("modelCatalogSource");
             note.Text = source switch
             {
-                "account" => "账号模型列表 · 自动更新",
-                "cached" => "显示上次取得的模型列表，将自动重试同步。",
-                _ => "暂显示初始列表。登录 WorkBuddy 后自动同步。"
+                "account" => "",
+                "cached" => "正在重试同步模型。",
+                _ => "登录 WorkBuddy 后同步模型。"
             };
+            note.Visibility = note.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
             if (picker.IsDropDownOpen) return;
             var key = source + "/" + ai.Get("availableModels")?.ToJsonString();
             if (key == previous) return;
@@ -65,9 +66,12 @@ public sealed partial class MainWindow
             if (selected.Length != 0 && !choices.Any(item => item.Value == selected))
                 choices.Insert(0, new Choice(selected, selected + "（当前目录未列出）"));
             updatingModelPicker = true;
-            try { SetChoices(picker, choices, selected); }
+            try
+            {
+                SetChoices(picker, choices, selected);
+                afterRefresh?.Invoke();
+            }
             finally { updatingModelPicker = false; }
-            afterRefresh?.Invoke();
         }
         picker.Loaded += (_, _) => { ModelCatalogChanged += Update; Update(); };
         picker.Unloaded += (_, _) => ModelCatalogChanged -= Update;
@@ -76,7 +80,9 @@ public sealed partial class MainWindow
     }
 
     private string inspectorTabSignature = "";
-    private Button? configSave;
+    private Action? refreshEditorButtons;
+    private readonly Dictionary<string, JsonObject> parameterDrafts = [];
+    private readonly Dictionary<string, string> groupLinkDrafts = [];
     private JsonNode? editingSubscription;
     private string subscriptionEditTarget = "";
     private bool showSubscriptionForm;
@@ -109,15 +115,24 @@ public sealed partial class MainWindow
         }
         if (!editable)
         {
+            inspectorFooter.Visibility = Visibility.Collapsed;
+            inspectorFooter.Content = null;
+            refreshEditorButtons = null;
             var signature = target?.Key ?? "empty";
             if (lastInspector == signature) return;
             lastInspector = signature;
             inspectorPanel.Content = Muted(target?.Source == true
-                ? "只读通知源展示通知和订阅投递进度。会话参数与订阅设置位于对应群聊或私聊的详情。"
+                ? "只读通知源。"
                 : "请在左侧选择一个群聊或私聊。");
             return;
         }
-        if (configSave is not null && inspectorTab == 0) configSave.IsEnabled = !target!.Busy;
+        if (inspectorTab == 0) refreshEditorButtons?.Invoke();
+        else
+        {
+            inspectorFooter.Visibility = Visibility.Collapsed;
+            inspectorFooter.Content = null;
+            refreshEditorButtons = null;
+        }
         var data = target!.Data;
         var detail = inspectorTab switch
         {
@@ -145,27 +160,75 @@ public sealed partial class MainWindow
         var stack = new StackPanel { Spacing = 9 };
         var ai = gatewayState.Get("ai");
         var config = target.Data.Get("agentConfig");
+        Action? refreshLinkButtons = null;
         if (target.Kind == "private")
         {
-            var link = target.Data.Get("contextLink");
-            stack.Children.Add(Heading("共享群聊上下文"));
-            var selected = link.Text("groupId");
-            var linkedGroup = Picker("关联群聊", new[] { new Choice("", "独立私聊") }.Concat(
-                Targets().Where(x => x.Kind == "group").Select(x => new Choice(x.Id, x.Name))), selected);
+            var savedGroup = target.Data.Get("contextLink").Text("groupId");
+            var initial = groupLinkDrafts.GetValueOrDefault(target.Key, savedGroup);
+            var groups = new[] { new Choice("", "独立私聊") }.Concat(
+                Targets().Where(x => x.Kind == "group").Select(x => new Choice(x.Id, x.Name))).ToList();
+            if (savedGroup.Length != 0 && !groups.Any(group => group.Value == savedGroup))
+                groups.Add(new Choice(savedGroup, savedGroup));
+            if (!groups.Any(group => group.Value == initial))
+                groups.Add(new Choice(initial, initial));
+            var linkedGroup = Picker("关联群聊", groups, initial);
             stack.Children.Add(linkedGroup);
-            stack.Children.Add(Muted("绑定后共用群聊模型上下文与工作区。各会话分别读取和发送，文件、家居与日历权限独立设置。"));
             var linkStatus = Muted("");
-            stack.Children.Add(ActionButton("保存上下文关联", linkStatus, async () =>
+            var savingLink = false;
+            var saveLink = ActionButton("保存修改", linkStatus, async () =>
             {
                 var id = Selected(linkedGroup);
-                if (id == selected) return "上下文关联没有变更。";
-                if (!await ConfirmAsync(id.Length > 0 ? "关联群上下文？" : "解除群上下文关联？",
-                    "原私聊会话将在关联期间搁置。解除关联后恢复原会话，已进入群上下文的内容会继续保留。")) return "";
-                var ok = await RunWorkspaceActionAsync(target.Route + "/context-link",
-                    new { groupId = id.Length > 0 ? id : null, acknowledgeSharedContext = true }, linkStatus);
-                return ok ? "关联设置已保存。" : linkStatus.Text;
-            }));
+                if (id == savedGroup) return "";
+                savingLink = true;
+                linkedGroup.IsEnabled = false;
+                refreshLinkButtons?.Invoke();
+                try
+                {
+                    if (!await ConfirmAsync(id.Length > 0 ? "关联群聊？" : "解除关联？",
+                        id.Length > 0 ? "私聊将共用该群的上下文。" : "私聊将恢复独立上下文。")) return "";
+                    if (CurrentTarget?.Key != target.Key) return "";
+                    var ok = await RunWorkspaceActionAsync(target.Route + "/context-link",
+                        new { groupId = id.Length > 0 ? id : null, acknowledgeSharedContext = true }, linkStatus);
+                    if (!ok) return linkStatus.Text;
+                    savedGroup = id;
+                    groupLinkDrafts.Remove(target.Key);
+                    return "已保存。";
+                }
+                finally
+                {
+                    savingLink = false;
+                    linkedGroup.IsEnabled = true;
+                    refreshLinkButtons?.Invoke();
+                }
+            });
+            saveLink.Style = (Style)Application.Current.Resources["AccentButtonStyle"];
+            var discardLink = Button("放弃修改", () =>
+            {
+                linkedGroup.SelectedItem = groups.First(item => item.Value == savedGroup);
+                linkStatus.Text = "";
+                return Task.CompletedTask;
+            });
+            var linkActions = Row(saveLink, discardLink);
+            refreshLinkButtons = () =>
+            {
+                linkActions.Visibility = Selected(linkedGroup) != savedGroup ? Visibility.Visible : Visibility.Collapsed;
+                saveLink.IsEnabled = !savingLink && CurrentTarget?.Busy == false;
+                discardLink.IsEnabled = !savingLink;
+            };
+            linkedGroup.SelectionChanged += (_, _) =>
+            {
+                var id = Selected(linkedGroup);
+                if (id == savedGroup) groupLinkDrafts.Remove(target.Key);
+                else groupLinkDrafts[target.Key] = id;
+                linkStatus.Text = "";
+                refreshLinkButtons();
+            };
+            refreshLinkButtons();
+            stack.Children.Add(linkActions);
             stack.Children.Add(linkStatus);
+            linkStatus.Visibility = Visibility.Collapsed;
+            linkStatus.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) =>
+                linkStatus.Visibility = linkStatus.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible);
         }
         var model = Picker("模型", [], "");
         var catalogNote = Muted("");
@@ -174,36 +237,23 @@ public sealed partial class MainWindow
         var permission = Picker("执行权限（独立设置）", AiOptions(ai, "permissionModeOptions", kind: target.Kind), config.Text("permissionMode", "workspaceWrite"));
         var calendar = SettingToggle("iCloud 日历自动化权限", config.On("calendarRemindersEnabled"));
         var ha = Picker("智能家居与小爱发言权限", AiOptions(ai, "homeAssistantPermissionOptions", kind: target.Kind), config.Text("homeAssistantPermission", "owner"));
-        var calendarNote = Muted("iCloud 日历不可用。请到「设置 → 智能家居与权限」连接。");
-        var haNote = Muted("Home Assistant 不可用。请到「设置 → 智能家居与权限」登录。");
+        var calendarNote = Muted("请先连接 iCloud 日历。");
+        var haNote = Muted("请先登录 Home Assistant。");
         var essence = SettingToggle("允许设置精华消息", config.On("groupEssenceEnabled"));
         var mute = SettingToggle("允许管理群禁言", config.On("groupMuteEnabled"));
         var botRole = FirstText(target.Data.Text("botRole"), target.Data.Text("botGroupRole"));
-        var description = Muted("");
         void SelectEfforts(string choice)
         {
             var item = gatewayState.Get("ai").Get("availableModels").Items().FirstOrDefault(x => x.Text("model") == Selected(model));
             var options = item.Get("supportedReasoningEfforts").Items().Select(x =>
-                new Choice(x.Text("reasoningEffort", x.ToString()), x.Text("reasoningEffort", x.ToString()), x.Text("description")));
-            SetChoices(effort, options.DefaultIfEmpty(new Choice(FirstText(choice, "low"), FirstText(choice, "low"))),
-                FirstText(choice, item.Text("defaultReasoningEffort", "low")));
+                new Choice(x.Text("reasoningEffort", x.ToString()), x.Text("reasoningEffort", x.ToString()))).ToList();
+            var selected = FirstText(choice, item.Text("defaultReasoningEffort", "low"));
+            if (options.Count == 0 || (choice.Length > 0 && !options.Any(x => x.Value == choice)))
+                options.Add(new Choice(selected, selected));
+            SetChoices(effort, options, selected);
         }
-        void Explain() => description.Text = string.Join("\n",
-            new[] { model, effort, context, permission, ha }.Select(x => (x.SelectedItem as Choice)?.Description)
-                .Where(x => !string.IsNullOrEmpty(x)));
-        SelectEfforts(config.Text("reasoningEffort", "low"));
-        model.SelectionChanged += (_, _) =>
-        {
-            if (updatingModelPicker) return;
-            SelectEfforts("");
-            Explain();
-        };
-        foreach (var box in new[] { effort, context, permission, ha }) box.SelectionChanged += (_, _) => Explain();
-        BindModelPicker(model, catalogNote, config.Text("model", ai.Text("model", "auto")), () =>
-        {
-            SelectEfforts(Selected(effort));
-            Explain();
-        });
+        BindModelPicker(model, catalogNote, config.Text("model", ai.Text("model", "auto")),
+            () => SelectEfforts(FirstText(Selected(effort), config.Text("reasoningEffort", "low"))));
         model.IsEnabled = effort.IsEnabled = context.IsEnabled = !target.Linked;
         foreach (var control in new UIElement[] { model, catalogNote, effort, context, permission, calendar, calendarNote, ha, haNote }) stack.Children.Add(control);
         if (target.Linked) stack.Children.Add(Muted("模型、思考强度与压缩阈值跟随目标群聊。"));
@@ -222,6 +272,7 @@ public sealed partial class MainWindow
         var greetingForm = new StackPanel { Spacing = 8 };
         var greetingControls = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch, Content = greetingForm };
         var greetings = new List<GreetingDraft>();
+        Action? markEdited = null;
         void AddGreeting(JsonNode? plan)
         {
             if (greetings.Count >= 12) return;
@@ -233,13 +284,25 @@ public sealed partial class MainWindow
             children.Children.Add(item.Enabled);
             children.Children.Add(item.Weather);
             var card = Card(children);
-            children.Children.Add(Button("删除播报计划", () => { greetings.Remove(item); greetingList.Children.Remove(card); return Task.CompletedTask; }));
+            children.Children.Add(Button("删除", () =>
+            {
+                greetings.Remove(item);
+                greetingList.Children.Remove(card);
+                markEdited?.Invoke();
+                return Task.CompletedTask;
+            }));
+            item.Time.TextChanged += (_, _) => markEdited?.Invoke();
+            foreach (var choice in item.Days.Append(item.Enabled).Append(item.Weather))
+            {
+                choice.Checked += (_, _) => markEdited?.Invoke();
+                choice.Unchecked += (_, _) => markEdited?.Invoke();
+            }
             greetings.Add(item);
             greetingList.Children.Add(card);
         }
         foreach (var plan in config.Get("speakerGreetings").Items()) AddGreeting(plan);
         greetingForm.Children.Add(greetingList);
-        greetingForm.Children.Add(Button("添加播报", () => { AddGreeting(null); return Task.CompletedTask; }));
+        greetingForm.Children.Add(Button("添加播报", () => { AddGreeting(null); markEdited?.Invoke(); return Task.CompletedTask; }));
         stack.Children.Add(greetingControls);
         void UpdateAvailability()
         {
@@ -248,44 +311,138 @@ public sealed partial class MainWindow
             ha.IsEnabled = homeAssistantAvailable;
             haNote.Visibility = homeAssistantAvailable ? Visibility.Collapsed : Visibility.Visible;
             greetingControls.IsEnabled = homeAssistantAvailable && speakerAvailable;
-            greetingNote.Text = greetingControls.IsEnabled ? "按北京时间在所选星期播报。"
-                : homeAssistantAvailable ? "暂无可用的小爱播报设备。" : "连接 Home Assistant 后可用。";
+            greetingNote.Text = greetingControls.IsEnabled ? "北京时间"
+                : homeAssistantAvailable ? "暂无可用的小爱音箱。" : "请先登录 Home Assistant。";
+            refreshEditorButtons?.Invoke();
         }
         stack.Loaded += (_, _) => { IntegrationAvailabilityChanged += UpdateAvailability; UpdateAvailability(); };
         stack.Unloaded += (_, _) => IntegrationAvailabilityChanged -= UpdateAvailability;
         UpdateAvailability();
-        Explain();
-        stack.Children.Add(description);
-        var status = Muted("保存后从下一轮起生效。");
-        stack.Children.Add(status);
-        configSave = ActionButton("保存会话参数", status, async () =>
+        JsonObject ReadParameters() => new()
         {
-            if (CurrentTarget?.Busy != false) return "请等待当前任务结束。";
-            if (greetingControls.IsEnabled && greetings.Any(x => !System.Text.RegularExpressions.Regex.IsMatch(x.Time.Text, "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$") || x.Days.All(d => d.IsChecked != true)))
-                return "每条播报须填写 HH:mm，并至少选择一天。";
-            string mode = Selected(permission), haMode = ha.IsEnabled ? Selected(ha) : config.Text("homeAssistantPermission", "owner");
-            if (target.Kind == "group" && mode == "dangerFullAccess" && config.Text("permissionMode") != mode
-                && !await ConfirmAsync("开启完全访问？", "本群成员可请求机器人操作本机及发送文件。")) return "";
-            if (target.Kind == "group" && haMode == "group" && config.Text("homeAssistantPermission") != haMode
-                && !await ConfirmAsync("开启全群家居权限？", "本群成员可请求控制已开放的设备，并让小爱音箱播报。")) return "";
-            var body = new Dictionary<string, object?>
+            ["model"] = Selected(model),
+            ["reasoningEffort"] = Selected(effort),
+            ["contextTokenLimit"] = Selected(context),
+            ["permissionMode"] = Selected(permission),
+            ["calendarRemindersEnabled"] = calendar.IsOn,
+            ["homeAssistantPermission"] = Selected(ha),
+            ["groupEssenceEnabled"] = essence.IsOn,
+            ["groupMuteEnabled"] = mute.IsOn,
+            ["speakerGreetings"] = new JsonArray(greetings.Select(x => (JsonNode?)x.Value()).ToArray())
+        };
+        var saved = ReadParameters();
+        if (parameterDrafts.TryGetValue(target.Key, out var draft))
+        {
+            foreach (var (picker, key) in new[] { (model, "model"), (context, "contextTokenLimit"),
+                (permission, "permissionMode"), (ha, "homeAssistantPermission") })
             {
-                ["permissionMode"] = mode, ["calendarRemindersEnabled"] = calendar.IsEnabled ? calendar.IsOn : config.On("calendarRemindersEnabled"),
+                var value = draft.Text(key);
+                var options = ((IEnumerable<Choice>)picker.ItemsSource).ToList();
+                if (picker == model && value.Length > 0 && !options.Any(x => x.Value == value))
+                    options.Add(new Choice(value, value));
+                SetChoices(picker, options, value);
+            }
+            SelectEfforts(draft.Text("reasoningEffort"));
+            calendar.IsOn = draft.On("calendarRemindersEnabled");
+            essence.IsOn = draft.On("groupEssenceEnabled");
+            mute.IsOn = draft.On("groupMuteEnabled");
+            greetings.Clear();
+            greetingList.Children.Clear();
+            foreach (var plan in draft.Get("speakerGreetings").Items()) AddGreeting(plan);
+        }
+
+        var status = Muted("");
+        var savingParameters = false;
+        var saveParameters = ActionButton("保存修改", status, async () =>
+        {
+            if (CurrentTarget?.Key != target.Key || CurrentTarget.Busy) return "请等待当前任务结束。";
+            if (greetingControls.IsEnabled && greetings.Any(x => !System.Text.RegularExpressions.Regex.IsMatch(x.Time.Text, "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$") || x.Days.All(d => d.IsChecked != true)))
+                return "请填写 HH:mm，并至少选一天。";
+            var pending = ReadParameters();
+            var mode = pending.Text("permissionMode");
+            var haMode = ha.IsEnabled ? pending.Text("homeAssistantPermission") : saved.Text("homeAssistantPermission");
+            var body = new JsonObject
+            {
+                ["permissionMode"] = mode, ["calendarRemindersEnabled"] = calendar.IsEnabled ? pending.On("calendarRemindersEnabled") : saved.On("calendarRemindersEnabled"),
                 ["homeAssistantPermission"] = haMode
             };
-            if (greetingControls.IsEnabled) body["speakerGreetings"] = greetings.Select(x => x.Value()).ToArray();
+            if (greetingControls.IsEnabled) body["speakerGreetings"] = pending.Get("speakerGreetings")?.DeepClone();
             if (!target.Linked)
             {
-                body["model"] = Selected(model);
-                body["reasoningEffort"] = Selected(effort);
-                body["contextTokenLimit"] = int.TryParse(Selected(context), out int limit) ? limit : "auto";
+                body["model"] = pending.Text("model");
+                body["reasoningEffort"] = pending.Text("reasoningEffort");
+                body["contextTokenLimit"] = int.TryParse(pending.Text("contextTokenLimit"), out int limit)
+                    ? JsonValue.Create(limit) : JsonValue.Create("auto");
             }
-            if (target.Kind == "group") { body["groupEssenceEnabled"] = essence.IsOn; body["groupMuteEnabled"] = mute.IsOn; }
-            var ok = await RunWorkspaceActionAsync(target.Route + "/config", body, status);
-            return ok ? "已保存。家居权限立即生效，其他参数下轮生效。" : status.Text;
+            if (target.Kind == "group")
+            {
+                body["groupEssenceEnabled"] = pending.On("groupEssenceEnabled");
+                body["groupMuteEnabled"] = pending.On("groupMuteEnabled");
+            }
+            savingParameters = true;
+            stack.IsHitTestVisible = false;
+            refreshEditorButtons?.Invoke();
+            try
+            {
+                if (target.Kind == "group" && mode == "dangerFullAccess" && saved.Text("permissionMode") != mode
+                    && !await ConfirmAsync("开启完全访问？", "群成员可操作本机和发送文件。")) return "";
+                if (target.Kind == "group" && haMode == "group" && saved.Text("homeAssistantPermission") != haMode
+                    && !await ConfirmAsync("允许全群控制家居？", "群成员可控制已开放的设备和小爱音箱。")) return "";
+                if (CurrentTarget?.Key != target.Key) return "";
+                if (!await RunWorkspaceActionAsync(target.Route + "/config", body, status)) return status.Text;
+                parameterDrafts.Remove(target.Key);
+                if (CurrentTarget?.Key == target.Key)
+                {
+                    lastInspector = "";
+                    RenderInspector(CurrentTarget);
+                }
+                return "";
+            }
+            finally
+            {
+                savingParameters = false;
+                stack.IsHitTestVisible = true;
+                refreshEditorButtons?.Invoke();
+            }
         });
-        configSave.IsEnabled = !target.Busy;
-        stack.Children.Add(configSave);
+        saveParameters.Style = (Style)Application.Current.Resources["AccentButtonStyle"];
+        var discardParameters = Button("放弃修改", () =>
+        {
+            parameterDrafts.Remove(target.Key);
+            lastInspector = "";
+            RenderInspector(CurrentTarget);
+            return Task.CompletedTask;
+        });
+        var footer = new StackPanel { Spacing = 4, Children = { Row(saveParameters, discardParameters), status } };
+        status.Visibility = Visibility.Collapsed;
+        status.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) =>
+            status.Visibility = status.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible);
+        inspectorFooter.Content = footer;
+        refreshEditorButtons = () =>
+        {
+            refreshLinkButtons?.Invoke();
+            inspectorFooter.Visibility = parameterDrafts.ContainsKey(target.Key) ? Visibility.Visible : Visibility.Collapsed;
+            saveParameters.IsEnabled = !savingParameters && CurrentTarget?.Busy == false;
+            discardParameters.IsEnabled = !savingParameters;
+        };
+        markEdited = () =>
+        {
+            if (updatingModelPicker) return;
+            var value = ReadParameters();
+            if (JsonNode.DeepEquals(value, saved)) parameterDrafts.Remove(target.Key);
+            else parameterDrafts[target.Key] = value;
+            status.Text = "";
+            refreshEditorButtons?.Invoke();
+        };
+        model.SelectionChanged += (_, _) =>
+        {
+            if (updatingModelPicker) return;
+            SelectEfforts(Selected(model) == saved.Text("model") ? saved.Text("reasoningEffort") : "");
+            markEdited();
+        };
+        foreach (var box in new[] { effort, context, permission, ha }) box.SelectionChanged += (_, _) => markEdited();
+        foreach (var toggle in new[] { calendar, essence, mute }) toggle.Toggled += (_, _) => markEdited();
+        refreshEditorButtons();
         return stack;
     }
 
@@ -309,8 +466,14 @@ public sealed partial class MainWindow
             Enabled = new CheckBox { Content = "启用计划", IsChecked = plan.On("enabled") };
             Weather = new CheckBox { Content = "天气和穿衣建议", IsChecked = plan.On("weather") };
         }
-        public object Value() => new { id, time = Time.Text.Trim(), days = Days.Where(x => x.IsChecked == true).Select(x => (int)x.Tag).ToArray(),
-            enabled = Enabled.IsChecked == true, weather = Weather.IsChecked == true };
+        public JsonObject Value() => new()
+        {
+            ["id"] = id,
+            ["time"] = Time.Text.Trim(),
+            ["days"] = new JsonArray(Days.Where(x => x.IsChecked == true).Select(x => (JsonNode?)JsonValue.Create((int)x.Tag)).ToArray()),
+            ["enabled"] = Enabled.IsChecked == true,
+            ["weather"] = Weather.IsChecked == true
+        };
     }
 
     private StackPanel SubscriptionPanel(Target target)

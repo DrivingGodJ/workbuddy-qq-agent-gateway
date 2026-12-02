@@ -124,38 +124,28 @@ public sealed partial class MainWindow
                 {
                     case 0:
                         page.Children.Add(Body(settings.Configured
-                            ? "已找到此 Windows 用户的网关配置，可继续检查服务或登录状态。"
-                            : "将为当前 Windows 用户准备 WorkBuddy SDK、SnowLuma 和 QQ 登录，并初始化本机网关。"));
-                        page.Children.Add(Body("安装向导依次检查运行环境，登录 WorkBuddy，准备 SnowLuma，扫码登录机器人 QQ，最后配置自启与权限。"));
+                            ? "已找到网关配置。"
+                            : "尚未配置网关。"));
                         break;
                     case 1:
                         page.Children.Add(BuildNodeSetupControls(RunStepAsync, RunSetupAsync, ReportProgress, message));
                         page.Children.Add(BuildDockerSetupControls(RunStepAsync, RunSetupAsync, ReportProgress, message));
-                        page.Children.Add(Body("向导会为网关安装 Python、WorkBuddy SDK、CodeBuddy Headless CLI 和图像组件。"));
                         page.Children.Add(Button("安装 WorkBuddy SDK 与 CLI", () => RunSetupAsync(async () =>
                         {
                             await GatewayRuntime.PreparePythonAsync(ReportProgress);
-                            message.Text = "WorkBuddy SDK、CLI、Python 和图像组件已就绪。";
+                            message.Text = "WorkBuddy SDK 与 CLI 已就绪。";
                         })));
                         break;
                     case 2:
-                        page.Children.Add(Body("打开 WorkBuddy 登录终端，选择站点与登录方式，然后在浏览器中扫码或授权。完成后返回向导。"));
                         page.Children.Add(Row(
-                            Button("打开 WorkBuddy 登录终端", () => RunStepAsync(() =>
+                            Button("打开 WorkBuddy 登录终端", () => RunSetupAsync(async () =>
                             {
-                                Directory.CreateDirectory(GatewayRuntime.RuntimeDirectory);
-                                if (codeBuddyTerminal is not { HasExited: false })
-                                {
-                                    codeBuddyTerminal?.Dispose();
-                                    codeBuddyTerminal = GatewayRuntime.OpenCodeBuddy();
-                                }
-                                message.Text = "登录终端已打开。若已经进入聊天界面，可输入 /login 切换账号。";
-                                return Task.CompletedTask;
+                                message.Text = await OpenWorkBuddyLoginAsync(ReportProgress);
                             })),
-                            Button("刷新探测", () => RunStepAsync(async () => { message.Text = await WorkBuddyStatusAsync(); }))));
+                            Button("检查登录", () => RunStepAsync(async () => { message.Text = await WorkBuddyStatusAsync(); }))));
                         break;
                     case 3:
-                        page.Children.Add(Body("Docker Desktop 须已启动并使用 Linux 容器引擎。容器管理端口绑定在本机。"));
+                        page.Children.Add(Body("Docker Desktop 需使用 Linux 容器。"));
                         var mirror = Field("镜像来源", settings.Image, "留空时先用官方源，失败后切换南京大学镜像");
                         page.Children.Add(mirror);
                         page.Children.Add(Row(
@@ -173,7 +163,7 @@ public sealed partial class MainWindow
                             }))));
                         break;
                     case 4:
-                        page.Children.Add(Body("先保存 QQ 号并同步 OneBot，再打开扫码桌面，以免配置重启打断登录。"));
+                        page.Children.Add(Body("先同步 OneBot，再扫码。"));
                         var owner = Field("管理员 QQ 号", settings.OwnerQq);
                         var bot = Field("机器人小号 QQ 号", settings.BotQq);
                         owner.IsReadOnly = bot.IsReadOnly = settings.Configured;
@@ -200,7 +190,6 @@ public sealed partial class MainWindow
                             Button("重新检测", () => RunStepAsync(async () => { message.Text = await QqStatusAsync(); }))));
                         break;
                     case 5:
-                        page.Children.Add(Body("可先连接 iCloud 日历。启动后也可在「设置 → 智能家居与权限」连接日历和 Home Assistant。"));
                         var start = SettingToggle("登录 Windows 后自启", settings.StartAtLogin);
                         start.Toggled += (_, _) =>
                         {

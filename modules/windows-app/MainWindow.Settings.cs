@@ -124,20 +124,27 @@ public sealed partial class MainWindow
     private StackPanel AccountsPage()
     {
         var page = Page("账号与登录");
-        var state = Body("查看 WorkBuddy SDK 与机器人 QQ 在线状态。");
-        page.Children.Add(Heading("WorkBuddy / CodeBuddy 账号"));
-        page.Children.Add(Body("在 WorkBuddy CLI 完成浏览器授权。已登录时可在终端输入 /login 切换账号，或输入 /logout 退出。"));
+        var state = Body("");
+        var progress = new ProgressBar { Visibility = Visibility.Collapsed };
+        page.Children.Add(Heading("WorkBuddy 账号"));
         page.Children.Add(Row(
-            ActionButton("打开 WorkBuddy 登录终端", state, () =>
+            ActionButton("打开 WorkBuddy 登录终端", state, async () =>
             {
-                Directory.CreateDirectory(GatewayRuntime.RuntimeDirectory);
-                if (codeBuddyTerminal is { HasExited: false }) return Task.FromResult("登录终端已打开。");
-                codeBuddyTerminal?.Dispose();
-                codeBuddyTerminal = GatewayRuntime.OpenCodeBuddy();
-                return Task.FromResult("登录完成后请选择「刷新探测」。");
+                try
+                {
+                    return await OpenWorkBuddyLoginAsync(update =>
+                    {
+                        state.Text = update.Message;
+                        progress.IsIndeterminate = !update.Percent.HasValue;
+                        progress.Value = update.Percent ?? 0;
+                        progress.Visibility = Visibility.Visible;
+                    });
+                }
+                finally { progress.Visibility = Visibility.Collapsed; }
             }),
-            ActionButton("刷新探测", state, WorkBuddyStatusAsync)));
+            ActionButton("检查登录", state, WorkBuddyStatusAsync)));
         page.Children.Add(state);
+        page.Children.Add(progress);
         page.Children.Add(Heading("QQ 小号与 SnowLuma"));
         var qq = Body(settings.Configured ? $"管理员 {settings.OwnerQq} · 机器人 {settings.BotQq}" : "请先完成安装向导。");
         page.Children.Add(qq);
@@ -151,7 +158,6 @@ public sealed partial class MainWindow
     private StackPanel LanPage()
     {
         var page = Page("局域网面板");
-        page.Children.Add(Body("手机可在同一局域网内通过浏览器打开面板。连接时使用独立的面板密码。"));
         var enabled = SettingToggle("启用局域网面板", false);
         var port = Field("端口", "3790");
         var password = new PasswordBox { Header = "面板密码", PlaceholderText = "6–128 位，留空保留已保存的密码" };
@@ -225,13 +231,57 @@ public sealed partial class MainWindow
         var username = Field("Home Assistant 账号", settings.HomeAssistantUsername);
         var password = new PasswordBox { Header = "Home Assistant 密码" };
         var code = new PasswordBox { Header = "二步验证码", Visibility = Visibility.Collapsed };
-        var speaker = Field("小爱音箱实体", settings.HomeAssistantSpeaker, "media_player.xiaoai");
+        var speaker = Picker("小爱音箱", [], "");
+        speaker.IsEnabled = false;
         var weather = Field("问候天气地点", settings.SpeakerLocation);
         var state = Body(homeAssistantAvailable ? "已连接 Home Assistant。" : "尚未连接或正在检查。");
+        var deviceState = Muted("");
         string? mfaFlow = null;
         bool applying = false;
         Button? disconnect = null;
-        foreach (var control in new Control[] { ha, username, password, code, speaker, weather }) page.Children.Add(control);
+        foreach (var control in new Control[] { ha, username, password, code }) page.Children.Add(control);
+        void SetSpeakerOptions(IEnumerable<Choice> devices, string selected)
+        {
+            var choices = new List<Choice> { new("", "自动选择") };
+            choices.AddRange(devices);
+            if (selected.Length != 0 && !choices.Any(device => device.Value == selected))
+                choices.Add(new Choice(selected, selected + "（不可用）"));
+            SetChoices(speaker, choices, selected);
+        }
+        SetSpeakerOptions([], settings.HomeAssistantSpeaker);
+        async Task LoadSpeakersAsync()
+        {
+            speaker.IsEnabled = false;
+            var token = settings.HomeAssistantToken;
+            var url = settings.HomeAssistantUrl;
+            if (!runtime.Running || token.Length == 0) return;
+            try
+            {
+                var catalog = await runtime.ApiAsync("/api/desktop/home-assistant/speakers");
+                var devices = catalog.GetProperty("devices").EnumerateArray()
+                    .Select(item => new Choice(item.GetProperty("id").GetString() ?? "", item.GetProperty("name").GetString() ?? ""))
+                    .Where(device => device.Value.Length != 0).ToArray();
+                if (token != settings.HomeAssistantToken || url != settings.HomeAssistantUrl) return;
+                SetSpeakerOptions(devices, Selected(speaker));
+                speaker.IsEnabled = true;
+                deviceState.Text = devices.Length == 0 ? "未找到小爱音箱。" : "";
+            }
+            catch (Exception)
+            {
+                if (token == settings.HomeAssistantToken && url == settings.HomeAssistantUrl)
+                    deviceState.Text = "无法读取音箱列表。";
+            }
+        }
+        async Task SaveSpeakerSettingsAsync(string baseUrl, string token, string speakerId, string location)
+        {
+            var status = await runtime.ApiAsync("/api/desktop/home-assistant", new { baseUrl, token, speaker = speakerId, weather = location });
+            settings.HomeAssistantUrl = baseUrl;
+            settings.HomeAssistantToken = token;
+            settings.HomeAssistantSpeaker = speakerId;
+            settings.SpeakerLocation = location;
+            integrationRevision++;
+            SetIntegrationAvailability(calendarAvailable, IsTrue(status, "ready"), IsTrue(status, "speakerReady"));
+        }
         void ResetMfa()
         {
             mfaFlow = null;
@@ -266,18 +316,13 @@ public sealed partial class MainWindow
                 }
 
                 var token = login.Token ?? throw new IOException("Home Assistant 未返回登录凭证。");
-                var speakerId = speaker.Text.Trim();
-                var location = weather.Text.Trim();
-                var status = await runtime.ApiAsync("/api/desktop/home-assistant", new { baseUrl, token, speaker = speakerId, weather = location });
-                settings.HomeAssistantUrl = baseUrl;
+                var speakerId = baseUrl == settings.HomeAssistantUrl ? Selected(speaker) : "";
+                await SaveSpeakerSettingsAsync(baseUrl, token, speakerId, weather.Text.Trim());
                 settings.HomeAssistantUsername = account;
-                settings.HomeAssistantToken = token;
-                settings.HomeAssistantSpeaker = speakerId;
-                settings.SpeakerLocation = location;
                 settings.Save();
                 ResetMfa();
-                integrationRevision++;
-                SetIntegrationAvailability(calendarAvailable, IsTrue(status, "ready"), IsTrue(status, "speakerReady"));
+                SetSpeakerOptions([], speakerId);
+                await LoadSpeakersAsync();
                 return "已连接 Home Assistant。";
             }
             finally { applying = false; }
@@ -297,6 +342,9 @@ public sealed partial class MainWindow
                 settings.HomeAssistantToken = "";
                 settings.Save();
                 ResetMfa();
+                SetSpeakerOptions([], settings.HomeAssistantSpeaker);
+                speaker.IsEnabled = false;
+                deviceState.Text = "";
                 integrationRevision++;
                 SetIntegrationAvailability(calendarAvailable, false, false);
                 return "已断开 Home Assistant。";
@@ -305,13 +353,28 @@ public sealed partial class MainWindow
         });
         page.Children.Add(Row(connect, disconnect));
         page.Children.Add(state);
+        page.Children.Add(speaker);
+        page.Children.Add(weather);
+        page.Children.Add(ActionButton("保存小爱设置", deviceState, async () =>
+        {
+            if (applying || !speaker.IsEnabled) return "请先连接 Home Assistant。";
+            applying = true;
+            try
+            {
+                await SaveSpeakerSettingsAsync(settings.HomeAssistantUrl, settings.HomeAssistantToken, Selected(speaker), weather.Text.Trim());
+                settings.Save();
+                return "已保存。";
+            }
+            finally { applying = false; }
+        }));
+        page.Children.Add(deviceState);
+        page.Loaded += async (_, _) => await LoadSpeakersAsync();
         return page;
     }
 
     private void AddCalendarSettings(StackPanel page)
     {
         page.Children.Add(Heading("iCloud 日历"));
-        page.Children.Add(Body("使用 Apple ID 和应用专用密码连接。随后在会话操作栏开启「iCloud 日历自动化权限」。"));
         var appleId = Field("Apple ID", settings.AppleId, "Apple 账户电子邮件地址");
         var password = new PasswordBox { Header = "应用专用密码", PlaceholderText = "xxxx-xxxx-xxxx-xxxx" };
         var state = Body(string.IsNullOrEmpty(settings.ApplePassword) ? "尚未连接" : "已保存 iCloud 日历账号");

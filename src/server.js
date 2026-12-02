@@ -580,12 +580,14 @@ async function handleApi(req, res, url) {
   }
   if (isWindows && (
     (req.method === "POST" && ["/api/desktop/icloud", "/api/desktop/home-assistant"].includes(url.pathname))
-    || (req.method === "GET" && url.pathname === "/api/desktop/integrations")
+    || (req.method === "GET" && ["/api/desktop/integrations", "/api/desktop/home-assistant/speakers"].includes(url.pathname))
   )) {
     if (!apiToken || req.headers.authorization !== `Bearer ${apiToken}`
       || !["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress)
       || req.headers.origin) return sendJson(res, 403, { error: "仅允许 Windows 桌面应用管理连接" });
     try {
+      if (url.pathname === "/api/desktop/home-assistant/speakers")
+        return sendJson(res, 200, { devices: await activeHomeAssistant.listGreetingSpeakers() });
       if (url.pathname === "/api/desktop/integrations") {
         const [calendar, ha] = await Promise.all([
           automationClient.appleId && automationClient.password

@@ -163,13 +163,24 @@ internal sealed partial class GatewayRuntime(DesktopSettings settings) : IDispos
     public static Task PreparePythonAsync(Action<SetupProgress> progress) => WindowsDependencySetup.PrepareSdkAsync(
         PythonDirectory, Path.Combine(Gateway, "modules", "workbuddy-agent", "windows-requirements.txt"), progress);
 
-    public static Process OpenCodeBuddy()
+    public static async Task OpenCodeBuddyAsync(Action<SetupProgress> progress)
     {
-        if (!File.Exists(CodeBuddy)) throw new InvalidOperationException("请先准备 WorkBuddy SDK。");
-        return Process.Start(new ProcessStartInfo(CodeBuddy)
+        var executable = await WindowsDependencySetup.PrepareLoginCliAsync(PythonDirectory, progress);
+        Directory.CreateDirectory(RuntimeDirectory);
+        // Run the CLI in an interactive console and keep it open if the CLI exits.
+        var start = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"))
         {
-            UseShellExecute = true, WorkingDirectory = RuntimeDirectory
-        }) ?? throw new IOException("无法打开 WorkBuddy 登录终端。");
+            UseShellExecute = false, CreateNoWindow = false, WorkingDirectory = RuntimeDirectory,
+            Arguments = "/d /v:off /k \"\"%WB_GATEWAY_LOGIN_EXE%\"\""
+        };
+        start.Environment["WB_GATEWAY_LOGIN_EXE"] = executable;
+        start.Environment.Remove("ELECTRON_RUN_AS_NODE");
+        if (Node is { } node)
+        {
+            start.Environment.TryGetValue("PATH", out var path);
+            start.Environment["PATH"] = Path.GetDirectoryName(node) + Path.PathSeparator + path;
+        }
+        using var terminal = Process.Start(start) ?? throw new IOException("无法打开 WorkBuddy 登录终端。");
     }
 
     public Task<string> PrepareSnowLumaAsync(string image, Action<SetupProgress> progress) =>

@@ -43,19 +43,20 @@
             <AppBarButton Icon="Setting" Label="设置" Click="PreferencesClicked" />
         </CommandBar>
         </Grid>
-        <InfoBar x:Name="SetupBanner" Grid.Row="1" Margin="14,0,14,0" Title="尚未配置网关服务"
-                 Message="安装向导会引导准备运行环境，登录 WorkBuddy 和机器人 QQ。">
+        <InfoBar x:Name="SetupBanner" Grid.Row="1" Margin="14,0,14,0" Title="尚未配置网关">
             <InfoBar.ActionButton>
                 <Button Content="打开安装向导" Click="OnboardingClicked" Style="{StaticResource AccentButtonStyle}" />
             </InfoBar.ActionButton>
         </InfoBar>
-        <InfoBar x:Name="LoginBanner" Grid.Row="2" Margin="14,0,14,0" Severity="Warning" Title="检测到 QQ 小号尚未登录"
-                 Message="首次扫码后，第二次启动 Linux QQ 时可勾选「自动登录」。">
-            <InfoBar.ActionButton>
-                <Button Content="打开 QQ 登录桌面 (noVNC)" Click="OpenLoginClicked" Style="{StaticResource AccentButtonStyle}" />
-            </InfoBar.ActionButton>
-            <HyperlinkButton Content="重新检测" Click="ProbeLoginClicked" />
-        </InfoBar>
+        <StackPanel Grid.Row="2" Margin="14,0,14,0">
+            <InfoBar x:Name="QqStartupBanner" IsClosable="False" Title="正在等待 QQ 启动" />
+            <InfoBar x:Name="LoginBanner" Severity="Warning" Title="QQ 小号尚未登录">
+                <InfoBar.ActionButton>
+                    <Button Content="打开 QQ 登录桌面" Click="OpenLoginClicked" Style="{StaticResource AccentButtonStyle}" />
+                </InfoBar.ActionButton>
+                <HyperlinkButton Content="重新检测" Click="ProbeLoginClicked" />
+            </InfoBar>
+        </StackPanel>
         <InfoBar x:Name="StatusBanner" Grid.Row="3" Margin="14,0,14,0" />
         <Grid Grid.Row="4">
             <ContentControl x:Name="Workspace" Visibility="Collapsed"

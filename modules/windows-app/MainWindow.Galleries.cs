@@ -141,7 +141,7 @@ public sealed partial class MainWindow
         qzoneFeedItems.Children.Clear();
         var visible = feeds.Where(f => qzoneFilter == "all" || qzoneFilter == "posts" && f.On("isBotPost")
             || qzoneFilter == "engaged" && (f.On("botLiked") || f.On("isBotPost") || f.Get("comments").Items().Any(c => c.On("isBot")))).ToArray();
-        if (visible.Length == 0) qzoneFeedItems.Children.Add(Card(Muted(feeds.Length == 0 ? "暂无今日动态。可点击上方按钮刷新。" : "当前筛选没有动态。")));
+        if (visible.Length == 0) qzoneFeedItems.Children.Add(Card(Muted(feeds.Length == 0 ? "暂无今日动态。" : "没有匹配的动态。")));
         foreach (var item in visible)
         {
             var content = new StackPanel { Spacing = 6 };

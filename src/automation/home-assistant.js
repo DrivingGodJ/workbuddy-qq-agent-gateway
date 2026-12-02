@@ -111,17 +111,25 @@ export class HomeAssistantClient {
   }
 
   async resolveGreetingSpeaker(services = null) {
-    const available = services ?? await this.loadServices();
-    if (!available.some((item) => item.domain === "notify" && Object.hasOwn(item.services || {}, "send_message"))) return null;
     if (this.greetingSpeaker) {
+      const available = services ?? await this.loadServices();
+      if (!available.some((item) => item.domain === "notify" && Object.hasOwn(item.services || {}, "send_message"))) return null;
       if (!this.canSpeak(this.greetingSpeaker)) return null;
       const state = await this.request(`/api/states/${encodeURIComponent(this.greetingSpeaker)}`);
       return state?.entity_id === this.greetingSpeaker && state.state !== "unavailable" ? this.greetingSpeaker : null;
     }
+    return (await this.listGreetingSpeakers(services)).map(({ id }) => id).sort()[0] ?? null;
+  }
+
+  async listGreetingSpeakers(services = null) {
+    if (!this.configured) return [];
+    const available = services ?? await this.loadServices();
+    if (!available.some((item) => item.domain === "notify" && Object.hasOwn(item.services || {}, "send_message"))) return [];
     const states = await this.request("/api/states");
     if (!Array.isArray(states)) throw new Error("Home Assistant 设备列表无效。");
-    const ids = states.filter((state) => this.canSpeak(state.entity_id) && state.state !== "unavailable").map((state) => state.entity_id);
-    return ids.sort()[0] ?? null;
+    return states.filter((state) => this.canSpeak(state.entity_id) && state.state !== "unavailable")
+      .map((state) => ({ id: state.entity_id, name: String(state.attributes?.friendly_name || state.entity_id) }))
+      .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
   }
 
   actionsFor(state) {

@@ -14,6 +14,7 @@ public sealed partial class MainWindow : Window
     private readonly DesktopSettings settings;
     private readonly GatewayRuntime runtime;
     private readonly DispatcherTimer monitor = new() { Interval = TimeSpan.FromSeconds(12) };
+    private readonly DispatcherTimer qqStartupTimer = new() { Interval = TimeSpan.FromSeconds(1) };
     private TrayIcon? tray;
     private bool workspaceReady, dialogOpen, starting, checking, stopping, quitting, manuallyStopped;
     private bool qqBannerDismissed;
@@ -21,7 +22,6 @@ public sealed partial class MainWindow : Window
     private int missedQqChecks;
     private bool updatingDispatchSwitch, savingDispatch;
     private bool pauseSnowLuma;
-    private Process? codeBuddyTerminal;
     private int monitorTicks;
     private string activeTab = "conversationsTabButton";
 
@@ -45,6 +45,7 @@ public sealed partial class MainWindow : Window
         Root.Loaded += InitializeDesktop;
         AppWindow.Closing += OnClosing;
         monitor.Tick += async (_, _) => await MonitorAsync();
+        qqStartupTimer.Tick += (_, _) => UpdateQqStartupBanner();
         LoginBanner.Closed += (_, e) =>
         {
             if (e.Reason == InfoBarCloseReason.CloseButton) qqBannerDismissed = true;
@@ -67,18 +68,33 @@ public sealed partial class MainWindow : Window
 
     private async Task StartRuntimeDependenciesAsync()
     {
+        UpdateQqStartupBanner();
         try
         {
             await runtime.ResumeSnowLumaAsync(startDockerDesktop: true);
+            qqWarningAfter = DateTimeOffset.UtcNow.AddSeconds(25);
+            UpdateQqStartupBanner();
+            if (QqStartupBanner.IsOpen) qqStartupTimer.Start();
             if (!quitting) await ProbeQqAsync();
         }
         catch (Exception error)
         {
             if (quitting) return;
+            qqWarningAfter = DateTimeOffset.UtcNow;
+            UpdateQqStartupBanner();
             WindowsDependencySetup.Log(Path.Combine(GatewayRuntime.LogsDirectory, "docker-lifecycle.log"), error.Message);
             ShowStatus("SnowLuma 自动启动失败", error.Message, InfoBarSeverity.Warning);
         }
-        finally { qqWarningAfter = DateTimeOffset.UtcNow.AddSeconds(25); }
+    }
+
+    private void UpdateQqStartupBanner()
+    {
+        bool startingDocker = qqWarningAfter == DateTimeOffset.MaxValue;
+        var seconds = startingDocker ? 0 : Math.Max(0, (int)Math.Ceiling((qqWarningAfter - DateTimeOffset.UtcNow).TotalSeconds));
+        QqStartupBanner.IsOpen = !quitting && !manuallyStopped && !qqOnline && settings.Configured
+            && !string.IsNullOrWhiteSpace(settings.Image) && (startingDocker || seconds > 0);
+        QqStartupBanner.Message = startingDocker ? "正在启动容器…" : $"剩余约 {seconds} 秒";
+        if (!QqStartupBanner.IsOpen) qqStartupTimer.Stop();
     }
 
     private void ShowSetup()
@@ -86,8 +102,14 @@ public sealed partial class MainWindow : Window
         SetupBanner.IsOpen = true;
         Welcome.Visibility = Visibility.Visible;
         WelcomeTitle.Text = "连接你的 QQ 和 WorkBuddy";
-        WelcomeCopy.Text = "按安装向导准备服务。启动后在左侧切换群聊、私聊和通知源，在右侧调整当前会话。";
+        WelcomeCopy.Text = "";
         WelcomeAction.Visibility = Visibility.Visible;
+    }
+
+    private static async Task<string> OpenWorkBuddyLoginAsync(Action<SetupProgress> progress)
+    {
+        await GatewayRuntime.OpenCodeBuddyAsync(progress);
+        return "请在终端完成登录。切换账号可输入 /login。";
     }
 
     private async Task ConnectAsync()
@@ -202,6 +224,7 @@ public sealed partial class MainWindow : Window
             var login = await runtime.ApiAsync("/api/qq/login-status", cancellation: deadline.Token);
             var online = login.TryGetProperty("ok", out var flag) && flag.ValueKind == JsonValueKind.True;
             qqOnline = online;
+            UpdateQqStartupBanner();
             QueueRender();
             if (manual) qqBannerDismissed = false;
             bool pastGracePeriod = DateTimeOffset.UtcNow >= qqWarningAfter;
@@ -235,6 +258,7 @@ public sealed partial class MainWindow : Window
         UpdateDispatchSwitch();
         ApplyPowerMode();
         LoginBanner.IsOpen = false;
+        UpdateQqStartupBanner();
         ClearIntegrationAvailability();
     }
 
@@ -247,6 +271,7 @@ public sealed partial class MainWindow : Window
         if (quitting) return;
         quitting = true;
         monitor.Stop();
+        qqStartupTimer.Stop();
         liveEvents?.Cancel();
         await Task.Yield();
         Window? exitWindow = null;

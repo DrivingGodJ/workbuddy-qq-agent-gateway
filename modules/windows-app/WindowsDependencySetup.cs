@@ -5,8 +5,18 @@ namespace WorkBuddyQQGateway;
 internal static class WindowsDependencySetup
 {
     private static readonly SemaphoreSlim SdkGate = new(1);
+    private static readonly SemaphoreSlim LoginCliGate = new(1);
     private const string PythonPackage = "python/3.13.17/python.3.13.17.nupkg";
     private const string PythonSha256 = "DCE409744B088F94C6E37BA41F8100C384C27E029E843237364C602D30D475E5";
+    // Match the interactive release to the CLI bundled with codebuddy-agent-sdk in windows-requirements.txt.
+    private const string LoginCliVersion = "2.154.0";
+    private const string LoginCliArchive = "/@tencent-ai/codebuddy-code/releases/download/" + LoginCliVersion + "/codebuddy-code_Windows_x86_64.zip";
+    private const string LoginCliSha256 = "FB8EB5B09BEC5766D4123FBC620249EA3A979C4F4E1F5D77F24353FE27F7805F";
+    private static readonly InstallerSource[] LoginCliSources =
+    [
+        new("CodeBuddy 官方源", "https://acc-1258344699.cos.accelerate.myqcloud.com" + LoginCliArchive),
+        new("腾讯云广州节点", "https://acc-1258344699.cos.ap-guangzhou.myqcloud.com" + LoginCliArchive)
+    ];
     private static readonly InstallerSource[] PythonSources =
     [
         new("NuGet 官方源", "https://api.nuget.org/v3-flatcontainer/" + PythonPackage),
@@ -18,6 +28,29 @@ internal static class WindowsDependencySetup
         new("清华大学 PyPI 镜像", "https://pypi.tuna.tsinghua.edu.cn/simple"),
         new("华为云 PyPI 镜像", "https://repo.huaweicloud.com/repository/pypi/simple")
     ];
+
+    public static async Task<string> PrepareLoginCliAsync(string root, Action<SetupProgress> progress)
+    {
+        await LoginCliGate.WaitAsync();
+        try
+        {
+            var directory = Path.Combine(root, "login-cli-" + LoginCliVersion);
+            var executable = Path.Combine(directory, "codebuddy.exe");
+            if (File.Exists(executable)) return executable;
+
+            var log = Path.Combine(GatewayRuntime.LogsDirectory, "sdk-setup.log");
+            using var staging = new InstallerStaging(root, log);
+            var archive = Path.Combine(staging.DirectoryPath, "login-cli.zip");
+            await InstallerSources.DownloadAsync(archive, LoginCliSha256, LoginCliSources, progress, log, TimeSpan.FromMinutes(4));
+            progress(new("正在解压 WorkBuddy 登录工具…"));
+            var extracted = Path.Combine(staging.DirectoryPath, "login-cli");
+            await Task.Run(() => ZipFile.ExtractToDirectory(archive, extracted));
+            if (!File.Exists(Path.Combine(extracted, "codebuddy.exe"))) throw new IOException("登录工具压缩包缺少程序文件。");
+            Directory.Move(extracted, directory);
+            return executable;
+        }
+        finally { LoginCliGate.Release(); }
+    }
 
     public static async Task PrepareSdkAsync(string root, string requirements, Action<SetupProgress> progress)
     {

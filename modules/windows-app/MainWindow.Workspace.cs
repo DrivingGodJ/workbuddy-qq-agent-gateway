@@ -43,6 +43,7 @@ public sealed partial class MainWindow
     private InfoBar conversationError = null!;
     private Button send = null!, jumpLatest = null!, showSidebar = null!;
     private ContentControl inspectorPanel = null!;
+    private ContentControl inspectorFooter = null!;
     private string currentWorkspaceSection = "";
 
     private sealed record Target(string Kind, string Id, JsonNode Data)
@@ -301,7 +302,7 @@ public sealed partial class MainWindow
 
     private Grid BuildInspector()
     {
-        var panel = Rows("auto", "auto", "*");
+        var panel = Rows("auto", "auto", "*", "auto");
         panel.Padding = new Thickness(12);
         panel.RowSpacing = 10;
         inspectorTitle = Heading("当前会话操作栏");
@@ -313,6 +314,8 @@ public sealed partial class MainWindow
         At(panel, inspectorTabs, 1);
         inspectorPanel = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch };
         At(panel, Scroll(inspectorPanel), 2);
+        inspectorFooter = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch, Visibility = Visibility.Collapsed };
+        At(panel, inspectorFooter, 3);
         return panel;
     }
 

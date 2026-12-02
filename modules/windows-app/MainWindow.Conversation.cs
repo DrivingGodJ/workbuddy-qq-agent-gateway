@@ -383,7 +383,11 @@ public sealed partial class MainWindow
     {
         if (!await ConfirmAsync("确认删除网关会话？",
             $"「{target.Name}」将移出白名单，解除订阅和动态绑定，并清理工作目录、WorkBuddy 历史、聊天记录与缓存媒体。\nQQ 群聊和好友关系会保留。", "删除并清理")) return;
-        await RunWorkspaceActionAsync(target.Route + "/delete", new { confirmTargetId = target.Id });
+        if (await RunWorkspaceActionAsync(target.Route + "/delete", new { confirmTargetId = target.Id }))
+        {
+            parameterDrafts.Remove(target.Key);
+            groupLinkDrafts.Remove(target.Key);
+        }
     }
 
     private async Task OpenAddTargetAsync(string kind)

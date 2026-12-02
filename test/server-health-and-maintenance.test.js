@@ -55,7 +55,8 @@ test("HA discovers newly added buttons and speakers without individual configura
   const speaker = "notify.xiaomi_test_play_text_a_1_1";
   const offline = { entity_id: "notify.xiaomi_a_play_text_a_1_1", state: "unavailable" };
   const other = { entity_id: "notify.xiaomi_test_execute_text_a_1_1", state: "unknown" };
-  const states = [{ entity_id: button, state: "unknown" }, { entity_id: speaker, state: "unknown" }, offline, other];
+  const states = [{ entity_id: button, state: "unknown" },
+    { entity_id: speaker, state: "unknown", attributes: { friendly_name: "客厅音箱" } }, offline, other];
   const sent = [];
   const client = new HomeAssistantClient({
     enabled: true, baseUrl: "http://ha.test", token: "test",
@@ -74,6 +75,7 @@ test("HA discovers newly added buttons and speakers without individual configura
     }
   });
 
+  assert.deepEqual(await client.listGreetingSpeakers(), [{ id: speaker, name: "客厅音箱" }]);
   assert.equal(await client.resolveGreetingSpeaker(), speaker);
   const { devices } = await client.read();
   assert.deepEqual(devices.find((device) => device.entity_id === button)?.services, ["press"]);
