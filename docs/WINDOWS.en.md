@@ -9,7 +9,7 @@ The Agent Dispatch switch in the title bar controls dispatch globally. Allow Rep
 ## Launch
 
 - Use Windows 10 version 2004 or later on x64. A live setup requires Node.js 22 or later, Docker Desktop running Linux containers, and two separate QQ accounts.
-- Run `WorkBuddyQQGateway-0.3.9-win-x64-setup.exe` and open the app from Start. For the portable build, extract the full directory and run `WorkBuddyQQGateway.exe`.
+- Run `WorkBuddyQQGateway-0.3.11-win-x64-setup.exe` and open the app from Start. For the portable build, extract the full directory and run `WorkBuddyQQGateway.exe`.
 - Under Runtime Dependencies, install and detect Node.js LTS, install Docker Desktop and detect its Linux engine, or prepare Python, the WorkBuddy SDK, and the image tools for the current user. The wizard opens the Microsoft Store if the Docker Desktop installer download fails. SDK setup details are recorded in `sdk-setup.log`.
 - Downloads start with the official source. Node.js can fall back to npmmirror, Python to Huawei Cloud, and the WorkBuddy SDK and its dependencies to Tsinghua University or Huawei Cloud. SnowLuma defaults to GitHub Container Registry with Nanjing University as a fallback. You can also enter a custom image address.
 - The wizard shows the current download or installation stage. Where a download size is available, it shows the current file’s percentage. Docker reports completed layers while pulling SnowLuma.

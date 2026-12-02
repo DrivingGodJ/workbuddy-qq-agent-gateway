@@ -1,5 +1,5 @@
 ﻿#ifndef AppVersion
-  #define AppVersion "0.3.9"
+  #define AppVersion "0.3.11"
 #endif
 #ifndef ProductId
   #define ProductId "WorkBuddyQQGateway"

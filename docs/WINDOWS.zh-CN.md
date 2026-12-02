@@ -9,7 +9,7 @@ Windows 桌面版使用 WinUI 3 原生控件。会话首页沿用左侧列表、
 ## 启动
 
 - 支持 Windows 10 2004 或更新版本的 x64 系统。实际接入需要 Node.js 22 或以上、Docker Desktop 的 Linux 容器引擎，以及两个不同的 QQ 账号。
-- 运行 `WorkBuddyQQGateway-0.3.9-win-x64-setup.exe`，安装后从开始菜单启动。便携版也可解压完整目录并运行 `WorkBuddyQQGateway.exe`。
+- 运行 `WorkBuddyQQGateway-0.3.11-win-x64-setup.exe`，安装后从开始菜单启动。便携版也可解压完整目录并运行 `WorkBuddyQQGateway.exe`。
 - 在安装向导的「运行依赖」中可以安装和检测 Node.js LTS、安装 Docker Desktop 并检测 Linux 引擎，以及为当前用户准备 Python、WorkBuddy SDK 和图像组件。Docker Desktop 官方安装包下载失败时，向导会打开微软商店。SDK 安装阶段和错误记录在 `sdk-setup.log`。
 - 下载优先使用官方源。Node.js 可自动切换到 npmmirror，Python 可切换到华为云，WorkBuddy SDK 及其依赖可切换到清华大学或华为云。SnowLuma 默认先用 GitHub 容器仓库，失败时切换到南京大学镜像。也可在向导里填写自己的镜像地址。
 - 下载和安装时，向导会显示当前阶段。能取得下载总量时显示当前文件的百分比，SnowLuma 拉取时显示 Docker 已完成的镜像层数。

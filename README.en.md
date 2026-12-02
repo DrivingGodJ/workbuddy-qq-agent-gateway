@@ -3,11 +3,11 @@
 <h1 align="center"><img src="docs/assets/hero-banner.svg" alt="WorkBuddy QQ Agent Gateway"></h1>
 
 <p align="center">Manage WorkBuddy in a native desktop app. Bring it into QQ groups and direct messages to join conversations, handle files, and summarize notices.</p>
-<p align="center"><a href="https://github.com/DrivingGodJ/workbuddy-qq-agent-gateway/releases/latest"><strong>Download for Mac</strong></a> · <a href="docs/GUIDE.en.md">Setup and deployment</a> · <a href="docs/PERSONA_GUIDE.md"><strong>Persona Guide &amp; Spec (ZH)</strong></a> · macOS 14+ · Apple Silicon</p>
+<p align="center"><a href="https://github.com/DrivingGodJ/workbuddy-qq-agent-gateway/releases/latest"><strong>Download</strong></a> · <a href="docs/GUIDE.en.md">Setup and deployment</a> · <a href="docs/PERSONA_GUIDE.md"><strong>Persona Guide &amp; Spec (ZH)</strong></a> · macOS 14+ (Apple Silicon) · Windows 10/11 (x64)</p>
 
 ## Native Windows workspace
 
-The WinUI 3 app includes a three-column conversation workspace, Qzone, stickers, and native settings. Connect iCloud Calendar with your Apple ID and an app-specific password. [Download the Windows x64 preview](https://github.com/DrivingGodJ/workbuddy-qq-agent-gateway/releases/tag/v0.3.9-windows.4) · [Windows setup and build guide](docs/WINDOWS.en.md)
+The WinUI 3 app includes a three-column conversation workspace, Qzone, stickers, and native settings. Connect iCloud Calendar with your Apple ID and an app-specific password. [Download Windows x64 release](https://github.com/DrivingGodJ/workbuddy-qq-agent-gateway/releases/latest) · [Windows setup and build guide](docs/WINDOWS.en.md)
 
 ## Native macOS workspace
 
@@ -26,7 +26,7 @@ Switch between groups, DMs, and notification sources in the sidebar. Follow inco
 
 ## Install
 
-1. Download the Apple Silicon `arm64.pkg` installer from [GitHub Releases](https://github.com/DrivingGodJ/workbuddy-qq-agent-gateway/releases/latest).
+1. Download the Apple Silicon `arm64.pkg` or Windows x64 `win-x64-setup.exe` installer from [GitHub Releases](https://github.com/DrivingGodJ/workbuddy-qq-agent-gateway/releases/latest).
 2. Open **WorkBuddy QQ Gateway** from Applications. Follow the assistant to prepare the runtime (including built-in SnowLuma mirror pull with automatic fallback) and sign in to WorkBuddy and the bot’s QQ account.
 3. Add the groups or DMs you want to connect, and set the model and tool permissions for each conversation.
 

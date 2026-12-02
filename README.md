@@ -3,11 +3,11 @@
 <h1 align="center"><img src="docs/assets/hero-banner.svg" alt="WorkBuddy QQ Agent 网关"></h1>
 
 <p align="center">用原生桌面应用管理 WorkBuddy，让它在 QQ 群聊和私聊里接话、处理文件、整理通知。</p>
-<p align="center"><a href="https://github.com/DrivingGodJ/workbuddy-qq-agent-gateway/releases/latest"><strong>下载安装包</strong></a> · <a href="docs/GUIDE.zh-CN.md">使用与部署指南</a> · <a href="docs/PERSONA_GUIDE.md"><strong>人格指南与文件规范</strong></a> · macOS 14+ · Apple Silicon</p>
+<p align="center"><a href="https://github.com/DrivingGodJ/workbuddy-qq-agent-gateway/releases/latest"><strong>下载安装包</strong></a> · <a href="docs/GUIDE.zh-CN.md">使用与部署指南</a> · <a href="docs/PERSONA_GUIDE.md"><strong>人格指南与文件规范</strong></a> · macOS 14+ (Apple Silicon) · Windows 10/11 (x64)</p>
 
 ## Windows 原生工作台
 
-Windows 版使用 WinUI 3，提供会话三栏、动态、表情和原生设置。可用 Apple ID 和应用专用密码连接 iCloud 日历。[下载 Windows x64 预览版](https://github.com/DrivingGodJ/workbuddy-qq-agent-gateway/releases/tag/v0.3.9-windows.4) · [Windows 启动与构建指南](docs/WINDOWS.zh-CN.md)
+Windows 版使用 WinUI 3，提供会话三栏、动态、表情和原生设置。可用 Apple ID 和应用专用密码连接 iCloud 日历。[下载 Windows x64 正式版](https://github.com/DrivingGodJ/workbuddy-qq-agent-gateway/releases/latest) · [Windows 启动与构建指南](docs/WINDOWS.zh-CN.md)
 
 ## macOS 原生工作台
 
@@ -26,7 +26,7 @@ Windows 版使用 WinUI 3，提供会话三栏、动态、表情和原生设置�
 
 ## 安装
 
-1. 在 [GitHub Releases](https://github.com/DrivingGodJ/workbuddy-qq-agent-gateway/releases/latest) 下载 Apple Silicon 的 `arm64.pkg` 安装包。
+1. 在 [GitHub Releases](https://github.com/DrivingGodJ/workbuddy-qq-agent-gateway/releases/latest) 下载 macOS Apple Silicon 的 `arm64.pkg` 或 Windows x64 的 `win-x64-setup.exe` 安装包。
 2. 安装后从「应用程序」打开 **WorkBuddy QQ Gateway**，按向导准备运行环境（支持内置 SnowLuma 国内/官方镜像源一键拉取并自动回退），登录 WorkBuddy 和机器人 QQ 账号。
 3. 添加要接入的群聊或私聊，按会话配置模型与工具权限。
 
