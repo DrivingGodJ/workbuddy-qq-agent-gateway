@@ -12,51 +12,139 @@ public struct UninstallScannedItem: Identifiable, Equatable, Sendable {
 public struct UninstallScanReport: Equatable, Sendable {
     public var items: [UninstallScannedItem]
     public var totalBytes: Int64
-}
 
-public enum UninstallVMMode: String, CaseIterable, Identifiable, Equatable, Sendable {
-    case snowlumaOnly = "snowluma_only"
-    case entireVM = "entire_vm"
-    case keep = "keep"
+    public init(items: [UninstallScannedItem], totalBytes: Int64) {
+        self.items = items
+        self.totalBytes = totalBytes
+    }
 
-    public var id: String { rawValue }
-
-    public var title: String {
-        switch self {
-        case .snowlumaOnly:
-            return "仅删除虚拟机内的 SnowLuma 容器、镜像与数据卷（保留虚拟机及其他容器）"
-        case .entireVM:
-            return "删除整个 Colima(snowluma) 虚拟机磁盘（彻底释放最大空间，同虚拟机内其他容器也会删除）"
-        case .keep:
-            return "完全保留虚拟机与 SnowLuma 容器"
+    public func selectedReclaimBytes(for options: UninstallOptions) -> Int64 {
+        let normalized = options.normalized()
+        var total: Int64 = 0
+        for item in items {
+            switch item.id {
+            case "vm" where normalized.removeColima:
+                total += item.bytes
+            case "data" where normalized.removeAppData:
+                total += item.bytes
+            case "app" where normalized.removeAppAndPreferences:
+                total += item.bytes
+            case "codebuddy" where normalized.removeCodeBuddyCLI:
+                total += item.bytes
+            default:
+                break
+            }
         }
+        return total
     }
 }
 
 public struct UninstallOptions: Equatable, Sendable {
-    public var vmMode: UninstallVMMode = .snowlumaOnly
+    public var removeColima: Bool = false
+    public var removeContainer: Bool = true
+    public var removeImages: Bool = true
+    public var removeVolumes: Bool = true
     public var removeAppData: Bool = true
     public var removeAppAndPreferences: Bool = true
     public var removeKeychain: Bool = true
     public var removeCodeBuddyCLI: Bool = false
 
-    public var removeVM: Bool {
-        get { vmMode == .entireVM }
-        set { vmMode = newValue ? .entireVM : .keep }
-    }
-
     public init(
-        vmMode: UninstallVMMode = .snowlumaOnly,
+        removeColima: Bool = false,
+        removeContainer: Bool = true,
+        removeImages: Bool = true,
+        removeVolumes: Bool = true,
         removeAppData: Bool = true,
         removeAppAndPreferences: Bool = true,
         removeKeychain: Bool = true,
         removeCodeBuddyCLI: Bool = false
     ) {
-        self.vmMode = vmMode
+        self.removeColima = removeColima
+        self.removeContainer = removeContainer
+        self.removeImages = removeImages
+        self.removeVolumes = removeVolumes
         self.removeAppData = removeAppData
         self.removeAppAndPreferences = removeAppAndPreferences
         self.removeKeychain = removeKeychain
         self.removeCodeBuddyCLI = removeCodeBuddyCLI
+    }
+
+    public func normalized() -> UninstallOptions {
+        var copy = self
+        if copy.removeColima {
+            copy.removeContainer = true
+            copy.removeImages = true
+            copy.removeVolumes = true
+        } else if copy.removeImages || copy.removeVolumes {
+            copy.removeContainer = true
+        }
+        return copy
+    }
+
+    public mutating func setRemoveColima(
+        _ enabled: Bool,
+        savedSubOptions: inout (container: Bool, images: Bool, volumes: Bool)?
+    ) {
+        if enabled {
+            if !removeColima {
+                let current = normalized()
+                savedSubOptions = (
+                    container: current.removeContainer,
+                    images: current.removeImages,
+                    volumes: current.removeVolumes
+                )
+            }
+            removeColima = true
+            removeContainer = true
+            removeImages = true
+            removeVolumes = true
+        } else {
+            removeColima = false
+            if let saved = savedSubOptions {
+                removeContainer = saved.container
+                removeImages = saved.images
+                removeVolumes = saved.volumes
+                savedSubOptions = nil
+            }
+            self = normalized()
+        }
+    }
+
+    public mutating func setRemoveContainer(_ enabled: Bool) {
+        guard !removeColima else { return }
+        removeContainer = enabled
+        if !enabled {
+            removeImages = false
+            removeVolumes = false
+        }
+    }
+
+    public mutating func setRemoveImages(_ enabled: Bool) {
+        guard !removeColima else { return }
+        removeImages = enabled
+        if enabled {
+            removeContainer = true
+        }
+    }
+
+    public mutating func setRemoveVolumes(_ enabled: Bool) {
+        guard !removeColima else { return }
+        removeVolumes = enabled
+        if enabled {
+            removeContainer = true
+        }
+    }
+
+    public var hasAnyDockerOrColimaSelection: Bool {
+        removeColima || removeContainer || removeImages || removeVolumes
+    }
+
+    public var hasAnySelection: Bool {
+        hasAnyDockerOrColimaSelection
+            || removeAppData
+            || removeAppAndPreferences
+            || removeKeychain
+            || removeCodeBuddyCLI
     }
 }
 
@@ -149,19 +237,16 @@ public final class UninstallService: Sendable {
     }
 
     public static func buildScriptArguments(for options: UninstallOptions) -> [String] {
+        let normalized = options.normalized()
         var args = ["--yes", "--delay", "2"]
-        switch options.vmMode {
-        case .entireVM:
-            args.append("--remove-vm")
-        case .snowlumaOnly:
-            args.append(contentsOf: ["--keep-vm", "--remove-snowluma-only"])
-        case .keep:
-            args.append(contentsOf: ["--keep-vm", "--keep-snowluma"])
-        }
-        args.append(options.removeAppData ? "--remove-app-data" : "--keep-app-data")
-        args.append(options.removeAppAndPreferences ? "--remove-app" : "--keep-app")
-        args.append(options.removeKeychain ? "--remove-keychain" : "--keep-keychain")
-        args.append(options.removeCodeBuddyCLI ? "--remove-codebuddy" : "--keep-codebuddy")
+        args.append(normalized.removeColima ? "--remove-colima" : "--keep-colima")
+        args.append(normalized.removeContainer ? "--remove-container" : "--keep-container")
+        args.append(normalized.removeImages ? "--remove-images" : "--keep-images")
+        args.append(normalized.removeVolumes ? "--remove-volumes" : "--keep-volumes")
+        args.append(normalized.removeAppData ? "--remove-app-data" : "--keep-app-data")
+        args.append(normalized.removeAppAndPreferences ? "--remove-app" : "--keep-app")
+        args.append(normalized.removeKeychain ? "--remove-keychain" : "--keep-keychain")
+        args.append(normalized.removeCodeBuddyCLI ? "--remove-codebuddy" : "--keep-codebuddy")
         return args
     }
 
@@ -173,6 +258,7 @@ public final class UninstallService: Sendable {
             ])
         }
 
+        let normalized = options.normalized()
         let stamp = Int(Date().timeIntervalSince1970)
         let stagedScript = URL(fileURLWithPath: "/tmp/workbuddy-qq-uninstall-\(stamp).command")
         let wrapperScript = URL(fileURLWithPath: "/tmp/workbuddy-qq-run-uninstall-\(stamp).command")
@@ -181,7 +267,7 @@ public final class UninstallService: Sendable {
         try fileManager.copyItem(at: sourceScript, to: stagedScript)
         try fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: stagedScript.path)
 
-        let args = Self.buildScriptArguments(for: options)
+        let args = Self.buildScriptArguments(for: normalized)
 
         let escapedArgs = args.joined(separator: " ")
         let wrapper = """
@@ -201,7 +287,7 @@ public final class UninstallService: Sendable {
 
         appState.skipServiceShutdownOnNextQuit = false
         Task { @MainActor in
-            await appState.performFullShutdown(stopQQRuntime: options.vmMode == .entireVM)
+            await appState.performFullShutdown(stopQQRuntime: true, stopColima: normalized.removeColima)
             NSApp.terminate(nil)
         }
     }

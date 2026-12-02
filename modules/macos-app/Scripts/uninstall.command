@@ -5,9 +5,18 @@ DRY_RUN=0
 ASSUME_YES=0
 DELAY_SECONDS=0
 REMOVE_SERVICES=1
-REMOVE_VM=1
-REMOVE_SNOWLUMA_ONLY=0
-VM_MODE_EXPLICIT=0
+
+REMOVE_COLIMA=0
+REMOVE_CONTAINER=1
+REMOVE_IMAGES=1
+REMOVE_VOLUMES=1
+EXPLICIT_COLIMA=""
+EXPLICIT_CONTAINER=""
+EXPLICIT_IMAGES=""
+EXPLICIT_VOLUMES=""
+LEGACY_KEEP_VM=0
+DOCKER_FLAGS_EXPLICIT=0
+
 REMOVE_APP_DATA=1
 REMOVE_APP=1
 REMOVE_KEYCHAIN=1
@@ -28,25 +37,76 @@ while [ "$#" -gt 0 ]; do
       DELAY_SECONDS="${2:-0}"
       shift 2
       ;;
+    --remove-colima)
+      EXPLICIT_COLIMA=1
+      DOCKER_FLAGS_EXPLICIT=1
+      shift
+      ;;
+    --keep-colima)
+      EXPLICIT_COLIMA=0
+      DOCKER_FLAGS_EXPLICIT=1
+      shift
+      ;;
+    --remove-container)
+      EXPLICIT_CONTAINER=1
+      DOCKER_FLAGS_EXPLICIT=1
+      shift
+      ;;
+    --keep-container)
+      EXPLICIT_CONTAINER=0
+      DOCKER_FLAGS_EXPLICIT=1
+      shift
+      ;;
+    --remove-images)
+      EXPLICIT_IMAGES=1
+      DOCKER_FLAGS_EXPLICIT=1
+      shift
+      ;;
+    --keep-images)
+      EXPLICIT_IMAGES=0
+      DOCKER_FLAGS_EXPLICIT=1
+      shift
+      ;;
+    --remove-volumes)
+      EXPLICIT_VOLUMES=1
+      DOCKER_FLAGS_EXPLICIT=1
+      shift
+      ;;
+    --keep-volumes)
+      EXPLICIT_VOLUMES=0
+      DOCKER_FLAGS_EXPLICIT=1
+      shift
+      ;;
+    # Legacy aliases preserved for backward compatibility
     --remove-vm)
-      REMOVE_VM=1
-      REMOVE_SNOWLUMA_ONLY=0
-      VM_MODE_EXPLICIT=1
+      EXPLICIT_COLIMA=1
+      EXPLICIT_CONTAINER=1
+      EXPLICIT_IMAGES=1
+      EXPLICIT_VOLUMES=1
+      LEGACY_KEEP_VM=0
+      DOCKER_FLAGS_EXPLICIT=1
       shift
       ;;
     --keep-vm)
-      REMOVE_VM=0
-      VM_MODE_EXPLICIT=1
+      EXPLICIT_COLIMA=0
+      LEGACY_KEEP_VM=1
+      DOCKER_FLAGS_EXPLICIT=1
       shift
       ;;
     --remove-snowluma-only)
-      REMOVE_VM=0
-      REMOVE_SNOWLUMA_ONLY=1
-      VM_MODE_EXPLICIT=1
+      EXPLICIT_COLIMA=0
+      EXPLICIT_CONTAINER=1
+      EXPLICIT_IMAGES=1
+      EXPLICIT_VOLUMES=1
+      LEGACY_KEEP_VM=0
+      DOCKER_FLAGS_EXPLICIT=1
       shift
       ;;
     --keep-snowluma)
-      REMOVE_SNOWLUMA_ONLY=0
+      EXPLICIT_CONTAINER=0
+      EXPLICIT_IMAGES=0
+      EXPLICIT_VOLUMES=0
+      DOCKER_FLAGS_EXPLICIT=1
       shift
       ;;
     --remove-app-data)
@@ -90,12 +150,15 @@ WorkBuddy QQ Gateway 彻底卸载与空间回收工具
   --yes               非交互模式，按选定项直接执行
   --dry-run           仅扫描占用并预览动作，不删除任何文件
   --delay <秒>        等待数秒后再执行（供 App 退出让路）
-  --remove-vm / --keep-vm             是否删除整个 Colima(snowluma) 虚拟机磁盘 (~10GB)
-  --remove-snowluma-only              仅删除虚拟机内的 snowluma 容器、镜像与数据卷（保留虚拟机及其他容器）
-  --keep-snowluma                     不单独删除 snowluma 容器与镜像
-  --remove-app-data / --keep-app-data 是否删除本地运行数据、Python venv 与缓存
-  --remove-app / --keep-app           是否删除应用程序与偏好设置
-  --remove-keychain / --keep-keychain 是否删除钥匙串凭据
+  --remove-colima / --keep-colima       是否删除整个 Colima(snowluma) 虚拟机磁盘（含全部容器/镜像/数据卷）
+  --remove-container / --keep-container 是否删除 snowluma 容器
+  --remove-images / --keep-images       是否删除 SnowLuma Docker 镜像（删除镜像会自动要求删除容器）
+  --remove-volumes / --keep-volumes     是否删除 SnowLuma 数据卷（删除数据卷会自动要求删除容器）
+  --remove-vm / --keep-vm               [兼容别名] 等效于 --remove-colima / 仅保留虚拟机
+  --remove-snowluma-only / --keep-snowluma [兼容别名] 删除或保留 snowluma 容器、镜像与数据卷
+  --remove-app-data / --keep-app-data   是否删除本地运行数据、Python venv 与缓存
+  --remove-app / --keep-app             是否删除应用程序与偏好设置
+  --remove-keychain / --keep-keychain   是否删除钥匙串凭据
   --remove-codebuddy / --keep-codebuddy 是否删除 CodeBuddy CLI 与登录态
 USAGE
       exit 0
@@ -107,12 +170,52 @@ USAGE
   esac
 done
 
+apply_explicit_docker_flags() {
+  if [ "$DOCKER_FLAGS_EXPLICIT" = "1" ]; then
+    REMOVE_COLIMA="${EXPLICIT_COLIMA:-0}"
+    if [ "$LEGACY_KEEP_VM" = "1" ] && [ -z "$EXPLICIT_CONTAINER" ] && [ -z "$EXPLICIT_IMAGES" ] && [ -z "$EXPLICIT_VOLUMES" ]; then
+      REMOVE_CONTAINER=0
+      REMOVE_IMAGES=0
+      REMOVE_VOLUMES=0
+    elif [ "$EXPLICIT_CONTAINER" = "0" ] && [ -z "$EXPLICIT_IMAGES" ] && [ -z "$EXPLICIT_VOLUMES" ]; then
+      REMOVE_CONTAINER=0
+      REMOVE_IMAGES=0
+      REMOVE_VOLUMES=0
+    else
+      REMOVE_CONTAINER="${EXPLICIT_CONTAINER:-1}"
+      REMOVE_IMAGES="${EXPLICIT_IMAGES:-1}"
+      REMOVE_VOLUMES="${EXPLICIT_VOLUMES:-1}"
+    fi
+  fi
+}
+
+normalize_docker_options() {
+  if [ "$REMOVE_COLIMA" = "1" ]; then
+    REMOVE_CONTAINER=1
+    REMOVE_IMAGES=1
+    REMOVE_VOLUMES=1
+  elif [ "$REMOVE_IMAGES" = "1" ] || [ "$REMOVE_VOLUMES" = "1" ]; then
+    REMOVE_CONTAINER=1
+  fi
+}
+
+apply_explicit_docker_flags
+normalize_docker_options
+
 human_size() {
   local p="$1"
   if [ -e "$p" ]; then
     du -sh "$p" 2>/dev/null | awk '{print $1}'
   else
     echo "0B"
+  fi
+}
+
+flag_label() {
+  if [ "$1" = "1" ]; then
+    echo "删除"
+  else
+    echo "保留"
   fi
 }
 
@@ -159,28 +262,47 @@ if [ "$ASSUME_YES" != "1" ]; then
     exit 0
   fi
 
-  if [ "$VM_MODE_EXPLICIT" = "0" ]; then
+  if [ "$DOCKER_FLAGS_EXPLICIT" = "0" ]; then
     echo ""
-    echo "请选择 Colima(snowluma) 虚拟机与容器的清理方式："
-    echo "  1) 删除整个 Colima(snowluma) 虚拟机磁盘（彻底释放 ~10GB+，同虚拟机内其他容器也会删除）"
-    echo "  2) 仅删除虚拟机内的 snowluma 容器、镜像与数据卷（保留虚拟机及其他容器）"
-    echo "  3) 完全保留虚拟机与 snowluma 容器"
-    printf "请输入选项 [1/2/3，默认 2]: "
-    read -r ans_vm
-    case "${ans_vm:-2}" in
-      1)
-        REMOVE_VM=1
-        REMOVE_SNOWLUMA_ONLY=0
-        ;;
-      3)
-        REMOVE_VM=0
-        REMOVE_SNOWLUMA_ONLY=0
+    echo "请确认 Colima 与 SnowLuma 容器环境的清理选项："
+    printf "  1) 是否删除整个 Colima(snowluma) 虚拟机磁盘（将一并删除内部所有容器、镜像与数据卷）？[y/N]: "
+    read -r ans_colima
+    case "${ans_colima:-n}" in
+      y|Y|yes|YES)
+        REMOVE_COLIMA=1
+        REMOVE_CONTAINER=1
+        REMOVE_IMAGES=1
+        REMOVE_VOLUMES=1
         ;;
       *)
-        REMOVE_VM=0
-        REMOVE_SNOWLUMA_ONLY=1
+        REMOVE_COLIMA=0
+        printf "  2) 是否删除 snowluma 容器？[Y/n]: "
+        read -r ans_container
+        case "${ans_container:-y}" in
+          n|N|no|NO)
+            REMOVE_CONTAINER=0
+            REMOVE_IMAGES=0
+            REMOVE_VOLUMES=0
+            ;;
+          *)
+            REMOVE_CONTAINER=1
+            printf "  3) 是否删除 SnowLuma Docker 镜像（保留可免去下次重新拉取）？[Y/n]: "
+            read -r ans_images
+            case "${ans_images:-y}" in
+              n|N|no|NO) REMOVE_IMAGES=0 ;;
+              *) REMOVE_IMAGES=1 ;;
+            esac
+            printf "  4) 是否删除 SnowLuma 数据卷（snowluma-data / snowluma-qq-config / snowluma-qq-data，含 QQ 登录凭证）？[Y/n]: "
+            read -r ans_volumes
+            case "${ans_volumes:-y}" in
+              n|N|no|NO) REMOVE_VOLUMES=0 ;;
+              *) REMOVE_VOLUMES=1 ;;
+            esac
+            ;;
+        esac
         ;;
     esac
+    normalize_docker_options
   fi
 
   if [ "$CODEBUDDY_EXPLICIT" = "0" ] && { [ -e "$CODEBUDDY_BIN" ] || [ -d "$CODEBUDDY_HOME" ]; }; then
@@ -193,12 +315,33 @@ if [ "$ASSUME_YES" != "1" ]; then
   fi
 fi
 
+echo "本次 Colima / SnowLuma 清理计划："
+if [ "$REMOVE_COLIMA" = "1" ]; then
+  echo "  - Colima 虚拟机 (snowluma) : 删除"
+  echo "  - SnowLuma 容器            : 删除（随 Colima 一并删除）"
+  echo "  - SnowLuma 镜像            : 删除（随 Colima 一并删除）"
+  echo "  - SnowLuma 数据卷          : 删除（随 Colima 一并删除）"
+else
+  echo "  - Colima 虚拟机 (snowluma) : $(flag_label "$REMOVE_COLIMA")"
+  echo "  - SnowLuma 容器            : $(flag_label "$REMOVE_CONTAINER")"
+  echo "  - SnowLuma 镜像            : $(flag_label "$REMOVE_IMAGES")"
+  echo "  - SnowLuma 数据卷          : $(flag_label "$REMOVE_VOLUMES")"
+fi
+
 run_cmd() {
   if [ "$DRY_RUN" = "1" ]; then
     echo "  [DRY-RUN] $*"
   else
     "$@"
   fi
+}
+
+find_bin() {
+  local name="$1"
+  command -v "$name" 2>/dev/null \
+    || ([ -x "/opt/homebrew/bin/$name" ] && echo "/opt/homebrew/bin/$name") \
+    || ([ -x "/usr/local/bin/$name" ] && echo "/usr/local/bin/$name") \
+    || true
 }
 
 echo ""
@@ -232,12 +375,16 @@ else
   echo "  [DRY-RUN] 停止 3789 Hub 进程并移除 $RUNNER_DIR"
 fi
 
-if [ "$REMOVE_VM" = "1" ]; then
+if [ "$REMOVE_COLIMA" = "1" ]; then
   echo "==> 2/5 正在停止并彻底移除 Colima(snowluma) 虚拟机与容器磁盘…"
-  DOCKER_BIN="$(command -v docker || ([ -x /opt/homebrew/bin/docker ] && echo /opt/homebrew/bin/docker) || true)"
-  COLIMA_BIN="$(command -v colima || ([ -x /opt/homebrew/bin/colima ] && echo /opt/homebrew/bin/colima) || true)"
+  DOCKER_BIN="$(find_bin docker)"
+  COLIMA_BIN="$(find_bin colima)"
   if [ "$DRY_RUN" = "1" ]; then
-    echo "  [DRY-RUN] 停止并移除 snowluma 容器、colima(snowluma) 实例及磁盘目录"
+    echo "  [DRY-RUN] docker --context colima-snowluma stop -t 5 snowluma && rm -f snowluma"
+    echo "  [DRY-RUN] docker --context colima-snowluma volume rm -f snowluma-data snowluma-qq-config snowluma-qq-data"
+    echo "  [DRY-RUN] docker context rm -f colima-snowluma"
+    echo "  [DRY-RUN] colima stop --profile snowluma && colima delete --profile snowluma --force"
+    echo "  [DRY-RUN] rm -rf $COLIMA_PROFILE_DIR $COLIMA_LIMA_DIR $COLIMA_DISK_DIR"
   else
     if [ -n "$DOCKER_BIN" ]; then
       "$DOCKER_BIN" --context colima-snowluma stop -t 5 snowluma >/dev/null 2>&1 || true
@@ -247,50 +394,76 @@ if [ "$REMOVE_VM" = "1" ]; then
     fi
     if [ -n "$COLIMA_BIN" ]; then
       "$COLIMA_BIN" stop --profile snowluma >/dev/null 2>&1 || true
-      "$COLIMA_BIN" delete --profile snowluma -f >/dev/null 2>&1 || true
+      "$COLIMA_BIN" delete --profile snowluma --force >/dev/null 2>&1 || true
     fi
     /bin/rm -rf "$COLIMA_PROFILE_DIR" "$COLIMA_LIMA_DIR" "$COLIMA_DISK_DIR"
   fi
-elif [ "$REMOVE_SNOWLUMA_ONLY" = "1" ]; then
-  echo "==> 2/5 正在仅移除虚拟机内的 snowluma 容器、镜像与数据卷（保留 Colima 虚拟机及其他容器）…"
-  DOCKER_BIN="$(command -v docker || ([ -x /opt/homebrew/bin/docker ] && echo /opt/homebrew/bin/docker) || true)"
-  COLIMA_BIN="$(command -v colima || ([ -x /opt/homebrew/bin/colima ] && echo /opt/homebrew/bin/colima) || true)"
+elif [ "$REMOVE_CONTAINER" = "1" ]; then
+  CLEANUP_PARTS="容器"
+  [ "$REMOVE_IMAGES" = "1" ] && CLEANUP_PARTS="${CLEANUP_PARTS}、镜像"
+  [ "$REMOVE_VOLUMES" = "1" ] && CLEANUP_PARTS="${CLEANUP_PARTS}、数据卷"
+  echo "==> 2/5 正在虚拟机内清理 SnowLuma ${CLEANUP_PARTS}（保留 Colima 虚拟机及其他容器）…"
+  DOCKER_BIN="$(find_bin docker)"
+  COLIMA_BIN="$(find_bin colima)"
   if [ "$DRY_RUN" = "1" ]; then
-    echo "  [DRY-RUN] 仅删除 colima-snowluma 内的 snowluma 容器、SnowLuma 镜像及 3 个数据卷，保留虚拟机与其他容器"
+    echo "  [DRY-RUN] 检查 colima-snowluma Docker 守护进程（若未运行则短暂 colima start --profile snowluma，清理后自动 colima stop）"
+    echo "  [DRY-RUN] docker --context colima-snowluma inspect -f '{{.Config.Image}}' snowluma"
+    echo "  [DRY-RUN] docker --context colima-snowluma stop -t 5 snowluma && docker --context colima-snowluma rm -f snowluma"
+    if [ "$REMOVE_VOLUMES" = "1" ]; then
+      echo "  [DRY-RUN] docker --context colima-snowluma volume rm -f snowluma-data snowluma-qq-config snowluma-qq-data"
+    else
+      echo "  [DRY-RUN] 保留 SnowLuma 数据卷 (snowluma-data / snowluma-qq-config / snowluma-qq-data)"
+    fi
+    if [ "$REMOVE_IMAGES" = "1" ]; then
+      echo "  [DRY-RUN] docker --context colima-snowluma rmi -f <SNOWL_IMG 及 *snowluma* 镜像>"
+    else
+      echo "  [DRY-RUN] 保留 SnowLuma Docker 镜像"
+    fi
   else
     if [ -n "$DOCKER_BIN" ]; then
+      STARTED_COLIMA_FOR_CLEANUP=0
       if ! "$DOCKER_BIN" --context colima-snowluma info >/dev/null 2>&1; then
         if [ -n "$COLIMA_BIN" ]; then
-          echo "  Colima(snowluma) 当前未运行，正在短暂启动以清理容器与镜像…"
-          "$COLIMA_BIN" start --profile snowluma >/dev/null 2>&1 || true
+          echo "  Colima(snowluma) 当前未运行，正在短暂启动以执行清理…"
+          if "$COLIMA_BIN" start --profile snowluma >/dev/null 2>&1; then
+            STARTED_COLIMA_FOR_CLEANUP=1
+          fi
         fi
       fi
       if "$DOCKER_BIN" --context colima-snowluma info >/dev/null 2>&1; then
         SNOWL_IMG="$("$DOCKER_BIN" --context colima-snowluma inspect -f '{{.Config.Image}}' snowluma 2>/dev/null || true)"
         "$DOCKER_BIN" --context colima-snowluma stop -t 5 snowluma >/dev/null 2>&1 || true
         "$DOCKER_BIN" --context colima-snowluma rm -f snowluma >/dev/null 2>&1 || true
-        "$DOCKER_BIN" --context colima-snowluma volume rm -f snowluma-data snowluma-qq-config snowluma-qq-data >/dev/null 2>&1 || true
-        if [ -n "$SNOWL_IMG" ]; then
-          "$DOCKER_BIN" --context colima-snowluma rmi -f "$SNOWL_IMG" >/dev/null 2>&1 || true
+        if [ "$REMOVE_VOLUMES" = "1" ]; then
+          "$DOCKER_BIN" --context colima-snowluma volume rm -f snowluma-data snowluma-qq-config snowluma-qq-data >/dev/null 2>&1 || true
         fi
-        while IFS= read -r img; do
-          [ -z "$img" ] && continue
-          case "${img:l}" in
-            *snowluma*)
-              "$DOCKER_BIN" --context colima-snowluma rmi -f "$img" >/dev/null 2>&1 || true
-              ;;
-          esac
-        done < <("$DOCKER_BIN" --context colima-snowluma images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null || true)
-        echo "  已清理 snowluma 容器、镜像与数据卷，Colima 虚拟机及其他容器已保留。"
+        if [ "$REMOVE_IMAGES" = "1" ]; then
+          if [ -n "$SNOWL_IMG" ]; then
+            "$DOCKER_BIN" --context colima-snowluma rmi -f "$SNOWL_IMG" >/dev/null 2>&1 || true
+          fi
+          while IFS= read -r img; do
+            [ -z "$img" ] && continue
+            case "${img:l}" in
+              *snowluma*)
+                "$DOCKER_BIN" --context colima-snowluma rmi -f "$img" >/dev/null 2>&1 || true
+                ;;
+            esac
+          done < <("$DOCKER_BIN" --context colima-snowluma images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null || true)
+        fi
+        echo "  已完成 SnowLuma ${CLEANUP_PARTS}清理，Colima 虚拟机及其他容器已保留。"
       else
-        echo "  ⚠️ 无法连接 colima-snowluma Docker 上下文，跳过容器/镜像清理。"
+        echo "  ⚠️ 无法连接 colima-snowluma Docker 上下文，跳过 SnowLuma ${CLEANUP_PARTS}清理。"
+      fi
+      if [ "$STARTED_COLIMA_FOR_CLEANUP" = "1" ] && [ -n "$COLIMA_BIN" ]; then
+        echo "  清理完成，正在停止临时启动的 Colima(snowluma) 虚拟机…"
+        "$COLIMA_BIN" stop --profile snowluma >/dev/null 2>&1 || true
       fi
     else
-      echo "  ⚠️ 未检测到 docker 命令，跳过容器/镜像清理。"
+      echo "  ⚠️ 未检测到 docker 命令，跳过 SnowLuma ${CLEANUP_PARTS}清理。"
     fi
   fi
 else
-  echo "==> 2/5 已跳过 Colima 虚拟机与 SnowLuma 容器（--keep-vm）"
+  echo "==> 2/5 已跳过 Colima 虚拟机与 SnowLuma 容器/镜像/数据卷（全部保留）"
 fi
 
 if [ "$REMOVE_APP_DATA" = "1" ]; then

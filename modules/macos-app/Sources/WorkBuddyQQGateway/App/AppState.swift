@@ -107,6 +107,8 @@ public enum OverallHealthLevel: Sendable {
 @MainActor
 @Observable
 public final class AppState {
+    public static let keepColimaRunningOnQuitKey = "keepColimaRunningOnQuit"
+
     // Public reactive state
     public var gatewayState: GatewayState?
     public var maintenance: MaintenanceState?
@@ -121,6 +123,11 @@ public final class AppState {
     public var appLoginAgentInstalled: Bool = false
     public var permissionSummary = SystemPermissionSummary(calendar: .notDetermined, reminders: .notDetermined, notifications: .notDetermined)
     public var keepAwakeEnabled: Bool = false
+    public var keepColimaRunningOnQuit: Bool {
+        didSet {
+            userDefaults.set(keepColimaRunningOnQuit, forKey: Self.keepColimaRunningOnQuitKey)
+        }
+    }
     public let autoStartServicesOnLaunch: Bool = true
     public let stopAllServicesOnQuit: Bool = true
     public var isShuttingDown: Bool = false
@@ -164,19 +171,24 @@ public final class AppState {
     public let personaPortability = PersonaPortabilityService()
     public let onboarding: OnboardingOrchestrator
 
+    private let userDefaults: UserDefaults
     private var maintenanceTimerTask: Task<Void, Never>?
     private var qqStatusPollingTask: Task<Void, Never>?
     private var qqLoginMonitorTask: Task<Void, Never>?
     private var streamedStateRevision: UInt64 = 0
     private var started = false
 
-    public init() {
-        let supervisor = RuntimeSupervisor(
+    public init(
+        userDefaults: UserDefaults = .standard,
+        supervisor: RuntimeSupervisor? = nil
+    ) {
+        self.userDefaults = userDefaults
+        self.keepColimaRunningOnQuit = userDefaults.bool(forKey: Self.keepColimaRunningOnQuitKey)
+        self.supervisor = supervisor ?? RuntimeSupervisor(
             detector: detector,
             launchAgents: launchAgents,
             keychain: keychain
         )
-        self.supervisor = supervisor
         self.runtimePaths = RuntimeSupervisor.defaultStandalonePaths()
         self.onboarding = OnboardingOrchestrator(
             detector: detector,
@@ -186,6 +198,10 @@ public final class AppState {
             permissions: permissions,
             personaPortability: personaPortability
         )
+    }
+
+    public var shouldStopColimaOnQuit: Bool {
+        !keepColimaRunningOnQuit
     }
 
     public var agentName: String {
@@ -708,7 +724,7 @@ public final class AppState {
         return result
     }
 
-    public func performFullShutdown(stopQQRuntime: Bool) async {
+    public func performFullShutdown(stopQQRuntime: Bool = true, stopColima: Bool? = nil) async {
         guard !hasPerformedShutdown else { return }
         hasPerformedShutdown = true
         isShuttingDown = true
@@ -717,18 +733,20 @@ public final class AppState {
         qqLoginMonitorTask?.cancel()
         powerManager.stopKeepAwake()
         await eventStream.stop()
-        await supervisor.stopAllServices(stopQQRuntime: stopQQRuntime)
+        let effectiveStopColima = stopColima ?? !keepColimaRunningOnQuit
+        await supervisor.stopAllServices(stopQQRuntime: stopQQRuntime, stopColima: effectiveStopColima)
     }
 
-    public func shutdownAllServicesAndQuit(stopQQRuntime: Bool = true) async {
-        if stopQQRuntime {
-            statusBanner = "正在停止网关、QQ 容器与 Colima 虚拟机…"
-            await performFullShutdown(stopQQRuntime: true)
+    public func shutdownAllServicesAndQuit(stopQQRuntime: Bool = true, stopColima: Bool? = nil) async {
+        let effectiveStopColima = stopColima ?? !keepColimaRunningOnQuit
+        if stopQQRuntime && !effectiveStopColima {
+            statusBanner = "正在停止网关与 SnowLuma 容器（保留 Colima 运行）…"
+        } else if stopQQRuntime && effectiveStopColima {
+            statusBanner = "正在停止网关、SnowLuma 容器与 Colima 虚拟机…"
         } else {
-            skipServiceShutdownOnNextQuit = true
-            powerManager.stopKeepAwake()
-            await eventStream.stop()
+            statusBanner = "正在停止网关服务…"
         }
+        await performFullShutdown(stopQQRuntime: stopQQRuntime, stopColima: effectiveStopColima)
         NSApp.terminate(nil)
     }
 

@@ -8,22 +8,40 @@ struct UninstallSheetView: View {
     @State private var scanReport: UninstallScanReport?
     @State private var isScanning = false
     @State private var options = UninstallOptions()
+    @State private var savedDockerSubOptions: (container: Bool, images: Bool, volumes: Bool)?
     @State private var showConfirm = false
     @State private var errorMessage: String?
 
     private var selectedReclaimBytes: Int64 {
-        guard let scanReport else { return 0 }
-        var total: Int64 = 0
-        for item in scanReport.items {
-            switch item.id {
-            case "vm" where options.vmMode == .entireVM: total += item.bytes
-            case "data" where options.removeAppData: total += item.bytes
-            case "app" where options.removeAppAndPreferences: total += item.bytes
-            case "codebuddy" where options.removeCodeBuddyCLI: total += item.bytes
-            default: break
-            }
-        }
-        return total
+        scanReport?.selectedReclaimBytes(for: options) ?? 0
+    }
+
+    private var removeColimaBinding: Binding<Bool> {
+        Binding(
+            get: { options.removeColima },
+            set: { options.setRemoveColima($0, savedSubOptions: &savedDockerSubOptions) }
+        )
+    }
+
+    private var removeContainerBinding: Binding<Bool> {
+        Binding(
+            get: { options.removeContainer },
+            set: { options.setRemoveContainer($0) }
+        )
+    }
+
+    private var removeImagesBinding: Binding<Bool> {
+        Binding(
+            get: { options.removeImages },
+            set: { options.setRemoveImages($0) }
+        )
+    }
+
+    private var removeVolumesBinding: Binding<Bool> {
+        Binding(
+            get: { options.removeVolumes },
+            set: { options.setRemoveVolumes($0) }
+        )
     }
 
     var body: some View {
@@ -32,7 +50,7 @@ struct UninstallSheetView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("彻底卸载与空间回收")
                         .font(.title3.weight(.semibold))
-                    Text("勾选要删除的组件；预计可释放磁盘空间约 \(UninstallService.formatByteCount(selectedReclaimBytes))。")
+                    Text("勾选要删除的组件；预计可释放宿主机磁盘空间约 \(UninstallService.formatByteCount(selectedReclaimBytes))。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -47,18 +65,66 @@ struct UninstallSheetView: View {
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
-                .frame(maxWidth: .infinity, minHeight: 140)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let scanReport {
                 Form {
                     if let vmItem = scanReport.items.first(where: { $0.id == "vm" }) {
-                        Section("Colima 虚拟机与 SnowLuma 容器（虚拟机磁盘约 \(UninstallService.formatByteCount(vmItem.bytes))）") {
-                            Picker("清理方式", selection: $options.vmMode) {
-                                ForEach(UninstallVMMode.allCases) { mode in
-                                    Text(mode.title).tag(mode)
+                        Section("Colima 与 SnowLuma 容器环境") {
+                            Toggle(isOn: removeColimaBinding) {
+                                HStack(alignment: .top) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("删除 Colima 虚拟机")
+                                            .font(.callout.weight(.semibold))
+                                        Text("彻底删除整个 snowluma 虚拟机磁盘及其中全部容器、镜像与数据卷（同虚拟机内其他容器也会删除）。")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Text(UninstallService.formatByteCount(vmItem.bytes))
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
                                 }
                             }
-                            .pickerStyle(.radioGroup)
-                            .labelsHidden()
+                            .toggleStyle(.checkbox)
+
+                            VStack(alignment: .leading, spacing: 10) {
+                                dockerSubOptionRow(
+                                    title: "删除 SnowLuma 容器",
+                                    subtitle: "停止并移除 snowluma 容器本身。",
+                                    isOn: removeContainerBinding
+                                )
+
+                                dockerSubOptionRow(
+                                    title: "删除 SnowLuma 镜像",
+                                    subtitle: "移除 snowluma Docker 镜像，保留可免去下次重新拉取。",
+                                    isOn: removeImagesBinding
+                                )
+
+                                dockerSubOptionRow(
+                                    title: "删除 SnowLuma 数据卷",
+                                    subtitle: "移除 snowluma-data / snowluma-qq-config / snowluma-qq-data（含 QQ 登录凭证与容器内数据）。",
+                                    isOn: removeVolumesBinding
+                                )
+                            }
+                            .padding(.leading, 22)
+                            .padding(.vertical, 2)
+
+                            if options.removeColima {
+                                Text("删除 Colima 虚拟机将销毁整个虚拟磁盘，以上 3 项会随 Colima 一并删除；取消勾选可恢复之前的细项选择。")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("删除镜像或数据卷前必须先删除容器；取消勾选「删除容器」会自动取消「删除镜像」与「删除数据卷」。")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    if options.hasAnyDockerOrColimaSelection {
+                                        Text("空间说明：清理容器/镜像/数据卷会释放虚拟机内部空间；宿主机磁盘空间主要在删除 Colima 虚拟机时释放。")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -100,7 +166,7 @@ struct UninstallSheetView: View {
                     }
                 }
                 .formStyle(.grouped)
-                .frame(minHeight: 280)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
             if let errorMessage {
@@ -110,16 +176,21 @@ struct UninstallSheetView: View {
             HStack {
                 Button("取消") { dismiss() }
                 Spacer()
+                if !isScanning && !options.hasAnySelection {
+                    Text("请至少勾选一项要清理的内容")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 Button("开始彻底卸载…", role: .destructive) {
                     showConfirm = true
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.red)
-                .disabled(isScanning)
+                .disabled(isScanning || !options.hasAnySelection)
             }
         }
         .padding(20)
-        .frame(width: 600, height: 540)
+        .frame(width: 620, height: 640)
         .task { await runScan() }
         .confirmationDialog(
             "确认开始彻底卸载并停止全部服务？",
@@ -131,14 +202,44 @@ struct UninstallSheetView: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("应用将立即退出并停止后台服务，同时在「终端」执行清理脚本，预计释放 \(UninstallService.formatByteCount(selectedReclaimBytes)) 磁盘空间。")
+            Text("应用将立即退出并停止后台服务，同时在「终端」执行清理脚本，预计释放宿主机 \(UninstallService.formatByteCount(selectedReclaimBytes)) 磁盘空间。")
         }
+    }
+
+    @ViewBuilder
+    private func dockerSubOptionRow(
+        title: String,
+        subtitle: String,
+        isOn: Binding<Bool>
+    ) -> some View {
+        Toggle(isOn: isOn) {
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(title)
+                            .font(.callout.weight(.medium))
+                        if options.removeColima {
+                            Text("随 Colima 一并删除")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.orange)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(.orange.opacity(0.14), in: Capsule())
+                        }
+                    }
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+            }
+        }
+        .toggleStyle(.checkbox)
+        .disabled(options.removeColima)
     }
 
     private func binding(for id: String) -> Binding<Bool> {
         switch id {
-        case "vm":
-            return $options.removeVM
         case "data":
             return $options.removeAppData
         case "app":

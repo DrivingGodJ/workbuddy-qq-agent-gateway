@@ -311,7 +311,7 @@ public actor RuntimeSupervisor {
         return "Colima 虚拟机已启动（容器尚未创建）。"
     }
 
-    public func stopQQRuntime() async {
+    public func stopQQRuntime(stopColima: Bool = true) async {
         await launchAgents.bootout(label: DeploymentDetector.qqRuntimePlistLabel)
         if let docker = detector.findExecutable(named: "docker") {
             _ = try? await runner.run(
@@ -322,7 +322,7 @@ public actor RuntimeSupervisor {
                 timeoutSeconds: 15
             )
         }
-        if let colima = detector.findExecutable(named: "colima") {
+        if stopColima, let colima = detector.findExecutable(named: "colima") {
             _ = try? await runner.run(
                 executable: colima,
                 arguments: ["stop", "--profile", paths.colimaProfile],
@@ -333,10 +333,10 @@ public actor RuntimeSupervisor {
         }
     }
 
-    public func stopAllServices(stopQQRuntime: Bool) async {
+    public func stopAllServices(stopQQRuntime: Bool = true, stopColima: Bool = true) async {
         try? await stopHub()
         if stopQQRuntime {
-            await self.stopQQRuntime()
+            await self.stopQQRuntime(stopColima: stopColima)
         }
     }
 

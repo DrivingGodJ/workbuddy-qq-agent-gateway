@@ -116,9 +116,14 @@ struct MenuBarStatusView: View {
 
             Divider()
 
-            Button("退出 WorkBuddy QQ Gateway") {
+            Button(appState.keepColimaRunningOnQuit ? "退出 WorkBuddy QQ Gateway（保留 Colima）" : "退出 WorkBuddy QQ Gateway") {
                 Task { await appState.shutdownAllServicesAndQuit(stopQQRuntime: true) }
             }
+            .help(
+                appState.keepColimaRunningOnQuit
+                    ? "停止网关与 SnowLuma 容器，保留 Colima 虚拟机运行"
+                    : "停止网关、SnowLuma 容器与 Colima 虚拟机"
+            )
         }
         .padding(8)
     }
