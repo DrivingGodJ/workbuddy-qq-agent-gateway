@@ -24,6 +24,12 @@ internal sealed partial class GatewayRuntime
             if [ ! -d "$target" ]; then install -d -m 700 -o "$uid" -g "$gid" "$target"; fi
             ln -s "$target" "$path"
         done
+        user_dirs="$home/.config/user-dirs.dirs"
+        if [ -d "$home/.config" ] && [ ! -e "$user_dirs" ] && [ ! -L "$user_dirs" ]; then
+            if (umask 077; set -C; printf '%s\n' 'XDG_DOCUMENTS_DIR="$HOME/Documents"' 'XDG_DOWNLOAD_DIR="$HOME/Downloads"' > "$user_dirs"); then
+                chown "$uid:$gid" "$user_dirs"
+            fi
+        fi
         """;
 
     private Task<string> CreateSnowLumaContainerAsync(string docker, string image, CancellationToken cancellation)
@@ -129,6 +135,8 @@ internal sealed partial class GatewayRuntime
     {
         var image = await DockerAsync(docker, ["inspect", "--format", "{{.Config.Image}}", id], cancellation: cancellation);
         if (image.Trim() is not (OfficialSnowLumaImage or MirrorSnowLumaImage)) return;
-        await DockerAsync(docker, ["exec", "--user", "0", id, "sh", "-ec", PrepareQqDirectories], cancellation: cancellation);
+        var script = PrepareQqDirectories.Replace("\r\n", "\n") + "\n";
+        await DockerAsync(docker, ["exec", "-i", "--user", "0", id, "sh", "-eu", "-s"],
+            stdin: script, cancellation: cancellation);
     }
 }

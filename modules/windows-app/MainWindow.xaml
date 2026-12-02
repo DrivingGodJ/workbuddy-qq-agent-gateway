@@ -38,7 +38,6 @@
                                   MinWidth="0" OnContent="" OffContent="" IsEnabled="False" Toggled="DispatchToggled" />
                 </StackPanel>
             </AppBarElementContainer>
-            <AppBarButton x:Name="ServiceButton" Icon="World" Label="正在连接" Click="ServiceClicked" />
             <AppBarButton Icon="Refresh" Label="刷新" Click="RefreshClicked" />
             <AppBarButton x:Name="InspectorButton" Icon="View" Label="收起操作栏" Click="InspectorClicked" IsEnabled="False" />
             <AppBarButton Icon="Setting" Label="设置" Click="PreferencesClicked" />

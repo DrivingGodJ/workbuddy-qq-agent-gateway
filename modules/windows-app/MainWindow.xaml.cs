@@ -17,6 +17,8 @@ public sealed partial class MainWindow : Window
     private TrayIcon? tray;
     private bool workspaceReady, dialogOpen, starting, checking, stopping, quitting, manuallyStopped;
     private bool qqBannerDismissed;
+    private DateTimeOffset qqWarningAfter = DateTimeOffset.MaxValue;
+    private int missedQqChecks;
     private bool updatingDispatchSwitch, savingDispatch;
     private bool pauseSnowLuma;
     private Process? codeBuddyTerminal;
@@ -76,11 +78,11 @@ public sealed partial class MainWindow : Window
             WindowsDependencySetup.Log(Path.Combine(GatewayRuntime.LogsDirectory, "docker-lifecycle.log"), error.Message);
             ShowStatus("SnowLuma 自动启动失败", error.Message, InfoBarSeverity.Warning);
         }
+        finally { qqWarningAfter = DateTimeOffset.UtcNow.AddSeconds(25); }
     }
 
     private void ShowSetup()
     {
-        ServiceButton.Label = "未配置";
         SetupBanner.IsOpen = true;
         Welcome.Visibility = Visibility.Visible;
         WelcomeTitle.Text = "连接你的 QQ 和 WorkBuddy";
@@ -94,7 +96,6 @@ public sealed partial class MainWindow : Window
         starting = true;
         try
         {
-            ServiceButton.Label = "正在连接";
             await runtime.StartAsync();
             if (quitting) return;
             ApplyPowerMode();
@@ -108,18 +109,16 @@ public sealed partial class MainWindow : Window
             InspectorButton.IsEnabled = activeTab == "conversationsTabButton";
             SetupBanner.IsOpen = false;
             StatusBanner.IsOpen = false;
-            ServiceButton.Label = "已连接";
+            _ = RefreshIntegrationAvailabilityAsync();
             await ProbeQqAsync();
         }
         catch (Exception error)
         {
             if (quitting) return;
-            ServiceButton.Label = "离线";
             ShowStatus("连接网关失败", error.Message, InfoBarSeverity.Error);
             if (!workspaceReady)
             {
                 ShowSetup();
-                ServiceButton.Label = "离线";
             }
         }
         finally { starting = false; }
@@ -167,7 +166,6 @@ public sealed partial class MainWindow : Window
         else if (settings.Configured) { manuallyStopped = false; await ConnectAsync(); }
     }
 
-    private async void ServiceClicked(object sender, RoutedEventArgs e) => await OpenSettingsAsync(0);
     private async void PreferencesClicked(object sender, RoutedEventArgs e) => await OpenSettingsAsync(0);
     private async void OnboardingClicked(object sender, RoutedEventArgs e) => await OpenOnboardingAsync();
     private async void OpenLoginClicked(object sender, RoutedEventArgs e) => await ShowLocalWebAsync(GatewayRuntime.VncUri, "QQ 登录桌面");
@@ -185,6 +183,7 @@ public sealed partial class MainWindow : Window
                 return;
             }
             if (++monitorTicks % 5 == 1 && !pauseSnowLuma) await runtime.ResumeSnowLumaAsync();
+            _ = RefreshIntegrationAvailabilityAsync();
             await ProbeQqAsync();
         }
         catch (Exception error)
@@ -196,7 +195,7 @@ public sealed partial class MainWindow : Window
 
     private async Task ProbeQqAsync(bool manual = false)
     {
-        if (!settings.Configured || !runtime.Running) return;
+        if (!settings.Configured || !runtime.Running || quitting) return;
         try
         {
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
@@ -205,7 +204,11 @@ public sealed partial class MainWindow : Window
             qqOnline = online;
             QueueRender();
             if (manual) qqBannerDismissed = false;
-            LoginBanner.IsOpen = !online && !qqBannerDismissed && !string.IsNullOrWhiteSpace(settings.Image);
+            bool pastGracePeriod = DateTimeOffset.UtcNow >= qqWarningAfter;
+            if (online || !pastGracePeriod) missedQqChecks = 0;
+            else if (missedQqChecks < 2) missedQqChecks++;
+            LoginBanner.IsOpen = !online && (manual || missedQqChecks >= 2) &&
+                !qqBannerDismissed && !string.IsNullOrWhiteSpace(settings.Image);
             if (online) qqBannerDismissed = false;
             if (manual && online) ShowStatus("QQ 已上线", "OneBot 已连通。", InfoBarSeverity.Success);
         }
@@ -231,27 +234,47 @@ public sealed partial class MainWindow : Window
         finally { stopping = false; }
         UpdateDispatchSwitch();
         ApplyPowerMode();
-        ServiceButton.Label = "已停止";
         LoginBanner.IsOpen = false;
+        ClearIntegrationAvailability();
     }
 
     private bool desktopDisposed;
 
-    internal void ExitForMaintenance() => _ = QuitAsync(stopDockerDesktop: false);
+    internal void ExitForMaintenance() => _ = QuitAsync(stopDockerDesktop: false, showProgress: false);
 
-    private async Task QuitAsync(bool stopDockerDesktop)
+    private async Task QuitAsync(bool stopDockerDesktop, bool showProgress = true)
     {
         if (quitting) return;
         quitting = true;
         monitor.Stop();
         liveEvents?.Cancel();
         await Task.Yield();
+        Window? exitWindow = null;
+        TextBlock? progressText = null;
+        if (showProgress)
+        {
+            try
+            {
+                exitWindow = new Window { Title = "正在退出 WorkBuddy QQ Gateway" };
+                var content = new StackPanel { Padding = new Thickness(20), Spacing = 14 };
+                content.Children.Add(Heading("正在退出"));
+                progressText = Body("正在停止 SnowLuma 容器…");
+                content.Children.Add(progressText);
+                content.Children.Add(new ProgressBar { IsIndeterminate = true });
+                DesktopPageChrome.SetContent(exitWindow, content, 385, 178);
+                exitWindow.Activate();
+            }
+            catch (Exception error)
+            {
+                WindowsDependencySetup.Log(Path.Combine(GatewayRuntime.LogsDirectory, "docker-lifecycle.log"), error.Message);
+            }
+        }
         try
         {
-            if (AppWindow.IsVisible)
-                ShowStatus("正在退出", stopDockerDesktop ? "正在停止 SnowLuma 和 Docker Desktop…" : "正在停止 SnowLuma 容器…",
-                    InfoBarSeverity.Informational);
-            await runtime.ShutdownAsync(stopDockerDesktop);
+            await runtime.ShutdownAsync(stopDockerDesktop, stage =>
+            {
+                if (progressText is not null) progressText.Text = stage;
+            });
         }
         catch (Exception error)
         {

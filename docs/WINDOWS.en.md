@@ -4,7 +4,7 @@
 
 The Windows desktop app uses native WinUI 3 controls. Conversations use the original three-column arrangement with the list, chat, and inspector. Narrow windows switch between these panes. The conversation retry appears above the composer when a subscription fails. Individual subscriptions have their own retry action. The LAN panel remains available through a phone browser.
 
-The Agent Dispatch switch in the title bar controls dispatch globally. Allow Replies applies to the current conversation. Model lists sync automatically after WorkBuddy sign-in and refresh periodically while the gateway is running.
+The Agent Dispatch switch in the title bar controls dispatch globally. Allow Replies applies to the current conversation. Use the delete icon on the right of a conversation row to remove that conversation. Model lists sync automatically after WorkBuddy sign-in and refresh periodically while the gateway is running.
 
 ## Launch
 
@@ -23,6 +23,10 @@ The Agent Dispatch switch in the title bar controls dispatch globally. Allow Rep
 1. Create an app-specific password under Sign-In and Security in your Apple Account. Apple requires two-factor authentication. [Apple instructions](https://support.apple.com/en-us/102654)
 2. Under Settings → Smart Home and Permissions → iCloud Calendar, enter your Apple ID and app-specific password, then select Connect and Save. Windows DPAPI protects the credentials in the current user’s directory.
 3. In the target conversation’s inspector, enable and save iCloud Calendar automation. Authorized conversations can query calendar events and add them to Learning (学习), Clubs (社团), or Events (活动). The Windows iCloud integration covers calendar events.
+
+## Sign in to Home Assistant
+
+Open Settings → Smart home and permissions and enter the Home Assistant base address, username, and password. If your account uses two-step verification, enter the code when prompted. The gateway encrypts and saves a dedicated access credential. The password is used for sign-in only. Conversation permissions and speaker controls become available when the corresponding service is reachable.
 
 ## Uninstall
 

@@ -154,15 +154,11 @@ public sealed partial class MainWindow
                             }
                         }
                         else { await RefreshWorkspaceAsync(); continue; }
-                        ServiceButton.Label = "实时连接";
                         QueueRender();
                     }
                 }
                 catch (OperationCanceledException) when (subscription.IsCancellationRequested) { break; }
-                catch (Exception)
-                {
-                    if (!subscription.IsCancellationRequested) ServiceButton.Label = "正在重连";
-                }
+                catch (Exception) { /* The stream reconnects below. */ }
                 await Task.Delay(TimeSpan.FromSeconds(2), subscription.Token);
             }
         }

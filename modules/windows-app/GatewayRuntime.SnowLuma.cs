@@ -62,13 +62,18 @@ internal sealed partial class GatewayRuntime
         }
     }
 
-    public async Task ShutdownAsync(bool stopDockerDesktop = false)
+    public async Task ShutdownAsync(bool stopDockerDesktop = false, Action<string>? progress = null)
     {
         shutdown.Cancel();
+        progress?.Invoke("正在停止 SnowLuma 容器…");
         try { await Task.WhenAll(StopAsync(), StopOwnedSnowLumaAsync()); }
         finally
         {
-            if (stopDockerDesktop) await DockerDesktopSetup.StopAsync();
+            if (stopDockerDesktop)
+            {
+                progress?.Invoke("正在关闭 Docker Desktop…");
+                await DockerDesktopSetup.StopAsync();
+            }
         }
     }
 

@@ -174,6 +174,8 @@ public sealed partial class MainWindow
         var permission = Picker("执行权限（独立设置）", AiOptions(ai, "permissionModeOptions", kind: target.Kind), config.Text("permissionMode", "workspaceWrite"));
         var calendar = SettingToggle("iCloud 日历自动化权限", config.On("calendarRemindersEnabled"));
         var ha = Picker("智能家居与小爱发言权限", AiOptions(ai, "homeAssistantPermissionOptions", kind: target.Kind), config.Text("homeAssistantPermission", "owner"));
+        var calendarNote = Muted("iCloud 日历不可用。请到「设置 → 智能家居与权限」连接。");
+        var haNote = Muted("Home Assistant 不可用。请到「设置 → 智能家居与权限」登录。");
         var essence = SettingToggle("允许设置精华消息", config.On("groupEssenceEnabled"));
         var mute = SettingToggle("允许管理群禁言", config.On("groupMuteEnabled"));
         var botRole = FirstText(target.Data.Text("botRole"), target.Data.Text("botGroupRole"));
@@ -203,7 +205,7 @@ public sealed partial class MainWindow
             Explain();
         });
         model.IsEnabled = effort.IsEnabled = context.IsEnabled = !target.Linked;
-        foreach (var control in new UIElement[] { model, catalogNote, effort, context, permission, calendar, ha }) stack.Children.Add(control);
+        foreach (var control in new UIElement[] { model, catalogNote, effort, context, permission, calendar, calendarNote, ha, haNote }) stack.Children.Add(control);
         if (target.Linked) stack.Children.Add(Muted("模型、思考强度与压缩阈值跟随目标群聊。"));
         if (target.Kind == "group")
         {
@@ -214,8 +216,11 @@ public sealed partial class MainWindow
             stack.Children.Add(mute);
         }
         stack.Children.Add(Heading("小爱定时播报"));
-        stack.Children.Add(Muted("按北京时间在所选星期播报。"));
+        var greetingNote = Muted("");
+        stack.Children.Add(greetingNote);
         var greetingList = new StackPanel { Spacing = 8 };
+        var greetingForm = new StackPanel { Spacing = 8 };
+        var greetingControls = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch, Content = greetingForm };
         var greetings = new List<GreetingDraft>();
         void AddGreeting(JsonNode? plan)
         {
@@ -233,8 +238,22 @@ public sealed partial class MainWindow
             greetingList.Children.Add(card);
         }
         foreach (var plan in config.Get("speakerGreetings").Items()) AddGreeting(plan);
-        stack.Children.Add(greetingList);
-        stack.Children.Add(Button("添加播报", () => { AddGreeting(null); return Task.CompletedTask; }));
+        greetingForm.Children.Add(greetingList);
+        greetingForm.Children.Add(Button("添加播报", () => { AddGreeting(null); return Task.CompletedTask; }));
+        stack.Children.Add(greetingControls);
+        void UpdateAvailability()
+        {
+            calendar.IsEnabled = calendarAvailable;
+            calendarNote.Visibility = calendarAvailable ? Visibility.Collapsed : Visibility.Visible;
+            ha.IsEnabled = homeAssistantAvailable;
+            haNote.Visibility = homeAssistantAvailable ? Visibility.Collapsed : Visibility.Visible;
+            greetingControls.IsEnabled = homeAssistantAvailable && speakerAvailable;
+            greetingNote.Text = greetingControls.IsEnabled ? "按北京时间在所选星期播报。"
+                : homeAssistantAvailable ? "暂无可用的小爱播报设备。" : "连接 Home Assistant 后可用。";
+        }
+        stack.Loaded += (_, _) => { IntegrationAvailabilityChanged += UpdateAvailability; UpdateAvailability(); };
+        stack.Unloaded += (_, _) => IntegrationAvailabilityChanged -= UpdateAvailability;
+        UpdateAvailability();
         Explain();
         stack.Children.Add(description);
         var status = Muted("保存后从下一轮起生效。");
@@ -242,19 +261,19 @@ public sealed partial class MainWindow
         configSave = ActionButton("保存会话参数", status, async () =>
         {
             if (CurrentTarget?.Busy != false) return "请等待当前任务结束。";
-            if (greetings.Any(x => !System.Text.RegularExpressions.Regex.IsMatch(x.Time.Text, "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$") || x.Days.All(d => d.IsChecked != true)))
+            if (greetingControls.IsEnabled && greetings.Any(x => !System.Text.RegularExpressions.Regex.IsMatch(x.Time.Text, "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$") || x.Days.All(d => d.IsChecked != true)))
                 return "每条播报须填写 HH:mm，并至少选择一天。";
-            string mode = Selected(permission), haMode = Selected(ha);
+            string mode = Selected(permission), haMode = ha.IsEnabled ? Selected(ha) : config.Text("homeAssistantPermission", "owner");
             if (target.Kind == "group" && mode == "dangerFullAccess" && config.Text("permissionMode") != mode
                 && !await ConfirmAsync("开启完全访问？", "本群成员可请求机器人操作本机及发送文件。")) return "";
             if (target.Kind == "group" && haMode == "group" && config.Text("homeAssistantPermission") != haMode
                 && !await ConfirmAsync("开启全群家居权限？", "本群成员可请求控制已开放的设备，并让小爱音箱播报。")) return "";
             var body = new Dictionary<string, object?>
             {
-                ["permissionMode"] = mode, ["calendarRemindersEnabled"] = calendar.IsOn,
-                ["homeAssistantPermission"] = haMode,
-                ["speakerGreetings"] = greetings.Select(x => x.Value()).ToArray()
+                ["permissionMode"] = mode, ["calendarRemindersEnabled"] = calendar.IsEnabled ? calendar.IsOn : config.On("calendarRemindersEnabled"),
+                ["homeAssistantPermission"] = haMode
             };
+            if (greetingControls.IsEnabled) body["speakerGreetings"] = greetings.Select(x => x.Value()).ToArray();
             if (!target.Linked)
             {
                 body["model"] = Selected(model);
@@ -395,7 +414,6 @@ public sealed partial class MainWindow
         }));
         stack.Children.Add(TargetButton("重试待处理消息", () => RetryTargetAsync(target), !target.Busy));
         stack.Children.Add(TargetButton("新建会话（清空工作区与记录）", () => ResetTargetAsync(target), !target.Busy && !target.Linked));
-        stack.Children.Add(TargetButton("删除网关会话并清理记录", () => DeleteTargetAsync(target), !target.Busy && !target.Linked));
         if (target.Linked) stack.Children.Add(Muted("请先在参数页解除共享上下文关联。"));
         return stack;
     }

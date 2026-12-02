@@ -359,15 +359,22 @@ for (const [id, groupId] of Object.entries(sharedContexts.state.privateGroups)) 
   if (!allowedGroups.includes(groupId) || !privateStore.listGroups().some((item) => item.groupId === id)
     || targetAllowlist.isRemoved("private", id)) throw new Error("共享上下文指向未启用的群或私聊，请先修正 context-links.json");
 }
-const homeAssistant = new HomeAssistantClient({
+let activeHomeAssistant = new HomeAssistantClient({
   enabled: process.env.WORKBUDDY_QQ_HA_ENABLED === "1",
   baseUrl: process.env.WORKBUDDY_QQ_HA_BASE_URL || "",
   token: process.env.WORKBUDDY_QQ_HA_TOKEN || "",
   greetingSpeaker: process.env.WORKBUDDY_QQ_HA_GREETING_SPEAKER
     ?? uniqueStrings(String(process.env.WORKBUDDY_QQ_HA_ALLOWED_SPEAKERS || "").split(","))[0] ?? ""
 });
-const speakerGreetingsAvailable = homeAssistant.configured;
-const speakerWeatherLocation = parseSpeakerWeatherLocation(process.env.WORKBUDDY_QQ_SPEAKER_WEATHER_LOCATION);
+const homeAssistant = {
+  get configured() { return activeHomeAssistant.configured; },
+  readiness: (...args) => activeHomeAssistant.readiness(...args),
+  read: (...args) => activeHomeAssistant.read(...args),
+  control: (...args) => activeHomeAssistant.control(...args),
+  speak: (...args) => activeHomeAssistant.speak(...args),
+  resolveGreetingSpeaker: (...args) => activeHomeAssistant.resolveGreetingSpeaker(...args)
+};
+let speakerWeatherLocation = parseSpeakerWeatherLocation(process.env.WORKBUDDY_QQ_SPEAKER_WEATHER_LOCATION);
 const worker = new GroupWorker({
   store, agent, oneBot, mediaManager, fileManager, stickerManager, stickerLabeler, triggerManager, subscriptionStore, automationClient, persona: personaStore,
   homeAssistant,
@@ -571,14 +578,35 @@ async function handleApi(req, res, url) {
     sendJson(res, 401, { error: "Unauthorized" });
     return;
   }
-  if (isWindows && req.method === "POST" && url.pathname === "/api/desktop/icloud") {
+  if (isWindows && (
+    (req.method === "POST" && ["/api/desktop/icloud", "/api/desktop/home-assistant"].includes(url.pathname))
+    || (req.method === "GET" && url.pathname === "/api/desktop/integrations")
+  )) {
     if (!apiToken || req.headers.authorization !== `Bearer ${apiToken}`
       || !["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress)
-      || req.headers.origin) return sendJson(res, 403, { error: "仅允许 Windows 桌面应用管理 iCloud 账号" });
-    const body = parseJson(rawBody);
+      || req.headers.origin) return sendJson(res, 403, { error: "仅允许 Windows 桌面应用管理连接" });
     try {
-      const result = await automationClient.configure(body);
-      return sendJson(res, 200, result);
+      if (url.pathname === "/api/desktop/integrations") {
+        const [calendar, ha] = await Promise.all([
+          automationClient.appleId && automationClient.password
+            ? automationClient.listCalendars().then(() => true, () => false) : false,
+          homeAssistant.readiness()
+        ]);
+        return sendJson(res, 200, { calendar, homeAssistant: ha });
+      }
+      const body = parseJson(rawBody);
+      if (url.pathname === "/api/desktop/icloud") return sendJson(res, 200, await automationClient.configure(body));
+      const candidate = body.disconnect === true ? new HomeAssistantClient() : new HomeAssistantClient({
+        enabled: true, baseUrl: body.baseUrl, token: body.token, greetingSpeaker: body.speaker
+      });
+      const status = await candidate.readiness();
+      if (body.disconnect !== true && !status.ready) return sendJson(res, 400, { error: status.reason });
+      const weather = parseSpeakerWeatherLocation(body.weather);
+      activeHomeAssistant = candidate;
+      speakerWeatherLocation = weather;
+      speakerGreetings.weatherLocation = weather;
+      broadcast({ type: "desktop-integrations", state: publicState() });
+      return sendJson(res, 200, status);
     } catch (error) {
       return sendJson(res, 400, { error: error.message });
     }
@@ -1668,7 +1696,7 @@ function publicState() {
       contextTokenOptions,
       permissionModeOptions,
       homeAssistantPermissionOptions,
-      speakerGreetingsAvailable,
+      speakerGreetingsAvailable: homeAssistant.configured,
       speakerWeatherCity: speakerWeatherLocation?.name || null
     },
     channels: { qq: true },
@@ -1974,7 +2002,7 @@ function validateAgentConfig(value, { targetType = "group", currentConfig = null
   if (enablingGreeting && homeAssistantPermission === "disabled") {
     throw new HttpError(400, "请先开启当前会话的智能家居与小爱发言权限");
   }
-  if (enablingGreeting && !speakerGreetingsAvailable) {
+  if (enablingGreeting && !homeAssistant.configured) {
     throw new HttpError(400, "请先连接 Home Assistant，再开启定时播报");
   }
   return {

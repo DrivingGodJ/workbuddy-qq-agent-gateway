@@ -1,7 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
-using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.UI;
@@ -167,7 +166,13 @@ public sealed partial class MainWindow
             address.Children.Clear();
             foreach (var item in info.GetProperty("urls").EnumerateArray())
             {
-                if (!Uri.TryCreate(item.GetString(), UriKind.Absolute, out var uri)) continue;
+                var url = item.ValueKind switch
+                {
+                    JsonValueKind.String => item.GetString(),
+                    JsonValueKind.Object when item.TryGetProperty("url", out var value) && value.ValueKind == JsonValueKind.String => value.GetString(),
+                    _ => null
+                };
+                if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https")) continue;
                 address.Children.Add(Row(Button(uri.AbsoluteUri, () => { OpenExternal(uri); return Task.CompletedTask; }),
                     Button("复制", () => { Copy(uri.AbsoluteUri); return Task.CompletedTask; })));
             }
@@ -217,38 +222,88 @@ public sealed partial class MainWindow
         AddCalendarSettings(page);
         page.Children.Add(Heading("Home Assistant 与小爱音箱"));
         var ha = Field("Home Assistant 地址", settings.HomeAssistantUrl, "http://192.168.x.x:8123");
-        var key = new PasswordBox { Header = "长期访问令牌", PlaceholderText = "留空保留已保存的令牌" };
+        var username = Field("Home Assistant 账号", settings.HomeAssistantUsername);
+        var password = new PasswordBox { Header = "Home Assistant 密码" };
+        var code = new PasswordBox { Header = "二步验证码", Visibility = Visibility.Collapsed };
         var speaker = Field("小爱音箱实体", settings.HomeAssistantSpeaker, "media_player.xiaoai");
         var weather = Field("问候天气地点", settings.SpeakerLocation);
-        var state = Body("");
-        foreach (var control in new Control[] { ha, key, speaker, weather }) page.Children.Add(control);
-        page.Children.Add(Row(ActionButton("测试连接并保存", state, async () =>
+        var state = Body(homeAssistantAvailable ? "已连接 Home Assistant。" : "尚未连接或正在检查。");
+        string? mfaFlow = null;
+        bool applying = false;
+        Button? disconnect = null;
+        foreach (var control in new Control[] { ha, username, password, code, speaker, weather }) page.Children.Add(control);
+        void ResetMfa()
         {
-            if (!Uri.TryCreate(ha.Text.Trim(), UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https")
-                || uri.UserInfo.Length > 0 || uri.Fragment.Length > 0 || uri.Query.Length > 0)
-                throw new ArgumentException("请输入有效的 Home Assistant 地址。");
-            var token = key.Password.Trim();
-            if (token.Length == 0) token = settings.HomeAssistantToken;
-            if (token.Length == 0) throw new ArgumentException("请输入长期访问令牌。");
-            using var client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(10) };
-            using var probe = new HttpRequestMessage(HttpMethod.Get, ha.Text.Trim().TrimEnd('/') + "/api/");
-            probe.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-            using var response = await client.SendAsync(probe);
-            response.EnsureSuccessStatusCode();
-            settings.HomeAssistantUrl = ha.Text.Trim().TrimEnd('/');
-            settings.HomeAssistantToken = token;
-            settings.HomeAssistantSpeaker = speaker.Text.Trim();
-            settings.SpeakerLocation = weather.Text.Trim();
-            settings.Save();
-            key.Password = "";
-            return "已保存。重新启动网关后生效。";
-        }), ActionButton("断开", state, () =>
+            mfaFlow = null;
+            ha.IsEnabled = username.IsEnabled = password.IsEnabled = true;
+            code.Visibility = Visibility.Collapsed;
+            password.Password = code.Password = "";
+            if (disconnect is not null) disconnect.Content = "断开";
+        }
+        var connect = ActionButton("登录并保存", state, async () =>
         {
-            settings.HomeAssistantToken = "";
-            settings.Save();
-            key.Password = "";
-            return Task.FromResult("已移除令牌。重新启动网关后生效。");
-        })));
+            if (applying) return "正在连接 Home Assistant。";
+            if (!runtime.Running) throw new InvalidOperationException("请先启动网关。");
+            applying = true;
+            try
+            {
+                var uri = HomeAssistantLogin.BaseUri(ha.Text);
+                var baseUrl = uri.AbsoluteUri.TrimEnd('/');
+                var account = username.Text.Trim();
+                var retained = mfaFlow is null && password.Password.Length == 0 && baseUrl == settings.HomeAssistantUrl
+                    && account == settings.HomeAssistantUsername && settings.HomeAssistantToken.Length != 0;
+                var login = retained ? new HomeAssistantLoginResult(settings.HomeAssistantToken, null)
+                    : mfaFlow is not null ? await HomeAssistantLogin.VerifyAsync(uri, mfaFlow, code.Password.Trim())
+                    : await HomeAssistantLogin.SignInAsync(uri, account, password.Password);
+                mfaFlow = login.MfaFlow;
+                ha.IsEnabled = username.IsEnabled = password.IsEnabled = mfaFlow is null;
+                code.Visibility = mfaFlow is null ? Visibility.Collapsed : Visibility.Visible;
+                if (mfaFlow is not null)
+                {
+                    password.Password = "";
+                    if (disconnect is not null) disconnect.Content = "取消二步验证";
+                    return "请输入二步验证码，再点「登录并保存」。";
+                }
+
+                var token = login.Token ?? throw new IOException("Home Assistant 未返回登录凭证。");
+                var speakerId = speaker.Text.Trim();
+                var location = weather.Text.Trim();
+                var status = await runtime.ApiAsync("/api/desktop/home-assistant", new { baseUrl, token, speaker = speakerId, weather = location });
+                settings.HomeAssistantUrl = baseUrl;
+                settings.HomeAssistantUsername = account;
+                settings.HomeAssistantToken = token;
+                settings.HomeAssistantSpeaker = speakerId;
+                settings.SpeakerLocation = location;
+                settings.Save();
+                ResetMfa();
+                integrationRevision++;
+                SetIntegrationAvailability(calendarAvailable, IsTrue(status, "ready"), IsTrue(status, "speakerReady"));
+                return "已连接 Home Assistant。";
+            }
+            finally { applying = false; }
+        });
+        disconnect = ActionButton("断开", state, async () =>
+        {
+            if (applying) return "正在连接 Home Assistant。";
+            applying = true;
+            try
+            {
+                if (mfaFlow is not null)
+                {
+                    ResetMfa();
+                    return "已取消本次二步验证。";
+                }
+                if (runtime.Running) await runtime.ApiAsync("/api/desktop/home-assistant", new { disconnect = true });
+                settings.HomeAssistantToken = "";
+                settings.Save();
+                ResetMfa();
+                integrationRevision++;
+                SetIntegrationAvailability(calendarAvailable, false, false);
+                return "已断开 Home Assistant。";
+            }
+            finally { applying = false; }
+        });
+        page.Children.Add(Row(connect, disconnect));
         page.Children.Add(state);
         return page;
     }
@@ -273,6 +328,7 @@ public sealed partial class MainWindow
                 settings.AppleId = id;
                 settings.ApplePassword = secret;
                 settings.Save();
+                CalendarAvailabilityChanged(true);
                 password.Password = "";
                 var names = response.GetProperty("calendars").EnumerateArray().Select(x => x.GetString());
                 var calendars = string.Join("、", names);
@@ -283,6 +339,7 @@ public sealed partial class MainWindow
                 if (runtime.Running) await runtime.ApiAsync("/api/desktop/icloud", new { disconnect = true });
                 settings.AppleId = settings.ApplePassword = "";
                 settings.Save();
+                CalendarAvailabilityChanged(false);
                 appleId.Text = password.Password = "";
                 return "已断开 iCloud 日历。";
             }),

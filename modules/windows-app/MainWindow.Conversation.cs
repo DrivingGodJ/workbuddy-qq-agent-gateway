@@ -114,7 +114,25 @@ public sealed partial class MainWindow
                     button.BorderBrush = WindowPalette.SelectedStroke.Brush;
                 }
                 if (TargetStatus(target) == "异常") title.Foreground = WindowPalette.Danger.Brush;
-                navigation.Children.Add(button);
+                if (target.Source)
+                {
+                    navigation.Children.Add(button);
+                    continue;
+                }
+                var row = new Grid { ColumnSpacing = 5 };
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                var remove = TargetButton("删除会话", () => DeleteTargetAsync(target), !target.Busy && !target.Linked);
+                remove.Content = new FontIcon { Glyph = "\uE74D", FontSize = 15 };
+                remove.MinWidth = 36;
+                remove.VerticalAlignment = VerticalAlignment.Center;
+                AutomationProperties.SetName(remove, "删除会话 " + target.Name);
+                ToolTipService.SetToolTip(remove, target.Linked ? "先解除共享上下文关联" :
+                    target.Busy ? "请等待本轮结束" : "删除会话");
+                Grid.SetColumn(remove, 1);
+                row.Children.Add(button);
+                row.Children.Add(remove);
+                navigation.Children.Add(row);
             }
         }
     }
@@ -165,8 +183,6 @@ public sealed partial class MainWindow
                 replySetting.Children.Add(replyLabel);
                 replySetting.Children.Add(reply);
                 headerActions.Children.Add(replySetting);
-                headerActions.Children.Add(TargetButton("新建会话", () => ResetTargetAsync(target), !target.Busy && !target.Linked));
-                headerActions.Children.Add(TargetButton("删除会话", () => DeleteTargetAsync(target), !target.Busy && !target.Linked));
                 headerActions.Children.Add(TargetButton("立即终止", async () => await RunWorkspaceActionAsync("/api/qq/agent/cancel",
                     new { targetType = target.Kind, targetId = target.Id }), target.Busy));
             }

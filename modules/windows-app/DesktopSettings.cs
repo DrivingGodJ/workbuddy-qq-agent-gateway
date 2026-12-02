@@ -14,6 +14,7 @@ internal sealed class DesktopSettings
     public string AppleId { get; set; } = "";
     public string ApplePassword { get; set; } = "";
     public string HomeAssistantUrl { get; set; } = "";
+    public string HomeAssistantUsername { get; set; } = "";
     public string HomeAssistantToken { get; set; } = "";
     public string HomeAssistantSpeaker { get; set; } = "";
     public string SpeakerLocation { get; set; } = "";
