@@ -25,8 +25,15 @@ public partial class App : Application
         }
         if (arguments.FirstOrDefault() is InstallerIntegration.ApplyOptions or InstallerIntegration.StopForMaintenance)
         {
-            await RunInstallerCommandAsync(arguments);
-            Exit();
+            try
+            {
+                await RunInstallerCommandAsync(arguments);
+            }
+            finally
+            {
+                Exit();
+                Environment.Exit(Environment.ExitCode);
+            }
             return;
         }
 
@@ -34,6 +41,7 @@ public partial class App : Application
         {
             Environment.ExitCode = 2;
             Exit();
+            Environment.Exit(Environment.ExitCode);
             return;
         }
         singleInstance = new Mutex(false, InstanceName, out bool first);
@@ -46,19 +54,30 @@ public partial class App : Application
                 SetForegroundWindow(existing);
             }
             Exit();
+            Environment.Exit(0);
             return;
         }
         var main = new MainWindow();
         window = main;
         maintenanceEvent = InstallerIntegration.CreateStopEvent();
         maintenanceWait = ThreadPool.RegisterWaitForSingleObject(maintenanceEvent, (_, _) =>
-            main.DispatcherQueue.TryEnqueue(main.ExitForMaintenance), null, Timeout.Infinite, executeOnlyOnce: true);
+        {
+            if (!main.DispatcherQueue.TryEnqueue(main.ExitForMaintenance))
+                Environment.Exit(0);
+        }, null, Timeout.Infinite, executeOnlyOnce: true);
         main.Closed += (_, _) =>
         {
             maintenanceWait?.Unregister(null);
             maintenanceEvent?.Dispose();
+            ReleaseSingleInstance();
         };
         main.Activate();
+    }
+
+    internal void ReleaseSingleInstance()
+    {
+        singleInstance?.Dispose();
+        singleInstance = null;
     }
 
     private static async Task RunInstallerCommandAsync(string[] arguments)

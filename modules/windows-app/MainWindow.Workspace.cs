@@ -37,34 +37,131 @@ public sealed partial class MainWindow
     private Grid conversationLayout = null!, sidebar = null!, center = null!, inspector = null!;
     private StackPanel navigation = null!, messages = null!;
     private FlowPanel headerActions = null!, inspectorTabs = null!;
+    private StackPanel headerTitleRow = null!, activityRow = null!, centerHeaderContent = null!;
+    private ProgressRing activitySpinner = null!;
+    private FontIcon activityWarningIcon = null!;
+    private Border contextLinkPill = null!, conversationErrorBanner = null!;
+    private TextBlock contextLinkPillText = null!, conversationErrorText = null!;
+    private Button conversationRetryButton = null!;
     private ScrollViewer messageScroll = null!;
     private TextBlock centerTitle = null!, centerSubtitle = null!, activity = null!, services = null!, inspectorTitle = null!;
     private TextBox search = null!, composer = null!;
-    private InfoBar conversationError = null!;
     private Button send = null!, jumpLatest = null!, showSidebar = null!;
     private ContentControl inspectorPanel = null!;
     private ContentControl inspectorFooter = null!;
     private string currentWorkspaceSection = "";
+    private bool syncingComposer;
 
     private sealed record Target(string Kind, string Id, JsonNode Data)
     {
         public string Key => Kind + ":" + Id;
-        public string Name => Kind == "private" ? Data.Text("displayName", Id) : Data.Text("groupName", Id);
+        public string Name => Kind switch
+        {
+            "private" => FirstText(Data.Text("displayName"), Data.Text("groupName"), "QQ " + Id),
+            _ => FirstText(Data.Text("groupName"), "群 " + Id)
+        };
         public string Route => "/api/qq/" + (Kind == "private" ? "private" : "groups") + "/" + Uri.EscapeDataString(Id);
         public bool Source => Kind == "source";
-        public bool Busy => Data.On("busy") || Data.Get("activeReply").On("running") || Data.Get("qzoneActivity") is not null
+        public bool IsRunning => Data.On("busy") || Data.Get("activeReply").On("running");
+        public bool Busy => Data.On("busy")
+            || Data.Get("activeReply").On("running")
+            || Data.Get("qzoneActivity") is not null
+            || Data.Get("contextQueue").Get("active") is not null
+            || Data.Get("contextQueue").Get("queued").Items().Any()
             || Data.Get("speakerGreetingActivity").Text("stage") is "queued" or "generating" or "speaking";
         public bool Linked => Data.Get("contextLink") is JsonObject;
+
+        public JsonNode[] FailedSubscriptions => Data.Get("subscriptions").Items()
+            .Where(x => x.On("enabled", true) && !string.IsNullOrWhiteSpace(x.Get("state").Text("lastError")))
+            .ToArray();
+
+        public bool HasSubscriptionErrors => FailedSubscriptions.Length > 0;
+
+        public string? RawConversationError
+        {
+            get
+            {
+                foreach (var candidate in new[]
+                {
+                    Data.Text("lastError"),
+                    Data.Text("resumeError"),
+                    Data.Get("activeReply").Text("error")
+                })
+                {
+                    var trimmed = candidate.Trim();
+                    if (trimmed.Length > 0) return trimmed;
+                }
+                return null;
+            }
+        }
+
+        public string? DeduplicatedConversationError
+        {
+            get
+            {
+                var candidate = RawConversationError;
+                if (candidate is null) return null;
+                bool duplicateInSubscription = FailedSubscriptions.Any(sub =>
+                    sub.Get("state").Text("lastError").Trim() == candidate);
+                return duplicateInSubscription ? null : candidate;
+            }
+        }
+
+        public bool HasAnyConversationError =>
+            HasSubscriptionErrors || RawConversationError is not null || Data.Get("failedDelivery") is not null;
+
+        public string? PrimaryErrorSummary
+        {
+            get
+            {
+                var failed = FailedSubscriptions;
+                if (failed.Length == 1)
+                {
+                    var sub = failed[0];
+                    var err = sub.Get("state").Text("lastError").Trim();
+                    if (err.Length > 0)
+                        return $"消息订阅报错（来源群：{SubscriptionSourceName(sub)}）：{err}";
+                }
+                if (failed.Length > 1)
+                {
+                    var names = string.Join("、", failed.Take(2).Select(SubscriptionSourceName));
+                    var suffix = failed.Length > 2 ? " 等" : "";
+                    return $"{failed.Length} 个消息订阅执行失败（{names}{suffix}）";
+                }
+                if (DeduplicatedConversationError is { } extra)
+                    return extra;
+                if (Data.Get("failedDelivery") is not null)
+                    return "消息发送未完成，点击立即重试以补发";
+                return null;
+            }
+        }
+
+        internal static string SubscriptionSourceName(JsonNode sub)
+        {
+            var name = sub.Text("sourceGroupName").Trim();
+            return name.Length > 0 ? name : "群 " + sub.Text("sourceGroupId");
+        }
     }
 
     private IEnumerable<Target> Targets()
     {
         foreach (var (key, type) in new[] { ("groups", "group"), ("privateChats", "private"), ("sourceGroups", "source") })
+        {
+            var list = new List<Target>();
             foreach (var data in gatewayState.Get("qq").Get(key).Items())
             {
-                string id = data.Text("targetId", data.Text(type == "private" ? "userId" : "groupId"));
-                if (id.Length > 0) yield return new Target(type, id, data);
+                string id = FirstText(data.Text("targetId"), data.Text(type == "private" ? "userId" : "groupId"));
+                if (id.Length > 0) list.Add(new Target(type, id, data));
             }
+            list.Sort((lhs, rhs) =>
+            {
+                var lTime = lhs.Data.Text("lastActivityAt");
+                var rTime = rhs.Data.Text("lastActivityAt");
+                int byTime = string.Compare(rTime, lTime, StringComparison.Ordinal);
+                return byTime != 0 ? byTime : string.Compare(lhs.Name, rhs.Name, StringComparison.Ordinal);
+            });
+            foreach (var item in list) yield return item;
+        }
     }
 
     private Target? CurrentTarget => Targets().FirstOrDefault(x => x.Key == selectedTarget);
@@ -134,6 +231,10 @@ public sealed partial class MainWindow
         _ = WatchEventsAsync(subscription);
     }
 
+    private bool conversationThemeHooked;
+    private Grid composerBar = null!;
+    private Border headerDivider = null!, composerDivider = null!;
+
     private async Task WatchEventsAsync(CancellationTokenSource subscription)
     {
         try
@@ -144,18 +245,56 @@ public sealed partial class MainWindow
                 {
                     await foreach (var frame in runtime.EventsAsync(subscription.Token))
                     {
-                        if (frame.Get("state") is JsonObject state) gatewayState = (JsonObject)state.DeepClone();
+                        if (subscription.IsCancellationRequested) break;
+                        if (frame.Get("state") is JsonObject state)
+                        {
+                            var cloned = (JsonObject)state.DeepClone();
+                            RunOnUiThread(() =>
+                            {
+                                gatewayState = cloned;
+                                QueueRender();
+                            });
+                        }
                         else if (frame.Text("type") == "target-update")
                         {
-                            foreach (var entry in frame.Get("targets") as JsonObject ?? new())
+                            var targetsNode = frame.Get("targets") as JsonObject;
+                            if (targetsNode is null) continue;
+                            var clonedTargets = (JsonObject)targetsNode.DeepClone();
+                            var activeTargets = frame.Get("activeTargets")?.DeepClone();
+                            var activeGroups = frame.Get("activeGroups")?.DeepClone();
+                            RunOnUiThread(() =>
                             {
-                                var key = entry.Key.Split(':', 2);
-                                if (key.Length == 2 && gatewayState.Get("qq").Get(key[0] == "private" ? "privateChats" : "groups") is JsonObject groups
-                                    && groups.ContainsKey(key[1])) groups[key[1]] = entry.Value?.DeepClone();
-                            }
+                                if (gatewayState is null) return;
+                                if (gatewayState["qq"] is not JsonObject qq)
+                                {
+                                    qq = new JsonObject();
+                                    gatewayState["qq"] = qq;
+                                }
+                                if (qq["groups"] is not JsonObject groups)
+                                {
+                                    groups = new JsonObject();
+                                    qq["groups"] = groups;
+                                }
+                                if (qq["privateChats"] is not JsonObject privates)
+                                {
+                                    privates = new JsonObject();
+                                    qq["privateChats"] = privates;
+                                }
+                                foreach (var entry in clonedTargets)
+                                {
+                                    var parts = entry.Key.Split(':', 2);
+                                    if (parts.Length != 2) continue;
+                                    var targetId = entry.Value?.Text("targetId");
+                                    if (string.IsNullOrEmpty(targetId)) targetId = parts[1];
+                                    var dest = parts[0] == "private" ? privates : groups;
+                                    dest[targetId] = entry.Value?.DeepClone();
+                                }
+                                if (activeTargets is not null) qq["activeTargets"] = activeTargets;
+                                if (activeGroups is not null) qq["activeGroups"] = activeGroups;
+                                QueueRender();
+                            });
                         }
-                        else { await RefreshWorkspaceAsync(); continue; }
-                        QueueRender();
+                        // Heartbeats and frames without state/target-update do not trigger full /api/state polls.
                     }
                 }
                 catch (OperationCanceledException) when (subscription.IsCancellationRequested) { break; }
@@ -169,6 +308,12 @@ public sealed partial class MainWindow
             if (ReferenceEquals(liveEvents, subscription)) liveEvents = null;
             subscription.Dispose();
         }
+    }
+
+    private void RunOnUiThread(Action action)
+    {
+        if (DispatcherQueue.HasThreadAccess) action();
+        else DispatcherQueue.TryEnqueue(() => action());
     }
 
     private async Task RefreshWorkspaceAsync(bool force = false)
@@ -236,7 +381,7 @@ public sealed partial class MainWindow
         search = Field("", "", "搜索名称或 QQ 号");
         search.TextChanged += (_, _) => RenderNavigation(Targets().ToArray());
         At(panel, search, 1);
-        navigation = new StackPanel { Spacing = 8 };
+        navigation = new StackPanel { Spacing = 4 };
         At(panel, Scroll(navigation), 2);
         services = Muted("Hub · 检查中");
         At(panel, services, 3);
@@ -247,18 +392,115 @@ public sealed partial class MainWindow
 
     private Grid BuildConversation()
     {
+        if (!conversationThemeHooked)
+        {
+            conversationThemeHooked = true;
+            ConversationPalette.Apply(Root.ActualTheme == ElementTheme.Dark);
+            Root.ActualThemeChanged += (_, _) => ConversationPalette.Apply(Root.ActualTheme == ElementTheme.Dark);
+        }
+
         var panel = Rows("auto", "*", "auto", "auto");
-        var content = new StackPanel { Spacing = 5, Padding = new Thickness(14, 11, 14, 11) };
+        var headerShell = new StackPanel { Spacing = 0 };
+        var headerGrid = new Grid { ColumnSpacing = 12, Padding = new Thickness(16, 10, 16, 10) };
+        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var leftHeader = new StackPanel { Spacing = 4, VerticalAlignment = VerticalAlignment.Center };
         showSidebar = Button("‹ 会话列表", () => { pane = "list"; ApplyPane(); return Task.CompletedTask; });
         showSidebar.Visibility = Visibility.Collapsed;
-        centerSubtitle = Muted("QQ AGENT");
-        centerTitle = Heading("选择一个会话");
-        centerTitle.FontSize = 21;
-        activity = Muted("等待消息");
+        leftHeader.Children.Add(showSidebar);
+
+        centerHeaderContent = new StackPanel { Spacing = 3 };
+        headerTitleRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        centerTitle = new TextBlock
+        {
+            Text = "选择一个会话",
+            FontSize = 19,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        centerSubtitle = new TextBlock
+        {
+            Text = "QQ AGENT",
+            FontSize = 12,
+            Foreground = WindowPalette.Muted.Brush,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        contextLinkPillText = new TextBlock
+        {
+            FontSize = 11,
+            FontWeight = Microsoft.UI.Text.FontWeights.Medium,
+            Foreground = ConversationPalette.BlueText.Brush
+        };
+        var linkPillStack = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4 };
+        linkPillStack.Children.Add(new FontIcon
+        {
+            Glyph = "\uE71B",
+            FontSize = 11,
+            Foreground = ConversationPalette.BlueText.Brush
+        });
+        linkPillStack.Children.Add(contextLinkPillText);
+        contextLinkPill = new Border
+        {
+            Child = linkPillStack,
+            Background = ConversationPalette.BluePillBg.Brush,
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(7, 2, 7, 2),
+            VerticalAlignment = VerticalAlignment.Center,
+            Visibility = Visibility.Collapsed
+        };
+        headerTitleRow.Children.Add(centerTitle);
+        headerTitleRow.Children.Add(centerSubtitle);
+        headerTitleRow.Children.Add(contextLinkPill);
+
+        activityRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        activitySpinner = new ProgressRing
+        {
+            Width = 14,
+            Height = 14,
+            MinWidth = 0,
+            MinHeight = 0,
+            IsActive = false,
+            Visibility = Visibility.Collapsed,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        activityWarningIcon = new FontIcon
+        {
+            Glyph = "\uE7BA",
+            FontSize = 12,
+            Foreground = ConversationPalette.RedText.Brush,
+            Visibility = Visibility.Collapsed,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        activity = new TextBlock
+        {
+            Text = "等待消息",
+            FontSize = 12,
+            Foreground = WindowPalette.Muted.Brush,
+            TextWrapping = TextWrapping.Wrap,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        activityRow.Children.Add(activitySpinner);
+        activityRow.Children.Add(activityWarningIcon);
+        activityRow.Children.Add(activity);
+
+        centerHeaderContent.Children.Add(headerTitleRow);
+        centerHeaderContent.Children.Add(activityRow);
+        leftHeader.Children.Add(centerHeaderContent);
+        headerGrid.Children.Add(leftHeader);
+
         headerActions = InlineActions();
-        foreach (var control in new UIElement[] { showSidebar, centerSubtitle, centerTitle, activity, headerActions }) content.Children.Add(control);
-        At(panel, content, 0);
-        messages = new StackPanel { Spacing = 9, Padding = new Thickness(14, 4, 14, 12) };
+        headerActions.VerticalAlignment = VerticalAlignment.Center;
+        Grid.SetColumn(headerActions, 1);
+        headerGrid.Children.Add(headerActions);
+
+        headerDivider = new Border { Height = 1, Background = WindowPalette.SurfaceStroke.Brush };
+        headerShell.Children.Add(headerGrid);
+        headerShell.Children.Add(headerDivider);
+        At(panel, headerShell, 0);
+
+        messages = new StackPanel { Spacing = 10, Padding = new Thickness(16, 12, 16, 16) };
         messageScroll = Scroll(messages);
         messageScroll.ViewChanged += (_, _) =>
         {
@@ -267,7 +509,7 @@ public sealed partial class MainWindow
             if (AtLatest) jumpLatest.Visibility = Visibility.Collapsed;
         };
         jumpLatest = Button("回到最新消息 ↓", () => { ScrollToLatest(); return Task.CompletedTask; });
-        jumpLatest.Margin = new Thickness(0, 0, 24, 10);
+        jumpLatest.Margin = new Thickness(0, 0, 20, 14);
         jumpLatest.HorizontalAlignment = HorizontalAlignment.Right;
         jumpLatest.VerticalAlignment = VerticalAlignment.Bottom;
         jumpLatest.Visibility = Visibility.Collapsed;
@@ -275,28 +517,98 @@ public sealed partial class MainWindow
         scrollLayer.Children.Add(messageScroll);
         scrollLayer.Children.Add(jumpLatest);
         At(panel, scrollLayer, 1);
-        conversationError = new InfoBar { Severity = InfoBarSeverity.Error, IsClosable = false, Margin = new Thickness(12, 0, 12, 8) };
-        At(panel, conversationError, 2);
-        var inputArea = new Grid { ColumnSpacing = 8, Padding = new Thickness(12, 6, 12, 12) };
-        inputArea.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        inputArea.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        composer = Field("", "", "以 OWNER 身份向当前 Agent 会话发送消息……");
+
+        var retryGrid = new Grid { ColumnSpacing = 10 };
+        retryGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        retryGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        retryGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var bannerIcon = new FontIcon
+        {
+            Glyph = "\uE7BA",
+            FontSize = 15,
+            Foreground = ConversationPalette.RedText.Brush,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        conversationErrorText = new TextBlock
+        {
+            FontSize = 13,
+            MaxLines = 2,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            TextWrapping = TextWrapping.Wrap,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        Grid.SetColumn(conversationErrorText, 1);
+        conversationRetryButton = new Button
+        {
+            Content = "立即重试",
+            Style = (Style)Application.Current.Resources["AccentButtonStyle"],
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        conversationRetryButton.Click += async (_, _) =>
+        {
+            if (CurrentTarget is { Source: false } target) await RetryTargetAsync(target);
+        };
+        Grid.SetColumn(conversationRetryButton, 2);
+        retryGrid.Children.Add(bannerIcon);
+        retryGrid.Children.Add(conversationErrorText);
+        retryGrid.Children.Add(conversationRetryButton);
+        conversationErrorBanner = new Border
+        {
+            Child = retryGrid,
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(12, 8, 12, 8),
+            Margin = new Thickness(12, 6, 12, 6),
+            Background = ConversationPalette.RedBannerBg.Brush,
+            BorderBrush = ConversationPalette.RedBorder.Brush,
+            BorderThickness = new Thickness(1),
+            Visibility = Visibility.Collapsed
+        };
+        At(panel, conversationErrorBanner, 2);
+
+        var composerSection = new StackPanel { Spacing = 0 };
+        composerDivider = new Border { Height = 1, Background = WindowPalette.SurfaceStroke.Brush };
+        composerBar = new Grid { ColumnSpacing = 10, Padding = new Thickness(12) };
+        composerBar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        composerBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        composer = Field("", "", "以 OWNER 身份向当前 Agent 会话发送消息或控制指令（Ctrl+Enter 发送）");
         composer.AcceptsReturn = true;
         composer.TextWrapping = TextWrapping.Wrap;
-        composer.MinHeight = 52;
-        composer.MaxHeight = 130;
+        composer.MinHeight = 44;
+        composer.MaxHeight = 110;
+        composer.TextChanged += (_, _) =>
+        {
+            if (selectedTarget.Length > 0 && !syncingComposer)
+                drafts[selectedTarget] = composer.Text;
+            UpdateSendButtonState();
+        };
         composer.KeyDown += async (_, args) =>
         {
             if (args.Key == Windows.System.VirtualKey.Enter && Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(
                 Windows.System.VirtualKey.Control).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down))
-            { args.Handled = true; if (send.IsEnabled) await SendAsync(); }
+            {
+                args.Handled = true;
+                if (send.IsEnabled) await SendAsync();
+            }
         };
-        send = Button("发送", SendAsync);
-        send.Style = (Style)Application.Current.Resources["AccentButtonStyle"];
-        inputArea.Children.Add(composer);
+        var sendLabel = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        sendLabel.Children.Add(new FontIcon { Glyph = "\uE724", FontSize = 13 });
+        sendLabel.Children.Add(new TextBlock { Text = "发送" });
+        send = new Button
+        {
+            Content = sendLabel,
+            Style = (Style)Application.Current.Resources["AccentButtonStyle"],
+            VerticalAlignment = VerticalAlignment.Bottom,
+            Padding = new Thickness(14, 8, 14, 8),
+            IsEnabled = false
+        };
+        send.Click += async (_, _) => await SendAsync();
+        ToolTipService.SetToolTip(send, "发送（Ctrl+Enter）");
+        composerBar.Children.Add(composer);
         Grid.SetColumn(send, 1);
-        inputArea.Children.Add(send);
-        At(panel, inputArea, 3);
+        composerBar.Children.Add(send);
+        composerSection.Children.Add(composerDivider);
+        composerSection.Children.Add(composerBar);
+        At(panel, composerSection, 3);
         return panel;
     }
 
@@ -323,9 +635,15 @@ public sealed partial class MainWindow
     {
         if (selectedTarget != target.Key)
         {
-            if (selectedTarget.Length > 0) { scrollPositions[selectedTarget] = messageScroll.VerticalOffset; drafts[selectedTarget] = composer.Text; }
+            if (selectedTarget.Length > 0)
+            {
+                scrollPositions[selectedTarget] = messageScroll.VerticalOffset;
+                drafts[selectedTarget] = composer.Text;
+            }
             selectedTarget = target.Key;
-            composer.Text = drafts.GetValueOrDefault(target.Key, "");
+            syncingComposer = true;
+            try { composer.Text = drafts.GetValueOrDefault(target.Key, ""); }
+            finally { syncingComposer = false; }
         }
         pane = "chat";
         RenderConversation();
@@ -333,34 +651,58 @@ public sealed partial class MainWindow
     }
 
     private readonly Dictionary<string, string> drafts = [];
-    private bool AtLatest => messageScroll.ScrollableHeight - messageScroll.VerticalOffset < 70;
+    private bool AtLatest => messageScroll.ScrollableHeight <= 1 || messageScroll.ScrollableHeight - messageScroll.VerticalOffset < 70;
 
     private void ScrollToLatest()
     {
+        programmaticScroll = true;
         messageScroll.UpdateLayout();
         messageScroll.ChangeView(null, messageScroll.ScrollableHeight, null, true);
         jumpLatest.Visibility = Visibility.Collapsed;
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => programmaticScroll = false);
+    }
+
+    private void UpdateSendButtonState()
+    {
+        if (send is null || composer is null) return;
+        send.IsEnabled = CurrentTarget is { Source: false } && !string.IsNullOrWhiteSpace(composer.Text);
     }
 
     private async Task SendAsync()
     {
         var target = CurrentTarget;
         var text = composer.Text.Trim();
-        if (target is null || target.Source || text.Length == 0 || sending) return;
-        sending = true;
-        RenderHeader(target);
+        if (target is null || target.Source || text.Length == 0) return;
+
+        syncingComposer = true;
+        try { composer.Text = ""; }
+        finally { syncingComposer = false; }
+        drafts.Remove(target.Key);
+        UpdateSendButtonState();
+
         try
         {
-            if (await RunWorkspaceActionAsync("/api/qq/agent-message", new { targetType = target.Kind, targetId = target.Id, text }))
-            {
-                if (selectedTarget == target.Key && composer.Text.Trim() == text) composer.Text = "";
-                if (drafts.GetValueOrDefault(target.Key, "").Trim() == text) drafts.Remove(target.Key);
-            }
+            await runtime.ApiAsync("/api/qq/agent-message", new { targetType = target.Kind, targetId = target.Id, text });
+            await RefreshWorkspaceAsync();
         }
-        finally
+        catch (Exception error)
         {
-            sending = false;
-            RenderHeader(CurrentTarget);
+            if (selectedTarget == target.Key)
+            {
+                if (string.IsNullOrWhiteSpace(composer.Text))
+                {
+                    syncingComposer = true;
+                    try { composer.Text = text; }
+                    finally { syncingComposer = false; }
+                    drafts[target.Key] = text;
+                    UpdateSendButtonState();
+                }
+            }
+            else if (string.IsNullOrWhiteSpace(drafts.GetValueOrDefault(target.Key, "")))
+            {
+                drafts[target.Key] = text;
+            }
+            ShowStatus("发送失败", error.Message, InfoBarSeverity.Error);
         }
     }
 

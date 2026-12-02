@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
@@ -10,11 +11,11 @@ public sealed partial class MainWindow
     private string lastHeader = "", retryTarget = "";
     private readonly HashSet<string> retrySubscriptions = [];
     private readonly HashSet<string> savingReplies = [];
-    private static JsonNode[] FailedSubscriptions(Target target) => target.Data.Get("subscriptions").Items()
-        .Where(x => x.On("enabled", true) && x.Get("state").Text("lastError").Length > 0).ToArray();
+    private bool updatingReplySwitch;
+    private TextBlock? activeStatusLabel;
+    private TextBlock? streamedBody;
 
-    private static string TargetError(Target target) => FirstText(target.Data.Text("lastError"),
-        target.Data.Get("activeReply").Text("error"), target.Data.Get("failedDelivery").Text("error"));
+    private static JsonNode[] FailedSubscriptions(Target target) => target.FailedSubscriptions;
 
     private static string FirstText(params string[] parts) => parts.FirstOrDefault(x => !string.IsNullOrWhiteSpace(x)) ?? "";
 
@@ -30,7 +31,7 @@ public sealed partial class MainWindow
         if (active.On("uploading")) return "传文件";
         if (active.On("waiting")) return "接话运行中";
         if (target.Busy) return "生成中";
-        if (TargetError(target).Length > 0 || data.Get("failedDelivery") is not null || FailedSubscriptions(target).Length > 0) return "异常";
+        if (target.HasAnyConversationError) return "异常";
         var lockStatus = data.Get("threadLock").Text("status");
         if (lockStatus == "external_writer") return "被占用";
         if (lockStatus == "error") return "未锁定";
@@ -38,31 +39,43 @@ public sealed partial class MainWindow
         return data.Count("pendingCount") > 0 ? data.Count("pendingCount").ToString() : "空闲";
     }
 
-    private string TargetDetail(Target target)
+    private static string ActivityDescription(Target target)
     {
         var data = target.Data;
-        if (target.Source)
+        var active = data.Get("activeReply");
+        if (active is not null)
         {
-            var pending = data.Count("pendingSubscriberCount");
-            return pending > 0 ? $"{pending} / {data.Count("subscriptionCount")} 个订阅会话尚未完成；全部送达后才清理来源消息"
-                : $"{data.Count("subscriptionCount")} 个会话订阅 · 当前没有待发送通知";
+            if (active.On("waiting")) return "正在等待后续消息…";
+            if (active.On("uploading")) return "正在上传文件或图片…";
+            if (active.On("running"))
+            {
+                var diagnostics = data.Get("diagnostics");
+                return diagnostics.Text("stage") switch
+                {
+                    "tool" => $"正在执行工具：{FirstText(diagnostics.Text("toolName"), "Agent 工具")}",
+                    "compacting" => "正在自动压缩上下文…",
+                    "recovering" => "上游瞬时波动，正在恢复本轮…",
+                    "text" or "response" => "正在生成回复…",
+                    _ => "正在思考…"
+                };
+            }
         }
-        if (!data.On("replyEnabled", true)) return "本会话不回复 · 消息继续记录，重新开启后继续处理";
-        if (!gatewayState.Get("agentDispatch").On("enabled", true) && !target.Busy) return "总开关已暂停 · 消息继续记录";
-        return TargetStatus(target) switch
+        var triggerReason = data.Get("pendingTrigger").Text("reason");
+        if (!string.IsNullOrWhiteSpace(triggerReason))
+            return $"待触发（{triggerReason}）";
+        if (target.HasSubscriptionErrors)
         {
-            "传文件" => "QQ 正在上传文件…",
-            "生成中" => data.Get("activeReply").Text("trigger") == "subscription_auto" ? "WorkBuddy 正在整理自动通知…" : "WorkBuddy 正在回复…",
-            "接话运行中" => "新消息立即续接 · 连续两分钟无人发消息后结束",
-            "异常" when FailedSubscriptions(target).Length > 0 => $"有 {FailedSubscriptions(target).Length} 个通知订阅处理失败",
-            "异常" => "本次回复失败 · 消息仍保留",
-            "空闲" => "消息已处理完毕",
-            "待处理" => "待处理 · " + data.Count("pendingCount") + " 条消息",
-            "被占用" => "会话被其他写入端占用，网关会自动重试",
-            "未锁定" => "会话暂未锁定，网关会自动重试",
-            _ when data.Count("pendingCount") > 0 && !target.Busy => $"{data.Count("pendingCount")} 条消息等待处理",
-            var status => status
-        };
+            int failedCount = target.FailedSubscriptions.Length;
+            return failedCount == 1
+                ? "消息订阅执行失败（可重试）"
+                : $"{failedCount} 个消息订阅执行失败（可重试）";
+        }
+        if (target.HasAnyConversationError)
+            return "消息处理出错（可重试）";
+        int pendingCount = data.Count("pendingCount");
+        if (pendingCount > 0)
+            return $"有 {pendingCount} 条消息等待处理";
+        return "等待消息";
     }
 
     private void RenderConversation()
@@ -83,7 +96,10 @@ public sealed partial class MainWindow
         if (search is null || navigation is null) return;
         var query = search.Text.Trim();
         var shown = targets.Where(x => (x.Name + " " + x.Id).Contains(query, StringComparison.OrdinalIgnoreCase)).ToArray();
-        var signature = string.Join('|', shown.Select(x => $"{x.Key}/{x.Name}/{TargetStatus(x)}/{x.Linked}/{x.Busy}"))
+        var signature = string.Join('|', shown.Select(x => string.Join('/',
+            x.Key, x.Name, x.IsRunning, x.Busy, x.Linked, x.Data.On("replyEnabled", true),
+            x.Data.Count("pendingCount"), x.HasAnyConversationError, x.PrimaryErrorSummary ?? "",
+            x.Data.Count("subscriptionCount"), x.Data.Count("failedSubscriberCount"), x.Data.Count("pendingSubscriberCount"))))
             + "|" + selectedTarget + "|" + query;
         var workers = targets.Count(x => !x.Source && x.Busy);
         services.Text = $"Hub                    {(runtime.Running ? "运行中" : "离线")}\nQQ / OneBot      {(qqOnline ? "已连接" : "离线")}\nWorkBuddy       {(workers > 0 ? $"{workers} 个会话处理中" : "空闲")}";
@@ -93,46 +109,45 @@ public sealed partial class MainWindow
         foreach (var (kind, name) in new[] { ("group", "Agent 群聊"), ("private", "Agent 私聊"), ("source", "只读通知源") })
         {
             var list = shown.Where(x => x.Kind == kind).ToArray();
-            var heading = InlineActions(Muted($"{name} · {list.Length}"));
-            if (kind != "source") heading.Children.Add(Button("添加", () => OpenAddTargetAsync(kind)));
-            navigation.Children.Add(heading);
-            if (list.Length == 0) navigation.Children.Add(Muted(query.Length > 0 ? "没有匹配会话" :
-                kind == "source" ? "添加订阅后会显示通知源" : "尚未配置 " + name));
+            var sectionHeader = new Grid { Margin = new Thickness(2, 6, 2, 2) };
+            sectionHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            sectionHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            sectionHeader.Children.Add(new TextBlock
+            {
+                Text = $"{name} ({list.Length})",
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = WindowPalette.Muted.Brush,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            if (kind != "source")
+            {
+                var addButton = new Button
+                {
+                    Content = new FontIcon { Glyph = "\uE710", FontSize = 12 },
+                    Padding = new Thickness(6, 4, 6, 4),
+                    MinWidth = 26,
+                    MinHeight = 24
+                };
+                ToolTipService.SetToolTip(addButton, kind == "group" ? "从机器人已加入的群添加白名单" : "添加私聊 QQ 号白名单");
+                addButton.Click += async (_, _) => await OpenAddTargetAsync(kind);
+                Grid.SetColumn(addButton, 1);
+                sectionHeader.Children.Add(addButton);
+            }
+            navigation.Children.Add(sectionHeader);
+            if (list.Length == 0)
+            {
+                var emptyHint = Muted(query.Length > 0 ? "没有匹配会话" :
+                    kind == "source" ? "添加订阅后会显示通知源" : "尚未配置 " + name);
+                emptyHint.Margin = new Thickness(4, 0, 4, 4);
+                navigation.Children.Add(emptyHint);
+            }
             foreach (var target in list)
             {
-                var title = new TextBlock { Text = target.Name, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis };
-                var copy = new StackPanel { Spacing = 2 };
-                copy.Children.Add(title);
-                copy.Children.Add(Muted($"{(target.Source ? "来源群" : "QQ")} {target.Id} · {TargetStatus(target)}"));
-                var button = Button("", () => { SelectTarget(target); return Task.CompletedTask; });
-                button.Content = copy;
-                button.HorizontalAlignment = HorizontalAlignment.Stretch;
-                button.HorizontalContentAlignment = HorizontalAlignment.Stretch;
-                if (target.Key == selectedTarget)
-                {
-                    button.Background = WindowPalette.Selected.Brush;
-                    button.BorderBrush = WindowPalette.SelectedStroke.Brush;
-                }
-                if (TargetStatus(target) == "异常") title.Foreground = WindowPalette.Danger.Brush;
-                if (target.Source)
-                {
-                    navigation.Children.Add(button);
-                    continue;
-                }
-                var row = new Grid { ColumnSpacing = 5 };
-                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-                var remove = TargetButton("删除会话", () => DeleteTargetAsync(target), !target.Busy && !target.Linked);
-                remove.Content = new FontIcon { Glyph = "\uE74D", FontSize = 15 };
-                remove.MinWidth = 36;
-                remove.VerticalAlignment = VerticalAlignment.Center;
-                AutomationProperties.SetName(remove, "删除会话 " + target.Name);
-                ToolTipService.SetToolTip(remove, target.Linked ? "先解除共享上下文关联" :
-                    target.Busy ? "请等待本轮结束" : "删除会话");
-                Grid.SetColumn(remove, 1);
-                row.Children.Add(button);
-                row.Children.Add(remove);
-                navigation.Children.Add(row);
+                bool isSelected = target.Key == selectedTarget;
+                navigation.Children.Add(target.Source
+                    ? BuildSourceSidebarRow(target, isSelected)
+                    : BuildConversationSidebarRow(target, isSelected));
             }
         }
     }
@@ -141,160 +156,286 @@ public sealed partial class MainWindow
 
     private void RenderHeader(Target? target)
     {
-        centerTitle.Text = target?.Name ?? "选择一个会话";
-        centerSubtitle.Text = target is null ? "QQ AGENT" : (target.Kind switch
+        if (target is null)
         {
-            "group" => "AGENT 群", "private" => "AGENT 私聊", _ => "只读通知源"
-        }) + " · " + target.Id;
-        activity.Text = target is null ? "从左侧选择群聊、私聊或只读通知源。" : TargetDetail(target);
-        bool active = target is { Source: false };
-        composer.Visibility = send.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
-        composer.IsEnabled = send.IsEnabled = active && target!.Data.On("replyEnabled", true) && !sending;
-        var header = $"{target?.Key}/{target?.Busy}/{target?.Linked}/{target?.Data.On("replyEnabled", true)}";
-        if (header != lastHeader)
+            centerHeaderContent.Visibility = Visibility.Visible;
+            headerDivider.Visibility = Visibility.Visible;
+            centerTitle.Text = "选择一个会话";
+            centerSubtitle.Text = "QQ AGENT";
+            contextLinkPill.Visibility = Visibility.Collapsed;
+            activitySpinner.IsActive = false;
+            activitySpinner.Visibility = Visibility.Collapsed;
+            activityWarningIcon.Visibility = Visibility.Collapsed;
+            activity.Text = "从左侧选择群聊、私聊或只读通知源。";
+            activity.Foreground = WindowPalette.Muted.Brush;
+            headerActions.Children.Clear();
+            lastHeader = "";
+            composerDivider.Visibility = composerBar.Visibility = Visibility.Collapsed;
+            conversationErrorBanner.Visibility = Visibility.Collapsed;
+            UpdateSendButtonState();
+            return;
+        }
+
+        if (target.Source)
+        {
+            centerHeaderContent.Visibility = Visibility.Collapsed;
+            headerDivider.Visibility = Visibility.Collapsed;
+            headerActions.Children.Clear();
+            lastHeader = "";
+            composerDivider.Visibility = composerBar.Visibility = Visibility.Collapsed;
+            conversationErrorBanner.Visibility = Visibility.Collapsed;
+            UpdateSendButtonState();
+            return;
+        }
+
+        centerHeaderContent.Visibility = Visibility.Visible;
+        headerDivider.Visibility = Visibility.Visible;
+        centerTitle.Text = target.Name;
+        centerSubtitle.Text = target.Kind == "private" ? $"私聊 · {target.Id}" : $"群聊 · {target.Id}";
+
+        if (target.Data.Get("contextLink") is JsonObject link)
+        {
+            var linkName = FirstText(link.Text("groupName"), link.Text("groupId"));
+            contextLinkPillText.Text = $"共享群 {linkName}";
+            contextLinkPill.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            contextLinkPill.Visibility = Visibility.Collapsed;
+        }
+
+        bool isRunning = target.IsRunning;
+        bool shouldShowErrorUI = target.HasAnyConversationError && !target.Data.Get("activeReply").On("running");
+        activitySpinner.IsActive = isRunning;
+        activitySpinner.Visibility = isRunning ? Visibility.Visible : Visibility.Collapsed;
+        activityWarningIcon.Visibility = !isRunning && shouldShowErrorUI ? Visibility.Visible : Visibility.Collapsed;
+        activity.Text = ActivityDescription(target);
+        activity.Foreground = shouldShowErrorUI ? ConversationPalette.RedText.Brush : WindowPalette.Muted.Brush;
+
+        composerDivider.Visibility = composerBar.Visibility = Visibility.Visible;
+        composer.IsEnabled = true;
+        composer.PlaceholderText = $"以 OWNER 身份向 {target.Name} 发送消息或控制指令（Ctrl+Enter 发送）";
+        UpdateSendButtonState();
+
+        bool replyEnabled = target.Data.On("replyEnabled", true);
+        bool savingReply = savingReplies.Contains(target.Key);
+        var header = $"{target.Key}/{isRunning}/{target.Linked}/{replyEnabled}/{savingReply}";
+        if (header != lastHeader && !savingReply)
         {
             lastHeader = header;
             headerActions.Children.Clear();
-            if (active)
+
+            var replySwitch = new ToggleSwitch
             {
-                var replies = target!.Data.On("replyEnabled", true);
-                var reply = new ToggleSwitch { IsOn = replies, OnContent = "", OffContent = "", MinWidth = 0,
-                    IsEnabled = !savingReplies.Contains(target.Key) };
-                AutomationProperties.SetName(reply, "允许回复");
-                reply.Toggled += async (_, _) =>
+                OnContent = "",
+                OffContent = "",
+                MinWidth = 0,
+                IsEnabled = true
+            };
+            updatingReplySwitch = true;
+            try { replySwitch.IsOn = replyEnabled; }
+            finally { updatingReplySwitch = false; }
+            AutomationProperties.SetName(replySwitch, "允许回复");
+            replySwitch.Toggled += async (_, _) =>
+            {
+                if (updatingReplySwitch || !replySwitch.IsEnabled || !savingReplies.Add(target.Key)) return;
+                bool desired = replySwitch.IsOn;
+                bool previous = !desired;
+                replySwitch.IsEnabled = false;
+                try
                 {
-                    if (!reply.IsEnabled || !savingReplies.Add(target.Key)) return;
-                    reply.IsEnabled = false;
-                    try
+                    if (!await RunWorkspaceActionAsync(target.Route + "/reply-enabled", new { enabled = desired }))
                     {
-                        if (!await RunWorkspaceActionAsync(target.Route + "/reply-enabled", new { enabled = reply.IsOn }))
-                            reply.IsOn = replies;
+                        updatingReplySwitch = true;
+                        try { replySwitch.IsOn = previous; }
+                        finally { updatingReplySwitch = false; }
                     }
-                    finally
-                    {
-                        savingReplies.Remove(target.Key);
-                        lastHeader = "";
-                        QueueRender();
-                    }
-                };
-                var replyLabel = Body("允许回复");
-                replyLabel.VerticalAlignment = VerticalAlignment.Center;
-                var replySetting = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
-                replySetting.Children.Add(replyLabel);
-                replySetting.Children.Add(reply);
-                headerActions.Children.Add(replySetting);
-                headerActions.Children.Add(TargetButton("立即终止", async () => await RunWorkspaceActionAsync("/api/qq/agent/cancel",
-                    new { targetType = target.Kind, targetId = target.Id }), target.Busy));
-            }
+                }
+                finally
+                {
+                    savingReplies.Remove(target.Key);
+                    lastHeader = "";
+                    QueueRender();
+                }
+            };
+            var replyLabel = Body("允许回复");
+            replyLabel.VerticalAlignment = VerticalAlignment.Center;
+            var replySetting = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+            replySetting.Children.Add(replyLabel);
+            replySetting.Children.Add(replySwitch);
+            headerActions.Children.Add(replySetting);
+
+            bool canReset = !isRunning && !(target.Kind == "private" && target.Linked);
+            var resetBtn = HeaderIconButton("\uE72C", "新建会话", canReset, () => ResetTargetAsync(target));
+            ToolTipService.SetToolTip(resetBtn, "清空旧会话的工作目录、聊天记录与上下文并新建会话");
+            headerActions.Children.Add(resetBtn);
+
+            bool canDelete = !isRunning && !target.Linked;
+            var deleteBtn = HeaderIconButton("\uE74D", "删除会话", canDelete, () => DeleteTargetAsync(target), destructive: true);
+            ToolTipService.SetToolTip(deleteBtn, target.Linked
+                ? "请先在右侧操作栏解除共享群聊上下文关联，再删除会话"
+                : "从白名单删除并清理工作目录与记录");
+            headerActions.Children.Add(deleteBtn);
+
+            var stopBtn = HeaderIconButton("\uE71A", "立即终止", isRunning,
+                () => RunWorkspaceActionAsync("/api/qq/agent/cancel", new { targetType = target.Kind, targetId = target.Id }),
+                destructive: true);
+            headerActions.Children.Add(stopBtn);
         }
-        var failed = active ? FailedSubscriptions(target!) : [];
-        var error = active ? TargetError(target!) : "";
-        bool failedDelivery = active && target!.Data.Get("failedDelivery") is not null;
-        conversationError.IsOpen = active && !target!.Busy && (error.Length > 0 || failedDelivery || failed.Length > 0);
-        if (conversationError.IsOpen)
+
+        bool isRetryingTarget = retryTarget == target.Key;
+        bool isAnySubRetrying = target.FailedSubscriptions.Any(s => retrySubscriptions.Contains(s.Text("id")));
+        bool isRetryDisabled = target.Busy || isRetryingTarget || isAnySubRetrying;
+        conversationErrorBanner.Visibility = shouldShowErrorUI ? Visibility.Visible : Visibility.Collapsed;
+        if (shouldShowErrorUI)
         {
-            var from = failed.FirstOrDefault();
-            conversationError.Title = failed.Length > 0 ? "通知订阅处理失败" : failedDelivery ? "回复投递失败" : "本次回复失败";
-            conversationError.Message = FirstText(error, from.Get("state").Text("lastError"), "处理中断，待处理消息仍保留。");
-            bool retrying = retryTarget == target!.Key;
-            var retry = TargetButton(retrying ? "正在重试…" : "立即重试", () => RetryTargetAsync(target), !retrying);
-            retry.Style = (Style)Application.Current.Resources["AccentButtonStyle"];
-            conversationError.ActionButton = retry;
+            conversationErrorText.Text = target.PrimaryErrorSummary ?? "消息处理出错，请点击立即重试";
+            conversationRetryButton.Content = isRetryingTarget ? "重试中…" : "立即重试";
+            conversationRetryButton.IsEnabled = !isRetryDisabled;
         }
     }
 
-    private bool sending;
-    private TextBlock? streamedBody;
+    private static Button HeaderIconButton(string glyph, string label, bool enabled, Func<Task> run, bool destructive = false)
+    {
+        var content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5 };
+        var icon = new FontIcon { Glyph = glyph, FontSize = 13 };
+        var text = new TextBlock { Text = label, FontSize = 13 };
+        if (destructive && enabled)
+        {
+            icon.Foreground = ConversationPalette.RedText.Brush;
+            text.Foreground = ConversationPalette.RedText.Brush;
+        }
+        content.Children.Add(icon);
+        content.Children.Add(text);
+        var button = new Button { Content = content, IsEnabled = enabled, Padding = new Thickness(9, 5, 9, 5) };
+        button.Click += async (_, _) =>
+        {
+            button.IsEnabled = false;
+            try { await run(); }
+            finally { button.IsEnabled = enabled; }
+        };
+        return button;
+    }
+
     private void RenderTimeline(Target? target)
     {
         var data = target?.Data;
         var active = data.Get("activeReply");
-        var failed = target is { Source: false } ? FailedSubscriptions(target) : [];
-        var signature = string.Join("|", target?.Key, AgentName, data.Get("lastCompletedReply"),
-            data.Get("messageTimeline") ?? data.Get("pendingMessages"), data.Get("processing"), data.Get("visibleMessages"),
-            data.Get("subscriberProgress"), data.Get("qzoneActivity"), data.Get("speakerGreetingActivity"),
-            active.Text("status"), active.On("running"), active.On("waiting"), active.On("uploading"),
-            TargetErrorFor(target), data.Get("failedDelivery"), string.Join('|', failed.Select(x => x.ToJsonString())));
+        var timelineNode = data.Get("messageTimeline") ?? data.Get("pendingMessages");
+        bool showActiveCard = target is { Source: false } && active is not null
+            && (active.On("running") || active.On("uploading") || !string.IsNullOrEmpty(active.Text("text")));
+        bool shouldShowErrorUI = target is { Source: false } && target.HasAnyConversationError && !active.On("running");
+        var failed = target is { Source: false } ? target.FailedSubscriptions : [];
+
+        var signature = string.Join("|",
+            target?.Key,
+            AgentName,
+            data.Get("lastCompletedReply")?.ToJsonString(),
+            timelineNode?.ToJsonString(),
+            data.Get("visibleMessages")?.ToJsonString(),
+            data.Get("retainedMessages")?.ToJsonString(),
+            data.Get("subscriberProgress")?.ToJsonString(),
+            data.Get("qzoneActivity")?.ToJsonString(),
+            data.Get("speakerGreetingActivity")?.ToJsonString(),
+            showActiveCard,
+            active.On("running"),
+            active.On("waiting"),
+            active.On("uploading"),
+            shouldShowErrorUI,
+            target?.RawConversationError,
+            target?.DeduplicatedConversationError,
+            data.Get("failedDelivery")?.ToJsonString(),
+            string.Join('|', failed.Select(x => x.ToJsonString())),
+            data.On("replyEnabled", true),
+            retryTarget == target?.Key,
+            string.Join(',', retrySubscriptions.Order()),
+            target?.Busy);
+
         if (lastTimeline == signature)
         {
-            if (streamedBody is not null)
+            if (target is { Source: false } && showActiveCard && streamedBody is not null && activeStatusLabel is not null)
             {
-                string text = active.Text("text", "正在思考……");
-                if (text != streamedBody.Text)
+                string nextStatus = $"{AgentName} · {ActivityDescription(target)}";
+                if (activeStatusLabel.Text != nextStatus) activeStatusLabel.Text = nextStatus;
+
+                string rawText = active.Text("text");
+                bool hasText = !string.IsNullOrEmpty(rawText);
+                string displayText = hasText ? rawText : "等待模型返回文本…";
+                if (streamedBody.Text != displayText)
                 {
                     bool latest = AtLatest;
-                    streamedBody.Text = text;
+                    streamedBody.Text = displayText;
+                    streamedBody.FontSize = hasText ? 14 : 13;
+                    streamedBody.Foreground = hasText ? ConversationPalette.PrimaryText.Brush : WindowPalette.Muted.Brush;
                     if (latest) ScrollToLatest();
                     else jumpLatest.Visibility = Visibility.Visible;
                 }
             }
             return;
         }
+
         bool switched = lastPanelTarget != selectedTarget;
         bool follow = AtLatest;
         double offset = messageScroll.VerticalOffset;
         lastPanelTarget = selectedTarget;
         lastTimeline = signature;
+        activeStatusLabel = null;
         streamedBody = null;
         programmaticScroll = true;
         messages.Children.Clear();
+
         if (target is null)
         {
             messages.Children.Add(Card(Body("没有可显示的会话。请先配置 Agent 群或私聊。")));
         }
         else if (target.Source)
         {
-            messages.Children.Add(Card(Body("只读通知源 · 每个订阅会话分别处理。全部目标成功回复后才清理被引用的来源消息。")));
-            foreach (var progress in data.Get("subscriberProgress").Items())
-                messages.Children.Add(Card(Body($"{progress.Text("targetName", progress.Text("targetId"))} · {SubscriptionState(progress)}")));
-            var sourceMessages = (data.Get("visibleMessages") ?? data.Get("retainedMessages")).Items().ToArray();
-            messages.Children.Add(Muted(sourceMessages.Length > 0 ? "最近来源消息" : "暂无近期消息"));
-            foreach (var message in sourceMessages) AddMessage(message, true, 0);
+            RenderSourceGroupTimeline(messages, target);
         }
         else
         {
-            var timeline = (data.Get("messageTimeline") ?? data.Get("pendingMessages")).Items().ToArray();
             var last = data.Get("lastCompletedReply");
-            string lastText = last.Text("text");
-            if (lastText.Length > 0 && !timeline.Any(x => x.On("isSelf") && x.Text("text") == lastText))
+            if (!string.IsNullOrEmpty(last.Text("text")))
+                messages.Children.Add(BuildLastCompletedReplyCard(AgentName, last!));
+
+            var timeline = timelineNode.Items().ToArray();
+            if (timeline.Length == 0 && !active.On("running") && !shouldShowErrorUI)
             {
-                messages.Children.Add(Muted("上一次完整回答  ·  " + FormatTime(last.Text("completedAt"))));
-                AddBubble(AgentName + " · WorkBuddy", lastText, "已发送到 QQ", true);
+                messages.Children.Add(BuildEmptyTimelineState());
             }
-            if (timeline.Length > 0) messages.Children.Add(Muted((target.Kind == "private" ? "私聊" : "群聊") + "活动消息"));
-            var cutoff = data.Get("processing").Count("cutoffSequence");
-            foreach (var message in timeline) AddMessage(message, false, cutoff);
-            var qzone = data.Get("qzoneActivity");
-            if (qzone is not null)
-                AddBubble("QQ 空间实时状态", $"{qzone.Text("stage")}  {qzone.Count("processed")}/{qzone.Count("total")}", "", true);
-            var greeting = data.Get("speakerGreetingActivity");
-            if (greeting is not null)
-                AddBubble("小爱定时播报 " + greeting.Text("label"), FirstText(greeting.Text("error"), greeting.Text("text"), greeting.Text("stage")),
-                    greeting.Text("time"), true);
-            if (active.On("waiting"))
-                AddBubble(AgentName + "正在等待接话", "新消息到达会立即继续判断。连续两分钟无人发消息后结束。", "等待期间不调用模型", true);
-            else if (active.On("uploading"))
-                streamedBody = AddBubble("QQ 文件发送", active.Text("text", "正在上传文件…"), "上传中", true);
-            else if (active.On("running") && qzone is null)
-                streamedBody = AddBubble("WorkBuddy 正在回复", active.Text("text", "正在思考……"), "实时生成", true);
-            if (!target.Busy && (TargetError(target).Length > 0 || data.Get("failedDelivery") is not null || failed.Length > 0))
+            else if (timeline.Length > 0)
             {
-                var failures = new StackPanel { Spacing = 6 };
-                failures.Children.Add(Heading(failed.Length > 0 ? "通知订阅处理失败" : "上一次任务失败"));
-                var error = TargetError(target);
-                if (error.Length > 0) failures.Children.Add(Body(error));
-                var delivery = data.Get("failedDelivery");
-                if (delivery is not null)
-                    failures.Children.Add(Body(FirstText(delivery.Text("error"), "QQ 投递结果异常，请检查诊断。")));
-                foreach (var sub in failed)
-                {
-                    failures.Children.Add(Body($"{sub.Text("sourceGroupName", sub.Text("sourceGroupId"))} · {sub.Get("state").Text("lastError")}"));
-                    failures.Children.Add(TargetButton("重试此订阅", () => RetrySubscriptionAsync(sub), !retrySubscriptions.Contains(sub.Text("id"))));
-                }
-                messages.Children.Add(Card(failures));
+                foreach (var message in timeline)
+                    messages.Children.Add(BuildMessageBubbleCard(message, AgentName));
             }
-            if (messages.Children.Count == 0) messages.Children.Add(Muted("当前会话暂无消息"));
+
+            if (data.Get("qzoneActivity") is JsonNode qzone)
+            {
+                messages.Children.Add(BuildActivityNoticeCard("QQ 空间实时状态",
+                    $"{qzone.Text("stage")}  {qzone.Count("processed")}/{qzone.Count("total")}"));
+            }
+
+            if (data.Get("speakerGreetingActivity") is JsonNode greeting)
+            {
+                messages.Children.Add(BuildActivityNoticeCard("小爱定时播报 " + greeting.Text("label"),
+                    FirstText(greeting.Text("error"), greeting.Text("text"), greeting.Text("stage"))));
+            }
+
+            if (showActiveCard)
+            {
+                messages.Children.Add(BuildActiveReplyCard(AgentName, active!, ActivityDescription(target),
+                    out activeStatusLabel, out streamedBody));
+            }
+
+            if (shouldShowErrorUI)
+            {
+                bool isRetryingTarget = retryTarget == target.Key;
+                bool isAnySubRetrying = failed.Any(s => retrySubscriptions.Contains(s.Text("id")));
+                bool isRetryDisabled = target.Busy || isRetryingTarget || isAnySubRetrying;
+                messages.Children.Add(BuildConversationFailureCard(target, isRetryingTarget, isRetryDisabled));
+            }
         }
+
         var key = selectedTarget;
         DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
         {
@@ -313,42 +454,6 @@ public sealed partial class MainWindow
         });
     }
 
-    private string TargetErrorFor(Target? target) => target is { Source: false } ? TargetError(target) : "";
-
-    private void AddMessage(JsonNode message, bool source, int cutoff)
-    {
-        bool self = message.On("isSelf") && !source;
-        var name = self ? AgentName + " · 已发送" : message.Text("senderName", "群成员");
-        var time = message.Text("displayTime", FormatTime(message.Text("timestamp")));
-        var text = message.Text("text", "（无文字）");
-        var attachments = message.Get("attachments").Items().Select(a => $"{a.Text("name", "附件")} · {(a.Get("error") is not null ? "缓存失败" : a.Get("localPath") is not null ? "已缓存" : "未缓存")}");
-        var images = message.Get("images").Items().Select(a => a.Get("error") is not null ? "图片下载失败" : "图片 · " + Bytes(a.Count("size")));
-        var media = string.Join("  ·  ", images.Concat(attachments));
-        var state = source ? message.On("retainedBySubscription") ? $"仍被 {message.Count("pendingSubscriberCount")} 个会话引用" : "近期上下文缓冲"
-            : message.Get("readAt") is not null ? "已读 · 已进入上下文"
-            : self ? "下次读取时按顺序提供" : message.Count("sequence") <= cutoff ? "处理中 · 尚未读取" : "未读 · 等待读取";
-        AddBubble(name + "  " + time, text, media.Length > 0 ? media + "\n" + state : state, self);
-    }
-
-    private TextBlock AddBubble(string header, string text, string detail, bool own)
-    {
-        var bubble = new StackPanel { Spacing = 4 };
-        var name = Muted(header);
-        if (own) name.Foreground = WindowPalette.PositiveText.Brush;
-        bubble.Children.Add(name);
-        var body = Body(text);
-        body.IsTextSelectionEnabled = true;
-        bubble.Children.Add(body);
-        if (detail.Length > 0) bubble.Children.Add(Muted(detail));
-        var card = Card(bubble, 11, !own);
-        card.HorizontalAlignment = own ? HorizontalAlignment.Right : HorizontalAlignment.Left;
-        card.Width = double.NaN;
-        card.MaxWidth = Math.Max(250, center.ActualWidth > 50 ? (center.ActualWidth - 30) * .84 : 540);
-        if (own) card.Background = WindowPalette.Positive.Brush;
-        messages.Children.Add(card);
-        return body;
-    }
-
     private static Button TargetButton(string label, Func<Task> run, bool enabled)
     {
         var button = Button(label, run);
@@ -361,16 +466,38 @@ public sealed partial class MainWindow
         if (retryTarget == target.Key) return;
         retryTarget = target.Key;
         RenderHeader(target);
+        RenderTimeline(target);
         try { await RunWorkspaceActionAsync(target.Route + "/retry", new { }); }
-        finally { retryTarget = ""; if (CurrentTarget?.Key == target.Key) RenderHeader(CurrentTarget); }
+        finally
+        {
+            retryTarget = "";
+            if (CurrentTarget?.Key == target.Key)
+            {
+                RenderHeader(CurrentTarget);
+                RenderTimeline(CurrentTarget);
+            }
+        }
     }
 
     private async Task RetrySubscriptionAsync(JsonNode sub)
     {
         string id = sub.Text("id");
         if (!retrySubscriptions.Add(id)) return;
+        if (CurrentTarget is { Source: false } target)
+        {
+            RenderHeader(target);
+            RenderTimeline(target);
+        }
         try { await RunWorkspaceActionAsync("/api/qq/subscriptions/" + Uri.EscapeDataString(id) + "/retry", new { }); }
-        finally { retrySubscriptions.Remove(id); }
+        finally
+        {
+            retrySubscriptions.Remove(id);
+            if (CurrentTarget is { Source: false } current)
+            {
+                RenderHeader(current);
+                RenderTimeline(current);
+            }
+        }
     }
 
     private async Task ResetTargetAsync(Target target)

@@ -18,7 +18,9 @@ public sealed partial class MainWindow
         {
             var stepIndex = 0;
             var busy = false;
+            var workBuddyBlocking = false;
             var closed = false;
+            WorkBuddyAuthSection? workBuddyAuth = null;
             var content = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch };
             var scroll = Scroll(content);
             scroll.Padding = new Thickness(18, 8, 10, 0);
@@ -56,7 +58,15 @@ public sealed partial class MainWindow
             next.Style = (Style)Application.Current.Resources["AccentButtonStyle"];
             controls.Children.Add(previous);
             controls.Children.Add(next);
-            dialog.Closing += (_, args) => { if (busy && stepIndex != Steps.Length - 1) args.Cancel = true; };
+            dialog.Closing += (_, args) =>
+            {
+                if (busy && stepIndex != Steps.Length - 1)
+                {
+                    args.Cancel = true;
+                    return;
+                }
+                workBuddyAuth?.Dispose();
+            };
             var poll = new DispatcherTimer { Interval = TimeSpan.FromSeconds(4) };
             var polling = false;
             poll.Tick += async (_, _) =>
@@ -101,14 +111,20 @@ public sealed partial class MainWindow
                     progressBar.Visibility = Visibility.Collapsed;
                     progressBar.IsIndeterminate = false;
                     busy = false;
-                    next.IsEnabled = true;
-                    previous.IsEnabled = stepIndex > 0;
+                    next.IsEnabled = !workBuddyBlocking;
+                    previous.IsEnabled = !workBuddyBlocking && stepIndex > 0;
                 }
             }
 
             void Navigate(int target)
             {
-                if (busy || target < 0 || target >= Steps.Length) return;
+                if (busy || workBuddyBlocking || target < 0 || target >= Steps.Length) return;
+                if (stepIndex == 2 && target != 2)
+                {
+                    workBuddyAuth?.Dispose();
+                    workBuddyAuth = null;
+                    workBuddyBlocking = false;
+                }
                 try { Render(target); }
                 catch (Exception error)
                 {
@@ -137,12 +153,20 @@ public sealed partial class MainWindow
                         })));
                         break;
                     case 2:
-                        page.Children.Add(Row(
-                            Button("打开 WorkBuddy 登录终端", () => RunSetupAsync(async () =>
+                        workBuddyAuth?.Dispose();
+                        workBuddyBlocking = false;
+                        var auth = CreateWorkBuddyAuthSection(
+                            showHeading: false,
+                            onBlockingChanged: blocking =>
                             {
-                                message.Text = await OpenWorkBuddyLoginAsync(ReportProgress);
-                            })),
-                            Button("检查登录", () => RunStepAsync(async () => { message.Text = await WorkBuddyStatusAsync(); }))));
+                                if (closed || stepIndex != 2) return;
+                                workBuddyBlocking = blocking;
+                                previous.IsEnabled = !blocking && !busy && stepIndex > 0;
+                                next.IsEnabled = !blocking && !busy;
+                            });
+                        workBuddyAuth = auth;
+                        page.Children.Add(auth.Root);
+                        page.Loaded += (_, _) => auth.StartAutoProbe();
                         break;
                     case 3:
                         page.Children.Add(Body("Docker Desktop 需使用 Linux 容器。"));
@@ -209,7 +233,8 @@ public sealed partial class MainWindow
                 content.Content = page;
                 stepIndex = target;
                 list.SelectedItem = list.MenuItems[stepIndex];
-                previous.IsEnabled = stepIndex > 0;
+                previous.IsEnabled = !workBuddyBlocking && stepIndex > 0;
+                next.IsEnabled = !workBuddyBlocking;
                 next.Content = stepIndex < Steps.Length - 1 ? "下一步" : "完成并启动";
                 message.Text = "";
                 scroll.ChangeView(null, 0, null, disableAnimation: true);
@@ -218,7 +243,7 @@ public sealed partial class MainWindow
             Render(0);
             poll.Start();
             try { await dialog.ShowAsync(); }
-            finally { closed = true; poll.Stop(); }
+            finally { closed = true; poll.Stop(); workBuddyAuth?.Dispose(); }
         }
         finally { dialogOpen = false; }
     }

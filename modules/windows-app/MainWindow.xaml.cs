@@ -108,8 +108,8 @@ public sealed partial class MainWindow : Window
 
     private static async Task<string> OpenWorkBuddyLoginAsync(Action<SetupProgress> progress)
     {
-        await GatewayRuntime.OpenCodeBuddyAsync(progress);
-        return "请在终端完成登录。切换账号可输入 /login。";
+        await WorkBuddyAuthHelper.Shared.OpenTerminalFallbackAsync(progress);
+        return "已在系统终端打开 WorkBuddy CLI；完成登录后可点击上方「检测登录状态」。";
     }
 
     private async Task ConnectAsync()
@@ -296,10 +296,14 @@ public sealed partial class MainWindow : Window
         }
         try
         {
-            await runtime.ShutdownAsync(stopDockerDesktop, stage =>
+            var shutdownTask = runtime.ShutdownAsync(stopDockerDesktop, stage =>
             {
                 if (progressText is not null) progressText.Text = stage;
             });
+            if (!showProgress)
+                await Task.WhenAny(shutdownTask, Task.Delay(TimeSpan.FromSeconds(12)));
+            else
+                await shutdownTask;
         }
         catch (Exception error)
         {
@@ -308,7 +312,9 @@ public sealed partial class MainWindow : Window
         finally
         {
             DisposeDesktop();
+            (Application.Current as App)?.ReleaseSingleInstance();
             Application.Current.Exit();
+            Environment.Exit(0);
         }
     }
 

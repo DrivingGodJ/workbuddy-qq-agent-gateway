@@ -81,7 +81,7 @@ Type: files; Name: "{autoprograms}\{#ProductName} 演示.lnk"
 Type: files; Name: "{app}\gateway\scripts\demo-server.mjs"
 
 [Run]
-Filename: "{app}\WorkBuddyQQGateway.exe"; Description: "启动 WorkBuddy QQ Gateway"; Flags: nowait postinstall skipifsilent
+Filename: "{win}\explorer.exe"; Parameters: """{app}\WorkBuddyQQGateway.exe"""; WorkingDir: "{app}"; Description: "启动 WorkBuddy QQ Gateway"; Flags: nowait postinstall skipifsilent
 
 [Code]
 var

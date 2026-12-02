@@ -44,14 +44,17 @@ public sealed partial class MainWindow
             for (int index = 0; index < SettingsPages.Length; index++)
                 pages.MenuItems.Add(NavigationItem(SettingsPages[index], index, icons[index]));
             var dialog = CreateDialog("设置", pages);
+            WorkBuddyAuthSection? activeAuthSection = null;
             pages.SelectionChanged += (_, args) =>
             {
                 if (args.SelectedItem is not NavigationViewItem { Tag: int index }) return;
+                activeAuthSection?.Dispose();
+                activeAuthSection = null;
                 scroller.ChangeView(null, 0, null, disableAnimation: true);
                 panel.Content = index switch
                 {
                     0 => GeneralPage(dialog),
-                    1 => AccountsPage(),
+                    1 => AccountsPage(out activeAuthSection),
                     2 => NativePersonaPage(),
                     3 => LanPage(),
                     4 => PermissionsPage(),
@@ -59,7 +62,8 @@ public sealed partial class MainWindow
                 };
             };
             pages.SelectedItem = pages.MenuItems[selected];
-            await dialog.ShowAsync();
+            try { await dialog.ShowAsync(); }
+            finally { activeAuthSection?.Dispose(); }
         }
         finally { dialogOpen = false; }
     }
@@ -121,30 +125,13 @@ public sealed partial class MainWindow
         return page;
     }
 
-    private StackPanel AccountsPage()
+    private StackPanel AccountsPage(out WorkBuddyAuthSection authSection)
     {
         var page = Page("账号与登录");
-        var state = Body("");
-        var progress = new ProgressBar { Visibility = Visibility.Collapsed };
-        page.Children.Add(Heading("WorkBuddy 账号"));
-        page.Children.Add(Row(
-            ActionButton("打开 WorkBuddy 登录终端", state, async () =>
-            {
-                try
-                {
-                    return await OpenWorkBuddyLoginAsync(update =>
-                    {
-                        state.Text = update.Message;
-                        progress.IsIndeterminate = !update.Percent.HasValue;
-                        progress.Value = update.Percent ?? 0;
-                        progress.Visibility = Visibility.Visible;
-                    });
-                }
-                finally { progress.Visibility = Visibility.Collapsed; }
-            }),
-            ActionButton("检查登录", state, WorkBuddyStatusAsync)));
-        page.Children.Add(state);
-        page.Children.Add(progress);
+        authSection = CreateWorkBuddyAuthSection(showHeading: true);
+        page.Children.Add(authSection.Root);
+        var section = authSection;
+        page.Loaded += (_, _) => section.StartAutoProbe();
         page.Children.Add(Heading("QQ 小号与 SnowLuma"));
         var qq = Body(settings.Configured ? $"管理员 {settings.OwnerQq} · 机器人 {settings.BotQq}" : "请先完成安装向导。");
         page.Children.Add(qq);
@@ -415,20 +402,6 @@ public sealed partial class MainWindow
         // The old ContentDialog must finish dismissing before another dialog opens.
         while (dialogOpen) await Task.Delay(30);
         await action();
-    }
-
-    private async Task<string> WorkBuddyStatusAsync()
-    {
-        if (!File.Exists(GatewayRuntime.CodeBuddy)) return "尚未安装 WorkBuddy SDK。";
-        string version = (await GatewayRuntime.RunAsync(GatewayRuntime.CodeBuddy, ["--version"])).Trim();
-        if (!runtime.Running) return $"CLI {version} · 启动网关后可探测模型与登录状态。";
-        await runtime.ApiAsync("/api/state?refreshModels=1");
-        var result = await runtime.ApiAsync("/api/maintenance");
-        var engine = result.GetProperty("engine");
-        if (!engine.TryGetProperty("account", out var account) || account.ValueKind != JsonValueKind.Object)
-            return $"CLI {version} · 正在探测账号。";
-        var logged = account.TryGetProperty("loggedIn", out var flag) && flag.ValueKind == JsonValueKind.True;
-        return logged ? $"CLI {version} · 已登录 · {account.GetProperty("modelCount")} 个模型" : $"CLI {version} · 尚未检测到登录";
     }
 
     private async Task<string> QqStatusAsync()

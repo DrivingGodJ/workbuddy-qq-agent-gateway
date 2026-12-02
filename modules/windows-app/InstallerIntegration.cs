@@ -38,9 +38,22 @@ internal static class InstallerIntegration
         {
             var others = processes.Where(p => p.Id != Environment.ProcessId && IsThisInstallation(p)).ToArray();
             if (others.Length == 0) return;
-            if (EventWaitHandle.TryOpenExisting(StopEventName, out var signal))
-                using (signal) signal.Set();
-            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(55));
+
+            bool signaled = false;
+            for (int attempt = 0; attempt < 12; attempt++)
+            {
+                if (EventWaitHandle.TryOpenExisting(StopEventName, out var signal))
+                {
+                    using (signal) signal.Set();
+                    signaled = true;
+                    break;
+                }
+                if (others.All(p => p.HasExited)) return;
+                await Task.Delay(250);
+            }
+            if (!signaled && others.All(p => p.HasExited)) return;
+
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
             try { await Task.WhenAll(others.Select(p => p.WaitForExitAsync(deadline.Token))); }
             catch (OperationCanceledException)
             {

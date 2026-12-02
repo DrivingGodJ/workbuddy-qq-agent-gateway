@@ -57,6 +57,12 @@ internal sealed partial class GatewayRuntime(DesktopSettings settings) : IDispos
             if (!File.Exists(CodeBuddy)) throw new InvalidOperationException("请先在安装向导准备 Python 和 WorkBuddy SDK。");
             Directory.CreateDirectory(LogsDirectory);
             var start = CreateStart(node, ["src/server.js"]);
+            start.Environment.Remove("ELECTRON_RUN_AS_NODE");
+            if (Path.GetDirectoryName(node) is { } nodeDir && nodeDir.Length > 0)
+            {
+                start.Environment.TryGetValue("PATH", out var existingPath);
+                start.Environment["PATH"] = string.IsNullOrEmpty(existingPath) ? nodeDir : nodeDir + Path.PathSeparator + existingPath;
+            }
             Set(start, "WORKBUDDY_QQ_OWNER_QQ_ID", settings.OwnerQq);
             Set(start, "WORKBUDDY_QQ_BOT_QQ_ID", settings.BotQq);
             Set(start, "WORKBUDDY_QQ_HOST", "127.0.0.1");
@@ -67,6 +73,8 @@ internal sealed partial class GatewayRuntime(DesktopSettings settings) : IDispos
             Set(start, "ONEBOT_ACCESS_TOKEN", settings.OneBotToken);
             Set(start, "ONEBOT_API_BASE", "http://127.0.0.1:3000");
             Set(start, "WORKBUDDY_QQ_RUNTIME_DIR", RuntimeDirectory);
+            Set(start, "WORKBUDDY_QQ_DATA_DIR", Path.Combine(RuntimeDirectory, "qq-only-data"));
+            Set(start, "WORKBUDDY_QQ_WORKSPACE_DIR", Path.Combine(RuntimeDirectory, "workspace"));
             Set(start, "WORKBUDDY_QQ_SHARED_DATA_DIR", Path.Combine(RuntimeDirectory, "shared"));
             Set(start, "WORKBUDDY_QQ_WB_PYTHON", Python);
             Set(start, "WB_AGENT_CLI", CodeBuddy);
@@ -146,7 +154,9 @@ internal sealed partial class GatewayRuntime(DesktopSettings settings) : IDispos
         using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(cancellation));
         while (await reader.ReadLineAsync(cancellation) is { } line)
         {
-            if (line.StartsWith("data: ", StringComparison.Ordinal) && JsonNode.Parse(line[6..]) is JsonObject frame)
+            if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
+            var raw = line[5..].TrimStart();
+            if (raw.Length > 0 && JsonNode.Parse(raw) is JsonObject frame)
                 yield return frame;
         }
     }
@@ -162,6 +172,71 @@ internal sealed partial class GatewayRuntime(DesktopSettings settings) : IDispos
 
     public static Task PreparePythonAsync(Action<SetupProgress> progress) => WindowsDependencySetup.PrepareSdkAsync(
         PythonDirectory, Path.Combine(Gateway, "modules", "workbuddy-agent", "windows-requirements.txt"), progress);
+
+    public static Task<string> PrepareLoginCliAsync(Action<SetupProgress> progress) =>
+        WindowsDependencySetup.PrepareLoginCliAsync(PythonDirectory, progress);
+
+    public static string? FindExistingLoginCli()
+    {
+        if (!Directory.Exists(PythonDirectory)) return null;
+        return Directory.EnumerateDirectories(PythonDirectory, "login-cli-*")
+            .OrderByDescending(path => path, StringComparer.OrdinalIgnoreCase)
+            .Select(dir => Path.Combine(dir, "codebuddy.exe"))
+            .FirstOrDefault(File.Exists);
+    }
+
+    public static Dictionary<string, string> BuildCliEnvironment(IReadOnlyDictionary<string, string>? extra = null)
+    {
+        var env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (System.Collections.DictionaryEntry entry in Environment.GetEnvironmentVariables())
+        {
+            if (entry.Key is string key && entry.Value is string value)
+                env[key] = value;
+        }
+        env.Remove("ELECTRON_RUN_AS_NODE");
+        if (Node is { } node && Path.GetDirectoryName(node) is { } nodeDir)
+        {
+            env.TryGetValue("PATH", out var path);
+            env["PATH"] = string.IsNullOrEmpty(path) ? nodeDir : nodeDir + Path.PathSeparator + path;
+        }
+        ApplySystemProxy(env);
+        if (extra is not null)
+        {
+            foreach (var (key, value) in extra) env[key] = value;
+        }
+        return env;
+    }
+
+    private static void ApplySystemProxy(Dictionary<string, string> env)
+    {
+        try
+        {
+            var proxy = WebRequest.GetSystemWebProxy();
+            var hasAny = false;
+            hasAny |= TrySetProxyVar(env, proxy, new Uri("http://copilot.tencent.com"), "HTTP_PROXY", "http_proxy");
+            hasAny |= TrySetProxyVar(env, proxy, new Uri("https://copilot.tencent.com"), "HTTPS_PROXY", "https_proxy");
+            if (hasAny)
+            {
+                env.TryAdd("NO_PROXY", "127.0.0.1,localhost,::1");
+                env.TryAdd("no_proxy", "127.0.0.1,localhost,::1");
+            }
+        }
+        catch { }
+    }
+
+    private static bool TrySetProxyVar(Dictionary<string, string> env, IWebProxy proxy, Uri probeUri, string upperKey, string lowerKey)
+    {
+        if (env.ContainsKey(upperKey) || env.ContainsKey(lowerKey)) return false;
+        if (proxy.IsBypassed(probeUri)) return false;
+        var resolved = proxy.GetProxy(probeUri);
+        if (resolved is null || Uri.Compare(resolved, probeUri, UriComponents.SchemeAndServer, UriFormat.Unescaped, StringComparison.OrdinalIgnoreCase) == 0)
+            return false;
+        var address = resolved.GetLeftPart(UriPartial.Authority);
+        if (string.IsNullOrEmpty(address)) return false;
+        env[upperKey] = address;
+        env[lowerKey] = address;
+        return true;
+    }
 
     public static async Task OpenCodeBuddyAsync(Action<SetupProgress> progress)
     {
