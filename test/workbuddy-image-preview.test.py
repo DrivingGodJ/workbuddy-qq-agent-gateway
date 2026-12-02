@@ -213,6 +213,56 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsInstance(res, codebuddy_agent_sdk.PermissionResultDeny)
                 self.assertEqual(res.message, 'No permission handler provided')
 
+    async def test_model_catalog_auto_refresh_and_force_reprobe(self):
+        import codebuddy_agent_sdk
+        bridge = BRIDGE.Bridge()
+        responses = [
+            RuntimeError("Model __probe__ not found. Currently supported models:\n- model-a\n- model-b"),
+            RuntimeError("Model __probe__ not found. Currently supported models:\n- model-a\n- model-c\n- model-b"),
+            RuntimeError("temporary network failure"),
+        ]
+        call_count = 0
+
+        def fake_query(prompt=None, options=None):
+            nonlocal call_count
+            err = responses[min(call_count, len(responses) - 1)]
+            call_count += 1
+            async def gen():
+                raise err
+                yield None
+            return gen()
+
+        events = []
+        with patch.object(codebuddy_agent_sdk, 'query', side_effect=fake_query), \
+                patch.object(BRIDGE, 'emit', side_effect=events.append):
+            first = await bridge.model_list({})
+            self.assertEqual([item['model'] for item in first['data']], ['model-a', 'model-b'])
+            self.assertEqual(first['source'], 'live')
+            self.assertIsNotNone(first['updatedAt'])
+            self.assertEqual(events[-1]['method'], 'models/updated')
+
+            # Cached call within TTL does not re-probe
+            cached = await bridge.model_list({})
+            self.assertEqual(call_count, 1)
+            self.assertEqual([item['model'] for item in cached['data']], ['model-a', 'model-b'])
+
+            # Force refresh picks up newly added model-c
+            refreshed = await bridge.model_list({'force': True})
+            self.assertEqual(call_count, 2)
+            self.assertEqual([item['model'] for item in refreshed['data']], ['model-a', 'model-c', 'model-b'])
+
+            # Transient probe error preserves existing live models
+            preserved = await bridge.model_list({'force': True})
+            self.assertEqual(call_count, 3)
+            self.assertEqual([item['model'] for item in preserved['data']], ['model-a', 'model-c', 'model-b'])
+
+            # Expired TTL triggers automatic re-probe without force=True
+            responses.append(RuntimeError("Model __probe__ not found. Currently supported models:\n- model-d"))
+            bridge._last_probe_monotonic = time.monotonic() - (BRIDGE.MODEL_CACHE_TTL_S + 5)
+            expired_refresh = await bridge.model_list({})
+            self.assertEqual(call_count, 4)
+            self.assertEqual([item['model'] for item in expired_refresh['data']], ['model-d'])
+
 
 if __name__ == '__main__':
     unittest.main()

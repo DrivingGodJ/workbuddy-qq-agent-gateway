@@ -52,7 +52,7 @@ public sealed partial class MainWindow
             var source = ai.Text("modelCatalogSource");
             note.Text = source switch
             {
-                "account" => "",
+                "live" or "account" => "",
                 "cached" => "正在重试同步模型。",
                 _ => "登录 WorkBuddy 后同步模型。"
             };

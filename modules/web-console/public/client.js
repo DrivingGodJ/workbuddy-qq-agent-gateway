@@ -18,17 +18,18 @@ const els = Object.fromEntries([
   "addPrivateButton", "privateForm", "privateFriendCandidate", "reloadFriendCandidatesButton", "privateUserId", "privateDisplayName", "privateFormStatus", "savePrivateButton", "cancelPrivateButton",
   "hubStatus", "oneBotStatus", "engineStatus", "sessionDetails", "subscriptionDetails", "subscriptionCount", "subscriptionErrorBadge", "subscriptionList",
   "agentSettingsDetails", "agentSettingsSummary", "agentSettingsForm", "agentModel", "agentReasoningEffort",
-  "contextLinkForm", "contextLinkGroup", "contextLinkHint", "contextLinkStatus", "saveContextLinkButton", "sharedContextInfo",
+  "contextLinkForm", "contextLinkGroup", "contextLinkHint", "contextLinkStatus", "contextLinkActions", "discardContextLinkButton", "saveContextLinkButton", "sharedContextInfo",
   "agentContextTokenLimit", "agentPermissionMode", "agentCalendarRemindersEnabled", "agentHomeAssistantPermission",
   "groupAdminPermissions", "groupBotRoleBadge", "agentGroupEssenceEnabled", "agentGroupMuteEnabled", "groupAdminPermissionsHint",
   "agentModeExplanation",
   "speakerGreetingSettings", "speakerGreetingRows", "addSpeakerGreetingButton", "speakerGreetingsHint",
-  "agentSettingsHint", "agentSettingsStatus", "saveAgentSettingsButton",
+  "agentSettingsHint", "agentSettingsStatus", "agentSettingsActions", "discardAgentSettingsButton", "saveAgentSettingsButton",
   "personaDetails", "personaSummary", "personaPromptPreview",
   "personaNameForm", "personaNameInput", "personaNameStatus", "savePersonaNameButton",
   "personaCatchphraseForm", "personaCatchphraseRows", "personaCatchphraseStatus", "personaCatchphraseSaveStatus", "addPersonaCatchphraseButton", "savePersonaCatchphraseButton",
   "personaPortabilityBadge", "exportPersonaButton", "importPersonaButton", "resetPersonaButton", "importPersonaFileInput", "personaPortabilityStatus",
-  "stickerLabelDetails", "stickerLabelSummary", "stickerLabelForm", "stickerLabelModel", "stickerLabelStatus", "saveStickerLabelButton",
+  "stickerLabelDetails", "stickerLabelSummary", "stickerLabelForm", "stickerLabelModel", "stickerModelCatalogMeta", "refreshStickerModelsButton", "stickerLabelStatus", "saveStickerLabelButton",
+  "agentModelCatalogMeta", "refreshModelsButton",
   "addSubscriptionButton", "subscriptionForm", "subscriptionId", "subscriptionSource", "subscriptionIntake",
   "subscriptionDelayLabel", "subscriptionDelay", "subscriptionEnabled", "cancelSubscriptionButton",
   "threadId", "threadLockState", "threadCreatedAt", "lastActivityAt", "pendingCount", "workerState", "triggerState",
@@ -73,6 +74,7 @@ let personaNameDirty = false;
 let personaCatchphraseDirty = false;
 let personaCatchphraseSignature = "";
 let replySwitchSaving = false;
+let modelsRefreshing = false;
 let groupCandidatesLoading = false;
 let inputPreviewKey = "";
 let deletingTarget = null;
@@ -679,7 +681,7 @@ function renderAgentSettings(item) {
   const modelConfig = data.contextLink ? data.effectiveAgentConfig || config : config;
   const model = modelInfo(modelConfig.model);
   els.agentSettingsSummary.textContent = `${data.contextLink ? "共享群 · " : ""}${permissionModeLabel(config.permissionMode)} · ${model?.displayName || modelConfig.model || "默认"} · ${effortLabel(modelConfig.reasoningEffort)} · 自动化${config.calendarRemindersEnabled === false ? "关" : "开"}`;
-  const nextSignature = JSON.stringify([item.key, config, modelConfig, data.contextLink, data.botRole, data.isBotGroupAdmin, state?.ai?.availableModels, state?.ai?.contextTokenOptions, state?.ai?.permissionModeOptions, state?.ai?.homeAssistantPermissionOptions]);
+  const nextSignature = JSON.stringify([item.key, config, modelConfig, data.contextLink, data.botRole, data.isBotGroupAdmin, state?.ai?.availableModels, state?.ai?.modelCatalogSource, state?.ai?.modelCatalogUpdatedAt, state?.ai?.contextTokenOptions, state?.ai?.permissionModeOptions, state?.ai?.homeAssistantPermissionOptions]);
   const nextContextKey = `${item.key}:${data.contextLink?.groupId || ""}`;
   if ((!settingsDirty || settingsContextKey !== nextContextKey) && settingsSignature !== nextSignature) {
     populateModelOptions(modelConfig.model);
@@ -698,6 +700,7 @@ function renderAgentSettings(item) {
     settingsSignature = nextSignature;
   }
   updateParameterExplanation(item);
+  renderModelCatalogMeta();
   const busy = Boolean(settingsSavingKey === item.key || contextLinkDrafts.get(item.key)?.saving || data.busy || data.activeReply?.running || isSpeakerGreetingBusy(data));
   for (const control of [els.agentModel, els.agentReasoningEffort, els.agentContextTokenLimit]) control.disabled = busy || Boolean(data.contextLink);
   els.agentPermissionMode.disabled = busy;
@@ -727,7 +730,11 @@ function renderAgentSettings(item) {
     ? "小爱发言尚未配置，可以先保存停用的播报计划。"
     : !homeEnabled ? "开启智能家居与小爱发言权限后，计划才会播报。"
     : `按北京时间播报。天气${state?.ai?.speakerWeatherCity ? `使用${state.ai.speakerWeatherCity}当天预报` : "地点尚未配置"}。修改后请保存会话参数。`;
+  const savingConfig = settingsSavingKey === item.key;
+  els.agentSettingsActions.hidden = !settingsDirty && !savingConfig;
+  els.discardAgentSettingsButton.disabled = savingConfig;
   els.saveAgentSettingsButton.disabled = busy || !settingsDirty;
+  els.saveAgentSettingsButton.textContent = savingConfig ? "保存中…" : "保存修改";
   els.agentSettingsHint.textContent = busy
     ? "会话运行中暂不能修改权限；请先立即终止，或等待本轮结束。未保存的选择会保留。"
     : data.contextLink ? "模型、思考强度和压缩阈值继承关联群聊，请前往该群更改；下方权限只影响当前私聊。"
@@ -792,8 +799,10 @@ function renderContextLink(item) {
   els.contextLinkGroup.value = draft.groupId;
   const busy = Boolean(settingsSavingKey === item.key || data.busy || data.activeReply?.running || data.qzoneActivity || isSpeakerGreetingBusy(data) || data.contextQueue?.active || data.contextQueue?.queued?.length);
   els.contextLinkGroup.disabled = draft.saving;
+  els.contextLinkActions.hidden = !draft.dirty && !draft.saving;
+  els.discardContextLinkButton.disabled = draft.saving;
   els.saveContextLinkButton.disabled = draft.saving || busy || !draft.dirty || Boolean(draft.groupId && !groupIds.has(draft.groupId));
-  els.saveContextLinkButton.textContent = draft.saving ? "正在保存关联…" : "保存上下文关联";
+  els.saveContextLinkButton.textContent = draft.saving ? "保存中…" : "保存修改";
   els.contextLinkForm.setAttribute("aria-busy", String(draft.saving));
   els.contextLinkHint.textContent = busy
     ? "相关会话有运行或排队任务，请先终止相关任务，或等待队列结束后保存。未保存的选择会保留。"
@@ -837,7 +846,7 @@ function renderStickerLabelSettings() {
   const labeling = state?.qq?.stickers?.labeling || { model: "hy3" };
   const model = modelInfo(labeling.model);
   els.stickerLabelSummary.textContent = `${model?.displayName || labeling.model || "hy3"} · 两项共用`;
-  const nextSignature = JSON.stringify([labeling.model, state?.ai?.availableModels]);
+  const nextSignature = JSON.stringify([labeling.model, state?.ai?.availableModels, state?.ai?.modelCatalogSource, state?.ai?.modelCatalogUpdatedAt]);
   if (!stickerLabelDirty && stickerLabelSignature !== nextSignature) {
     const models = [...(state?.ai?.availableModels || [])];
     if (labeling.model && !models.some((item) => item.model === labeling.model)) {
@@ -849,7 +858,31 @@ function renderStickerLabelSettings() {
     els.stickerLabelModel.value = labeling.model || models[0]?.model || "";
     stickerLabelSignature = nextSignature;
   }
+  renderModelCatalogMeta();
   els.saveStickerLabelButton.disabled = !stickerLabelDirty;
+}
+
+function modelCatalogSummaryText() {
+  const ai = state?.ai || {};
+  const count = Array.isArray(ai.availableModels) ? ai.availableModels.length : 0;
+  const minutes = Math.max(1, Number(ai.modelCatalogAutoRefreshMinutes || 30));
+  if (ai.modelCatalogSource === "live") {
+    const updatedLabel = ai.modelCatalogUpdatedAt ? formatTime(ai.modelCatalogUpdatedAt) : "";
+    return updatedLabel
+      ? `每 ${minutes} 分钟自动更新 · ${count} 个可用 · ${updatedLabel} 同步`
+      : `每 ${minutes} 分钟自动更新 · ${count} 个可用`;
+  }
+  return "当前为兜底列表 · 将自动探测最新模型";
+}
+
+function renderModelCatalogMeta() {
+  const text = modelCatalogSummaryText();
+  if (els.agentModelCatalogMeta) els.agentModelCatalogMeta.textContent = text;
+  if (els.stickerModelCatalogMeta) els.stickerModelCatalogMeta.textContent = text;
+  for (const btn of document.querySelectorAll("[data-refresh-models]")) {
+    btn.disabled = modelsRefreshing;
+    btn.textContent = modelsRefreshing ? "刷新中…" : "刷新模型";
+  }
 }
 
 function populateModelOptions(selectedModel) {
@@ -921,11 +954,58 @@ function modelInfo(model) {
   return (state?.ai?.availableModels || []).find((item) => item.model === model) || null;
 }
 
+function normalizedSpeakerGreetingList(plans) {
+  return (Array.isArray(plans) ? plans : []).map((plan) => ({
+    id: String(plan.id || ""),
+    time: String(plan.time || ""),
+    days: [...(plan.days || [])].map(Number).sort((a, b) => a - b),
+    enabled: Boolean(plan.enabled),
+    weather: Boolean(plan.weather)
+  }));
+}
+
+function computeAgentSettingsDirty(item) {
+  if (!item || item.kind === "source") return false;
+  const data = item.data;
+  const config = data.agentConfig || {
+    model: state?.ai?.model,
+    reasoningEffort: state?.ai?.reasoningEffort,
+    contextTokenLimit: state?.ai?.autoCompactTokenLimit,
+    workingMode: "agent",
+    permissionMode: "workspaceWrite",
+    calendarRemindersEnabled: true,
+    homeAssistantPermission: "owner",
+    speakerGreetings: []
+  };
+  const modelConfig = data.contextLink ? data.effectiveAgentConfig || config : config;
+  if (!data.contextLink) {
+    const savedModel = String(modelConfig.model || els.agentModel.options[0]?.value || "");
+    const savedEffort = String(modelConfig.reasoningEffort || els.agentReasoningEffort.options[0]?.value || "");
+    const savedContext = String(modelConfig.contextTokenLimit ?? "auto");
+    if (String(els.agentModel.value || "") !== savedModel) return true;
+    if (String(els.agentReasoningEffort.value || "") !== savedEffort) return true;
+    if (String(els.agentContextTokenLimit.value || "") !== savedContext) return true;
+  }
+  const savedPerm = String(config.permissionMode || "workspaceWrite");
+  const savedCalendar = config.calendarRemindersEnabled !== false;
+  const savedHa = String(config.homeAssistantPermission || "owner");
+  if (String(els.agentPermissionMode.value || "") !== savedPerm) return true;
+  if (Boolean(els.agentCalendarRemindersEnabled.checked) !== savedCalendar) return true;
+  if (String(els.agentHomeAssistantPermission.value || "") !== savedHa) return true;
+  if (item.kind === "group") {
+    if (Boolean(els.agentGroupEssenceEnabled.checked) !== (config.groupEssenceEnabled === true)) return true;
+    if (Boolean(els.agentGroupMuteEnabled.checked) !== (config.groupMuteEnabled === true)) return true;
+  }
+  return JSON.stringify(normalizedSpeakerGreetingList(speakerGreetingDraft()))
+    !== JSON.stringify(normalizedSpeakerGreetingList(config.speakerGreetings));
+}
+
 function markSettingsDirty() {
-  settingsDirty = true;
-  els.agentSettingsStatus.textContent = "有未保存的修改";
+  const item = currentTarget();
+  settingsDirty = computeAgentSettingsDirty(item);
+  els.agentSettingsStatus.textContent = settingsDirty ? "有未保存的修改" : "";
   els.agentSettingsStatus.className = "form-status";
-  renderAgentSettings(currentTarget());
+  renderAgentSettings(item);
 }
 
 function renderConversation(item) {
@@ -1470,6 +1550,21 @@ async function retrySubscription(subscriptionId) {
   }
 }
 
+async function refreshModelCatalog() {
+  if (modelsRefreshing) return;
+  modelsRefreshing = true;
+  renderModelCatalogMeta();
+  try {
+    await api("/api/ai/models/refresh", { method: "POST", body: "{}" });
+    await refresh();
+  } catch (error) {
+    showError(error);
+  } finally {
+    modelsRefreshing = false;
+    renderModelCatalogMeta();
+  }
+}
+
 function selectTarget(key) {
   if (key !== selectedKey) {
     rememberCurrentScroll();
@@ -2003,6 +2098,12 @@ els.workspace.addEventListener("click", (event) => {
     retryCurrentConversation();
   }
 });
+document.addEventListener("click", (event) => {
+  const refreshModelsButton = event.target.closest("[data-refresh-models]");
+  if (refreshModelsButton) {
+    refreshModelCatalog();
+  }
+});
 els.resetButton.addEventListener("click", () => triggerResetConversation());
 els.cancelButton.addEventListener("click", async () => {
   const item = currentTarget();
@@ -2023,6 +2124,7 @@ els.agentContextTokenLimit.addEventListener("change", markSettingsDirty);
 els.agentPermissionMode.addEventListener("change", markSettingsDirty);
 els.agentHomeAssistantPermission.addEventListener("change", markSettingsDirty);
 els.speakerGreetingRows.addEventListener("change", markSettingsDirty);
+els.speakerGreetingRows.addEventListener("input", markSettingsDirty);
 els.speakerGreetingRows.addEventListener("click", (event) => {
   const button = event.target.closest(".greeting-remove");
   if (!button) return;
@@ -2064,6 +2166,26 @@ els.contextLinkGroup.addEventListener("change", () => {
   draft.message = draft.dirty ? "有未保存的上下文关联" : "";
   draft.error = false;
   renderContextLink(item);
+});
+els.discardContextLinkButton.addEventListener("click", () => {
+  const item = currentTarget();
+  if (item?.kind !== "private") return;
+  const draft = contextLinkDrafts.get(item.key);
+  if (!draft || draft.saving) return;
+  draft.groupId = String(item.data.contextLink?.groupId || "");
+  draft.dirty = false;
+  draft.message = "";
+  draft.error = false;
+  renderContextLink(item);
+});
+els.discardAgentSettingsButton.addEventListener("click", () => {
+  const item = currentTarget();
+  if (!item || settingsSavingKey) return;
+  settingsDirty = false;
+  settingsSignature = "";
+  els.agentSettingsStatus.textContent = "";
+  els.agentSettingsStatus.className = "form-status";
+  renderAgentSettings(item);
 });
 els.contextLinkForm.addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -2162,7 +2284,6 @@ els.agentSettingsForm.addEventListener("submit", async (event) => {
     }
   } finally {
     settingsSavingKey = "";
-    els.saveAgentSettingsButton.textContent = "保存会话参数";
     renderAgentSettings(currentTarget());
   }
 });

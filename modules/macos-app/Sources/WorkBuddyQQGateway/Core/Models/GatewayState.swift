@@ -31,6 +31,24 @@ public struct AIModelDescriptor: Codable, Hashable, Sendable, Identifiable {
     public var defaultReasoningEffort: String?
     public var reasoningCapabilitySource: String?
     public var supportedReasoningEfforts: [ReasoningEffortOption]?
+
+    public init(
+        model: String,
+        displayName: String? = nil,
+        description: String? = nil,
+        isDefault: Bool? = nil,
+        defaultReasoningEffort: String? = nil,
+        reasoningCapabilitySource: String? = nil,
+        supportedReasoningEfforts: [ReasoningEffortOption]? = nil
+    ) {
+        self.model = model
+        self.displayName = displayName
+        self.description = description
+        self.isDefault = isDefault
+        self.defaultReasoningEffort = defaultReasoningEffort
+        self.reasoningCapabilitySource = reasoningCapabilitySource
+        self.supportedReasoningEfforts = supportedReasoningEfforts
+    }
 }
 
 public struct ContextTokenOption: Codable, Hashable, Sendable, Identifiable {
@@ -55,11 +73,22 @@ public struct AIStateConfig: Codable, Sendable, Equatable {
     public var persistentThreads: Bool?
     public var autoCompactTokenScope: String?
     public var availableModels: [AIModelDescriptor]?
+    public var modelCatalogSource: String?
+    public var modelCatalogUpdatedAt: String?
+    public var modelCatalogAutoRefreshMinutes: Int?
     public var contextTokenOptions: [ContextTokenOption]?
     public var permissionModeOptions: [PermissionOption]?
     public var homeAssistantPermissionOptions: [PermissionOption]?
     public var speakerGreetingsAvailable: Bool?
     public var speakerWeatherCity: String?
+}
+
+public struct ModelCatalogRefreshResponse: Codable, Sendable, Equatable {
+    public var ok: Bool?
+    public var count: Int?
+    public var source: String?
+    public var updatedAt: String?
+    public var availableModels: [AIModelDescriptor]?
 }
 
 public struct GatewayEventItem: Codable, Sendable, Equatable, Identifiable {

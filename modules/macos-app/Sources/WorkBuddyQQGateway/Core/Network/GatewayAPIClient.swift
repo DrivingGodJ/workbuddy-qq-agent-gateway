@@ -260,6 +260,11 @@ public actor GatewayAPIClient {
         try await postEmpty("/api/qq/subscriptions/\(encoded(id))/retry")
     }
 
+    public func refreshAvailableModels() async throws -> ModelCatalogRefreshResponse {
+        struct EmptyBody: Encodable {}
+        return try await post("/api/ai/models/refresh", body: EmptyBody())
+    }
+
     // MARK: - Persona & Portability
 
     public func updatePersonaName(_ name: String) async throws -> PersonaNameUpdateResponse {

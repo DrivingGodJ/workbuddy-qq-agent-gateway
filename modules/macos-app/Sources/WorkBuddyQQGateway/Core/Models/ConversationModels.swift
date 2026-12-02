@@ -521,3 +521,93 @@ public struct AvailableFriendCandidate: Codable, Equatable, Sendable, Identifiab
         return "QQ \(userId)"
     }
 }
+
+public struct ConversationConfigDraft: Equatable, Sendable {
+    public var model: String
+    public var effort: String
+    public var contextLimit: ContextTokenLimit
+    public var permissionMode: String
+    public var calendarEnabled: Bool
+    public var haPermission: String
+    public var groupEssenceEnabled: Bool
+    public var groupMuteEnabled: Bool
+    public var greetings: [SpeakerGreetingPlan]
+
+    public init(
+        model: String,
+        effort: String,
+        contextLimit: ContextTokenLimit,
+        permissionMode: String,
+        calendarEnabled: Bool,
+        haPermission: String,
+        groupEssenceEnabled: Bool,
+        groupMuteEnabled: Bool,
+        greetings: [SpeakerGreetingPlan]
+    ) {
+        self.model = model
+        self.effort = effort
+        self.contextLimit = contextLimit
+        self.permissionMode = permissionMode
+        self.calendarEnabled = calendarEnabled
+        self.haPermission = haPermission
+        self.groupEssenceEnabled = groupEssenceEnabled
+        self.groupMuteEnabled = groupMuteEnabled
+        self.greetings = Self.normalizedGreetings(greetings)
+    }
+
+    public init(target: ConversationTarget, aiDefaults: AIStateConfig?) {
+        let cfg = target.effectiveConfig
+        self.init(
+            model: cfg.model ?? aiDefaults?.model ?? "auto",
+            effort: cfg.reasoningEffort ?? aiDefaults?.reasoningEffort ?? "auto",
+            contextLimit: cfg.contextTokenLimit ?? .auto,
+            permissionMode: cfg.permissionMode ?? "workspaceWrite",
+            calendarEnabled: cfg.calendarRemindersEnabled ?? false,
+            haPermission: cfg.homeAssistantPermission ?? "owner",
+            groupEssenceEnabled: cfg.groupEssenceEnabled ?? false,
+            groupMuteEnabled: cfg.groupMuteEnabled ?? false,
+            greetings: cfg.speakerGreetings ?? []
+        )
+    }
+
+    public static func normalizedGreetings(_ plans: [SpeakerGreetingPlan]) -> [SpeakerGreetingPlan] {
+        plans.map {
+            SpeakerGreetingPlan(
+                id: $0.id,
+                time: $0.time,
+                days: $0.days.sorted(),
+                enabled: $0.enabled,
+                weather: $0.weather
+            )
+        }
+    }
+
+    public func hasChanges(
+        comparedTo baseline: ConversationConfigDraft,
+        isSharedPrivate: Bool,
+        isGroup: Bool
+    ) -> Bool {
+        if permissionMode != baseline.permissionMode
+            || calendarEnabled != baseline.calendarEnabled
+            || haPermission != baseline.haPermission
+            || Self.normalizedGreetings(greetings) != Self.normalizedGreetings(baseline.greetings)
+        {
+            return true
+        }
+        if !isSharedPrivate {
+            if model != baseline.model || effort != baseline.effort || contextLimit != baseline.contextLimit {
+                return true
+            }
+        }
+        if isGroup {
+            if groupEssenceEnabled != baseline.groupEssenceEnabled || groupMuteEnabled != baseline.groupMuteEnabled {
+                return true
+            }
+        }
+        return false
+    }
+
+    public static func hasContextLinkChanges(draftGroupId: String, target: ConversationTarget) -> Bool {
+        target.targetType == "private" && draftGroupId != (target.contextLink?.groupId ?? "")
+    }
+}

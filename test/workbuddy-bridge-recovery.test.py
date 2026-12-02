@@ -82,22 +82,20 @@ class BridgeRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 is_error=True, num_turns=0, session_id="catalog-fixture", errors=[next(responses)])
 
         with patch("codebuddy_agent_sdk.query", query):
-            initial = await bridge.model_list({"refreshAccount": True})
+            initial = await bridge.model_list({})
             self.assertEqual(initial["source"], "fallback")
             self.assertFalse(bridge.account["loggedIn"])
-            self.assertEqual((await bridge.model_list({"refreshAccount": True}))["source"], "fallback")
 
-            bridge.next_model_probe_at = 0.0
-            signed_in = await bridge.model_list({"refreshAccount": True})
-            self.assertEqual(signed_in["source"], "account")
+            signed_in = await bridge.model_list({})
+            self.assertEqual(signed_in["source"], "live")
             self.assertEqual([model["id"] for model in signed_in["data"]], ["auto", "gpt-5.6-sol"])
             self.assertTrue(bridge.account["loggedIn"])
 
-            latest = await bridge.model_list({"refreshAccount": True, "force": True})
+            latest = await bridge.model_list({"force": True})
             self.assertEqual([model["id"] for model in latest["data"]], ["auto", "new-model"])
-            cached = await bridge.model_list({"refreshAccount": True, "force": True})
-            self.assertEqual(cached["source"], "cached")
-            self.assertEqual([model["id"] for model in cached["data"]], ["auto", "new-model"])
+            preserved = await bridge.model_list({"force": True})
+            self.assertEqual(preserved["source"], "live")
+            self.assertEqual([model["id"] for model in preserved["data"]], ["auto", "new-model"])
 
     async def test_terminal_empty_stream_retires_client_without_replaying_or_completing(self) -> None:
         from codebuddy_agent_sdk import ResultMessage
