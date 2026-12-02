@@ -193,7 +193,13 @@
                   <p id="contextLinkHelp" class="field-note">绑定后共用群聊的模型上下文和工作区；群聊、私聊仍分别读取和发送，触发任务按顺序排队。原私聊会话搁置保留。</p>
                   <p id="contextLinkHint" class="field-note">解绑后恢复原私聊会话；已进入群上下文的私聊内容无法从群会话中抹除。文件、家居和通知自动化权限仍按各渠道单独设置。</p>
                   <p id="contextLinkStatus" class="form-status" role="status" aria-live="polite"></p>
-                  <button id="saveContextLinkButton" class="button primary full-button" type="submit" disabled>保存上下文关联</button>
+                  <div id="contextLinkActions" class="dirty-action-bar" hidden>
+                    <span class="dirty-action-label">关联群聊已修改，尚未保存</span>
+                    <div class="dirty-action-buttons">
+                      <button id="discardContextLinkButton" class="button ghost" type="button">放弃修改</button>
+                      <button id="saveContextLinkButton" class="button primary" type="submit" disabled>保存修改</button>
+                    </div>
+                  </div>
                 </form>
                 <form id="agentSettingsForm" class="agent-settings-form">
                   <label for="agentModel">模型
@@ -242,7 +248,13 @@
                   <div id="agentModeExplanation" class="parameter-explanation" aria-live="polite"></div>
                   <p id="agentSettingsHint" class="form-hint">保存后从下一轮起生效；历史 thread 不变。</p>
                   <p id="agentSettingsStatus" class="form-status" role="status" aria-live="polite"></p>
-                  <button id="saveAgentSettingsButton" class="button primary full-button" type="submit" disabled>保存会话参数</button>
+                  <div id="agentSettingsActions" class="dirty-action-bar sticky-dirty-actions" hidden>
+                    <span class="dirty-action-label">有未保存的参数修改</span>
+                    <div class="dirty-action-buttons">
+                      <button id="discardAgentSettingsButton" class="button ghost" type="button">放弃修改</button>
+                      <button id="saveAgentSettingsButton" class="button primary" type="submit" disabled>保存修改</button>
+                    </div>
+                  </div>
                 </form>
               </div>
             </section>

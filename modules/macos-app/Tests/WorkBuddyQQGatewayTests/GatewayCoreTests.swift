@@ -862,4 +862,74 @@ struct GatewayCoreTests {
         #expect(refreshed.source == "live")
         #expect(refreshed.availableModels?.map(\.model) == ["hy4std", "glm-5.4"])
     }
+
+    @Test("ConversationConfigDraft tracks dirty fields accurately and isolates context-link changes")
+    func conversationConfigDraftDirtyDetection() throws {
+        let groupJson = """
+        {
+          "groupId": "999999",
+          "replyEnabled": true,
+          "targetType": "group",
+          "targetId": "999999",
+          "agentConfig": {
+            "model": "hy4std",
+            "reasoningEffort": "auto",
+            "contextTokenLimit": "auto",
+            "permissionMode": "workspaceWrite",
+            "calendarRemindersEnabled": true,
+            "homeAssistantPermission": "owner",
+            "groupEssenceEnabled": false,
+            "groupMuteEnabled": false,
+            "speakerGreetings": [
+              { "id": "p1", "time": "08:00", "days": [5, 1], "enabled": true, "weather": false }
+            ]
+          }
+        }
+        """
+        let groupTarget = try JSONDecoder().decode(ConversationTarget.self, from: Data(groupJson.utf8))
+        let baseline = ConversationConfigDraft(target: groupTarget, aiDefaults: nil)
+        var draft = baseline
+        #expect(!draft.hasChanges(comparedTo: baseline, isSharedPrivate: false, isGroup: true))
+
+        // Unsorted weekdays in greeting compare equal after normalization.
+        draft.greetings[0].days = [1, 5]
+        #expect(!draft.hasChanges(comparedTo: baseline, isSharedPrivate: false, isGroup: true))
+
+        draft.model = "glm-5.4"
+        #expect(draft.hasChanges(comparedTo: baseline, isSharedPrivate: false, isGroup: true))
+        draft.model = "hy4std"
+        #expect(!draft.hasChanges(comparedTo: baseline, isSharedPrivate: false, isGroup: true))
+
+        draft.groupEssenceEnabled = true
+        #expect(draft.hasChanges(comparedTo: baseline, isSharedPrivate: false, isGroup: true))
+        // Non-group targets ignore group-only flags.
+        #expect(!draft.hasChanges(comparedTo: baseline, isSharedPrivate: false, isGroup: false))
+
+        let privateJson = """
+        {
+          "groupId": "10001",
+          "replyEnabled": true,
+          "targetType": "private",
+          "targetId": "10001",
+          "contextLink": { "groupId": "999999", "groupName": "测试群" },
+          "agentConfig": {
+            "model": "hy4std",
+            "reasoningEffort": "auto",
+            "contextTokenLimit": "auto",
+            "permissionMode": "workspaceWrite"
+          }
+        }
+        """
+        let privateTarget = try JSONDecoder().decode(ConversationTarget.self, from: Data(privateJson.utf8))
+        let privateBaseline = ConversationConfigDraft(target: privateTarget, aiDefaults: nil)
+        var privateDraft = privateBaseline
+        privateDraft.model = "other-model"
+        // Shared private ignores inherited model/effort/context differences.
+        #expect(!privateDraft.hasChanges(comparedTo: privateBaseline, isSharedPrivate: true, isGroup: false))
+
+        #expect(!ConversationConfigDraft.hasContextLinkChanges(draftGroupId: "999999", target: privateTarget))
+        #expect(ConversationConfigDraft.hasContextLinkChanges(draftGroupId: "", target: privateTarget))
+        #expect(ConversationConfigDraft.hasContextLinkChanges(draftGroupId: "888888", target: privateTarget))
+        #expect(!ConversationConfigDraft.hasContextLinkChanges(draftGroupId: "888888", target: groupTarget))
+    }
 }

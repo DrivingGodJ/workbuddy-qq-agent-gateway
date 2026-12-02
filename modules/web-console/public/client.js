@@ -18,12 +18,12 @@ const els = Object.fromEntries([
   "addPrivateButton", "privateForm", "privateFriendCandidate", "reloadFriendCandidatesButton", "privateUserId", "privateDisplayName", "privateFormStatus", "savePrivateButton", "cancelPrivateButton",
   "hubStatus", "oneBotStatus", "engineStatus", "sessionDetails", "subscriptionDetails", "subscriptionCount", "subscriptionErrorBadge", "subscriptionList",
   "agentSettingsDetails", "agentSettingsSummary", "agentSettingsForm", "agentModel", "agentReasoningEffort",
-  "contextLinkForm", "contextLinkGroup", "contextLinkHint", "contextLinkStatus", "saveContextLinkButton", "sharedContextInfo",
+  "contextLinkForm", "contextLinkGroup", "contextLinkHint", "contextLinkStatus", "contextLinkActions", "discardContextLinkButton", "saveContextLinkButton", "sharedContextInfo",
   "agentContextTokenLimit", "agentPermissionMode", "agentCalendarRemindersEnabled", "agentHomeAssistantPermission",
   "groupAdminPermissions", "groupBotRoleBadge", "agentGroupEssenceEnabled", "agentGroupMuteEnabled", "groupAdminPermissionsHint",
   "agentModeExplanation",
   "speakerGreetingSettings", "speakerGreetingRows", "addSpeakerGreetingButton", "speakerGreetingsHint",
-  "agentSettingsHint", "agentSettingsStatus", "saveAgentSettingsButton",
+  "agentSettingsHint", "agentSettingsStatus", "agentSettingsActions", "discardAgentSettingsButton", "saveAgentSettingsButton",
   "personaDetails", "personaSummary", "personaPromptPreview",
   "personaNameForm", "personaNameInput", "personaNameStatus", "savePersonaNameButton",
   "personaCatchphraseForm", "personaCatchphraseRows", "personaCatchphraseStatus", "personaCatchphraseSaveStatus", "addPersonaCatchphraseButton", "savePersonaCatchphraseButton",
@@ -723,7 +723,11 @@ function renderAgentSettings(item) {
     ? "小爱发言尚未配置，可以先保存停用的播报计划。"
     : !homeEnabled ? "开启智能家居与小爱发言权限后，计划才会播报。"
     : `按北京时间播报。天气${state?.ai?.speakerWeatherCity ? `使用${state.ai.speakerWeatherCity}当天预报` : "地点尚未配置"}。修改后请保存会话参数。`;
+  const savingConfig = settingsSavingKey === item.key;
+  els.agentSettingsActions.hidden = !settingsDirty && !savingConfig;
+  els.discardAgentSettingsButton.disabled = savingConfig;
   els.saveAgentSettingsButton.disabled = busy || !settingsDirty;
+  els.saveAgentSettingsButton.textContent = savingConfig ? "保存中…" : "保存修改";
   els.agentSettingsHint.textContent = busy
     ? "会话运行中暂不能修改权限；请先立即终止，或等待本轮结束。未保存的选择会保留。"
     : data.contextLink ? "模型、思考强度和压缩阈值继承关联群聊，请前往该群更改；下方权限只影响当前私聊。"
@@ -788,8 +792,10 @@ function renderContextLink(item) {
   els.contextLinkGroup.value = draft.groupId;
   const busy = Boolean(settingsSavingKey === item.key || data.busy || data.activeReply?.running || data.qzoneActivity || isSpeakerGreetingBusy(data) || data.contextQueue?.active || data.contextQueue?.queued?.length);
   els.contextLinkGroup.disabled = draft.saving;
+  els.contextLinkActions.hidden = !draft.dirty && !draft.saving;
+  els.discardContextLinkButton.disabled = draft.saving;
   els.saveContextLinkButton.disabled = draft.saving || busy || !draft.dirty || Boolean(draft.groupId && !groupIds.has(draft.groupId));
-  els.saveContextLinkButton.textContent = draft.saving ? "正在保存关联…" : "保存上下文关联";
+  els.saveContextLinkButton.textContent = draft.saving ? "保存中…" : "保存修改";
   els.contextLinkForm.setAttribute("aria-busy", String(draft.saving));
   els.contextLinkHint.textContent = busy
     ? "相关会话有运行或排队任务，请先终止相关任务，或等待队列结束后保存。未保存的选择会保留。"
@@ -941,11 +947,58 @@ function modelInfo(model) {
   return (state?.ai?.availableModels || []).find((item) => item.model === model) || null;
 }
 
+function normalizedSpeakerGreetingList(plans) {
+  return (Array.isArray(plans) ? plans : []).map((plan) => ({
+    id: String(plan.id || ""),
+    time: String(plan.time || ""),
+    days: [...(plan.days || [])].map(Number).sort((a, b) => a - b),
+    enabled: Boolean(plan.enabled),
+    weather: Boolean(plan.weather)
+  }));
+}
+
+function computeAgentSettingsDirty(item) {
+  if (!item || item.kind === "source") return false;
+  const data = item.data;
+  const config = data.agentConfig || {
+    model: state?.ai?.model,
+    reasoningEffort: state?.ai?.reasoningEffort,
+    contextTokenLimit: state?.ai?.autoCompactTokenLimit,
+    workingMode: "agent",
+    permissionMode: "workspaceWrite",
+    calendarRemindersEnabled: true,
+    homeAssistantPermission: "owner",
+    speakerGreetings: []
+  };
+  const modelConfig = data.contextLink ? data.effectiveAgentConfig || config : config;
+  if (!data.contextLink) {
+    const savedModel = String(modelConfig.model || els.agentModel.options[0]?.value || "");
+    const savedEffort = String(modelConfig.reasoningEffort || els.agentReasoningEffort.options[0]?.value || "");
+    const savedContext = String(modelConfig.contextTokenLimit ?? "auto");
+    if (String(els.agentModel.value || "") !== savedModel) return true;
+    if (String(els.agentReasoningEffort.value || "") !== savedEffort) return true;
+    if (String(els.agentContextTokenLimit.value || "") !== savedContext) return true;
+  }
+  const savedPerm = String(config.permissionMode || "workspaceWrite");
+  const savedCalendar = config.calendarRemindersEnabled !== false;
+  const savedHa = String(config.homeAssistantPermission || "owner");
+  if (String(els.agentPermissionMode.value || "") !== savedPerm) return true;
+  if (Boolean(els.agentCalendarRemindersEnabled.checked) !== savedCalendar) return true;
+  if (String(els.agentHomeAssistantPermission.value || "") !== savedHa) return true;
+  if (item.kind === "group") {
+    if (Boolean(els.agentGroupEssenceEnabled.checked) !== (config.groupEssenceEnabled === true)) return true;
+    if (Boolean(els.agentGroupMuteEnabled.checked) !== (config.groupMuteEnabled === true)) return true;
+  }
+  return JSON.stringify(normalizedSpeakerGreetingList(speakerGreetingDraft()))
+    !== JSON.stringify(normalizedSpeakerGreetingList(config.speakerGreetings));
+}
+
 function markSettingsDirty() {
-  settingsDirty = true;
-  els.agentSettingsStatus.textContent = "有未保存的修改";
+  const item = currentTarget();
+  settingsDirty = computeAgentSettingsDirty(item);
+  els.agentSettingsStatus.textContent = settingsDirty ? "有未保存的修改" : "";
   els.agentSettingsStatus.className = "form-status";
-  renderAgentSettings(currentTarget());
+  renderAgentSettings(item);
 }
 
 function renderConversation(item) {
@@ -2064,6 +2117,7 @@ els.agentContextTokenLimit.addEventListener("change", markSettingsDirty);
 els.agentPermissionMode.addEventListener("change", markSettingsDirty);
 els.agentHomeAssistantPermission.addEventListener("change", markSettingsDirty);
 els.speakerGreetingRows.addEventListener("change", markSettingsDirty);
+els.speakerGreetingRows.addEventListener("input", markSettingsDirty);
 els.speakerGreetingRows.addEventListener("click", (event) => {
   const button = event.target.closest(".greeting-remove");
   if (!button) return;
@@ -2105,6 +2159,26 @@ els.contextLinkGroup.addEventListener("change", () => {
   draft.message = draft.dirty ? "有未保存的上下文关联" : "";
   draft.error = false;
   renderContextLink(item);
+});
+els.discardContextLinkButton.addEventListener("click", () => {
+  const item = currentTarget();
+  if (item?.kind !== "private") return;
+  const draft = contextLinkDrafts.get(item.key);
+  if (!draft || draft.saving) return;
+  draft.groupId = String(item.data.contextLink?.groupId || "");
+  draft.dirty = false;
+  draft.message = "";
+  draft.error = false;
+  renderContextLink(item);
+});
+els.discardAgentSettingsButton.addEventListener("click", () => {
+  const item = currentTarget();
+  if (!item || settingsSavingKey) return;
+  settingsDirty = false;
+  settingsSignature = "";
+  els.agentSettingsStatus.textContent = "";
+  els.agentSettingsStatus.className = "form-status";
+  renderAgentSettings(item);
 });
 els.contextLinkForm.addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -2203,7 +2277,6 @@ els.agentSettingsForm.addEventListener("submit", async (event) => {
     }
   } finally {
     settingsSavingKey = "";
-    els.saveAgentSettingsButton.textContent = "保存会话参数";
     renderAgentSettings(currentTarget());
   }
 });

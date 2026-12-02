@@ -43,15 +43,19 @@ struct ConversationInspector: View {
 
             Divider()
 
-            ScrollView {
-                switch selectedTab {
-                case .settings:
-                    ConversationConfigTab(target: target, appState: appState)
-                case .subscriptions:
+            switch selectedTab {
+            case .settings:
+                ConversationConfigTab(target: target, appState: appState)
+            case .subscriptions:
+                ScrollView {
                     ConversationSubscriptionsTab(target: target, appState: appState)
-                case .session:
+                }
+            case .session:
+                ScrollView {
                     ConversationMaintenanceTab(target: target, appState: appState)
-                case .diagnostics:
+                }
+            case .diagnostics:
+                ScrollView {
                     ConversationDiagnosticsTab(target: target, appState: appState)
                 }
             }
@@ -76,8 +80,13 @@ private struct ConversationConfigTab: View {
     @State private var groupMuteEnabled: Bool = false
     @State private var greetings: [SpeakerGreetingPlan] = []
     @State private var contextLinkGroupId: String = ""
+    @State private var baselineDraft: ConversationConfigDraft?
+    @State private var isSyncingForm = false
     @State private var showContextLinkConfirm = false
-    @State private var isSaving = false
+    @State private var isSavingConfig = false
+    @State private var isSavingContextLink = false
+    @State private var contextLinkStatusMessage: String?
+    @State private var contextLinkErrorMessage: String?
     @State private var statusMessage: String?
     @State private var errorMessage: String?
 
@@ -139,28 +148,110 @@ private struct ConversationConfigTab: View {
     private var hasMissingWeekdays: Bool { canEditSpeakerPlans && greetings.contains { $0.days.isEmpty } }
     private var weatherCity: String? { appState.gatewayState?.ai?.speakerWeatherCity }
 
+    private var savedBaselineDraft: ConversationConfigDraft {
+        baselineDraft ?? ConversationConfigDraft(target: target, aiDefaults: appState.gatewayState?.ai)
+    }
+
+    private var currentConfigDraft: ConversationConfigDraft {
+        ConversationConfigDraft(
+            model: model,
+            effort: effort,
+            contextLimit: contextLimit,
+            permissionMode: permissionMode,
+            calendarEnabled: calendarReady ? calendarEnabled : savedBaselineDraft.calendarEnabled,
+            haPermission: haReady ? haPermission : savedBaselineDraft.haPermission,
+            groupEssenceEnabled: (target.targetType == "group" && (botIsGroupAdmin || groupEssenceEnabled))
+                ? groupEssenceEnabled
+                : savedBaselineDraft.groupEssenceEnabled,
+            groupMuteEnabled: (target.targetType == "group" && (botIsGroupAdmin || groupMuteEnabled))
+                ? groupMuteEnabled
+                : savedBaselineDraft.groupMuteEnabled,
+            greetings: canEditSpeakerPlans ? greetings : savedBaselineDraft.greetings
+        )
+    }
+
+    private var hasConfigChanges: Bool {
+        currentConfigDraft.hasChanges(
+            comparedTo: savedBaselineDraft,
+            isSharedPrivate: target.targetType == "private" && target.contextLink != nil,
+            isGroup: target.targetType == "group"
+        )
+    }
+
+    private var hasContextLinkChanges: Bool {
+        ConversationConfigDraft.hasContextLinkChanges(draftGroupId: contextLinkGroupId, target: target)
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            if target.targetType == "private" {
-                GroupBox("共享群聊上下文") {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Picker("关联群聊", selection: $contextLinkGroupId) {
-                            Text("独立私聊").tag("")
-                            ForEach(appState.sortedGroups) { grp in
-                                Text("\(grp.resolvedTitle) · \(grp.targetId)").tag(grp.targetId)
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if target.targetType == "private" {
+                        GroupBox("共享群聊上下文") {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Picker("关联群聊", selection: $contextLinkGroupId) {
+                                    Text("独立私聊").tag("")
+                                    ForEach(appState.sortedGroups) { grp in
+                                        Text("\(grp.resolvedTitle) · \(grp.targetId)").tag(grp.targetId)
+                                    }
+                                }
+                                .disabled(isSavingContextLink || isSavingConfig)
+
+                                Text("绑定后共用群聊模型上下文与工作区，模型/思考/压缩阈值将锁定跟随群设置。")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+
+                                if let contextLinkErrorMessage {
+                                    ErrorBannerView(message: contextLinkErrorMessage)
+                                }
+                                if let contextLinkStatusMessage {
+                                    InfoBannerView(message: contextLinkStatusMessage)
+                                }
+
+                                if hasContextLinkChanges || isSavingContextLink {
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        Text(
+                                            isSavingContextLink
+                                                ? "正在保存关联群聊…"
+                                                : (isBusy ? "会话运行或排队中，暂不可保存" : "关联群聊已修改，尚未保存")
+                                        )
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(isBusy ? .orange : .accentColor)
+
+                                        HStack(spacing: 8) {
+                                            Button("放弃修改") {
+                                                discardContextLinkChanges()
+                                            }
+                                            .buttonStyle(.bordered)
+                                            .controlSize(.small)
+                                            .disabled(isSavingContextLink)
+
+                                            Spacer(minLength: 0)
+
+                                            Button {
+                                                showContextLinkConfirm = true
+                                            } label: {
+                                                HStack(spacing: 5) {
+                                                    if isSavingContextLink {
+                                                        ProgressView().controlSize(.mini)
+                                                    }
+                                                    Text(isSavingContextLink ? "保存中…" : "保存修改")
+                                                }
+                                            }
+                                            .buttonStyle(.borderedProminent)
+                                            .controlSize(.small)
+                                            .disabled(isSavingContextLink || isSavingConfig || isBusy)
+                                        }
+                                    }
+                                    .padding(8)
+                                    .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
+                                    .transition(.move(edge: .top).combined(with: .opacity))
+                                }
                             }
+                            .padding(6)
+                            .animation(.snappy(duration: 0.2), value: hasContextLinkChanges || isSavingContextLink)
                         }
-                        Text("绑定后共用群聊模型上下文与工作区，模型/思考/压缩阈值将锁定跟随群设置。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Button("保存上下文关联") {
-                            showContextLinkConfirm = true
-                        }
-                        .disabled(isSaving || isBusy || contextLinkGroupId == (target.contextLink?.groupId ?? ""))
                     }
-                    .padding(6)
-                }
-            }
 
             GroupBox("模型与执行权限") {
                 VStack(alignment: .leading, spacing: 10) {
@@ -171,6 +262,7 @@ private struct ConversationConfigTab: View {
                     }
                     .disabled(isSharedPrivate)
                     .onChange(of: model) { _, _ in
+                        guard !isSyncingForm else { return }
                         if !supportedEfforts.contains(where: { $0.reasoningEffort == effort }) {
                             effort = supportedEfforts.first?.reasoningEffort ?? "auto"
                         }
@@ -234,7 +326,7 @@ private struct ConversationConfigTab: View {
 
                     Toggle("日历与待办自动化权限", isOn: calendarReady ? $calendarEnabled : .constant(false))
                         .font(.callout)
-                        .disabled(!calendarReady || isSaving || isBusy)
+                        .disabled(!calendarReady || isSavingConfig || isSavingContextLink || isBusy)
                     if !calendarReady {
                         permissionHelp("需要为老代授予日历与提醒事项的完全访问权限。")
                     }
@@ -244,7 +336,7 @@ private struct ConversationConfigTab: View {
                             Text(opt.label).tag(opt.value)
                         }
                     }
-                    .disabled(!haReady || isSaving || isBusy)
+                    .disabled(!haReady || isSavingConfig || isSavingContextLink || isBusy)
                     if !haReady {
                         permissionHelp(appState.homeAssistantReadiness?.reason ?? "网关尚未确认 Home Assistant 连接。")
                     }
@@ -259,7 +351,7 @@ private struct ConversationConfigTab: View {
                             "允许设置精华消息",
                             isOn: (botIsGroupAdmin || groupEssenceEnabled) ? $groupEssenceEnabled : .constant(false)
                         )
-                        .disabled((!botIsGroupAdmin && !groupEssenceEnabled) || isSaving || isBusy)
+                        .disabled((!botIsGroupAdmin && !groupEssenceEnabled) || isSavingConfig || isSavingContextLink || isBusy)
                         Text("开启后自动在系统提示词中引导机器人将优质或重要消息设为精华，无需每次手动授权。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -268,7 +360,7 @@ private struct ConversationConfigTab: View {
                             "允许管理群禁言（违反公序良俗酌情禁言）",
                             isOn: (botIsGroupAdmin || groupMuteEnabled) ? $groupMuteEnabled : .constant(false)
                         )
-                        .disabled((!botIsGroupAdmin && !groupMuteEnabled) || isSaving || isBusy)
+                        .disabled((!botIsGroupAdmin && !groupMuteEnabled) || isSavingConfig || isSavingContextLink || isBusy)
                         Text("开启后自动在系统提示词中引导机器人对违反公序良俗、恶意辱骂或刷屏的普通成员酌情限时禁言（最长 10 分钟）。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -322,7 +414,7 @@ private struct ConversationConfigTab: View {
                         .controlSize(.small)
                         .disabled(greetings.count >= 32)
                     }
-                    .disabled(!canEditSpeakerPlans || isSaving || isBusy)
+                    .disabled(!canEditSpeakerPlans || isSavingConfig || isSavingContextLink || isBusy)
                 }
                 .padding(6)
             }
@@ -333,19 +425,65 @@ private struct ConversationConfigTab: View {
             if let statusMessage {
                 InfoBannerView(message: statusMessage)
             }
-
-            Button {
-                Task { await saveConfig() }
-            } label: {
-                Text(isSaving ? "保存中…" : (isBusy ? "会话运行中，暂不可保存" : "保存会话参数"))
-                    .frame(maxWidth: .infinity)
+                }
+                .padding(12)
             }
-            .buttonStyle(.borderedProminent)
-            .disabled(isSaving || isBusy || hasMissingWeekdays)
+
+            if hasConfigChanges || isSavingConfig {
+                VStack(alignment: .leading, spacing: 8) {
+                    Divider()
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 6) {
+                            Image(systemName: hasMissingWeekdays ? "exclamationmark.triangle.fill" : (isBusy ? "clock.fill" : "pencil.circle.fill"))
+                                .foregroundStyle(hasMissingWeekdays ? .red : (isBusy ? .orange : Color.accentColor))
+                            Text(configActionBarHint)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(hasMissingWeekdays ? .red : (isBusy ? .orange : .secondary))
+                        }
+
+                        HStack(spacing: 8) {
+                            Button("放弃修改") {
+                                discardConfigChanges()
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(isSavingConfig)
+
+                            Spacer(minLength: 0)
+
+                            Button {
+                                Task { await saveConfig() }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    if isSavingConfig {
+                                        ProgressView().controlSize(.mini)
+                                    }
+                                    Text(isSavingConfig ? "保存中…" : "保存修改")
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(isSavingConfig || isSavingContextLink || isBusy || hasMissingWeekdays)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(.bar)
+                }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
         }
-        .padding(12)
-        .onAppear { syncFromTarget() }
-        .onChange(of: target.id) { _, _ in syncFromTarget() }
+        .animation(.snappy(duration: 0.22), value: hasConfigChanges || isSavingConfig)
+        .onAppear { syncAllFromTarget() }
+        .onChange(of: target.id) { _, _ in syncAllFromTarget() }
+        .onChange(of: target.effectiveConfig) { _, _ in
+            if !hasConfigChanges && !isSavingConfig {
+                syncConfigFromTarget(clearMessages: false)
+            }
+        }
+        .onChange(of: target.contextLink?.groupId) { _, _ in
+            if !hasContextLinkChanges && !isSavingContextLink {
+                contextLinkGroupId = target.contextLink?.groupId ?? ""
+            }
+        }
         .confirmationDialog(
             "确认更改共享群聊上下文？",
             isPresented: $showContextLinkConfirm,
@@ -360,6 +498,13 @@ private struct ConversationConfigTab: View {
                  ? "解除关联后将恢复原独立私聊会话；已进入群上下文的内容不会从群会话中抹除。"
                  : "绑定后该私聊将与所选群共用模型上下文与工作区；原私聊会话会搁置保留。")
         }
+    }
+
+    private var configActionBarHint: String {
+        if isSavingConfig { return "正在保存会话参数…" }
+        if hasMissingWeekdays { return "每条播报至少需要选择一个星期" }
+        if isBusy { return "会话运行或排队中，暂不可保存" }
+        return "有未保存的参数修改"
     }
 
     private func permissionHelp(_ text: String) -> some View {
@@ -384,42 +529,73 @@ private struct ConversationConfigTab: View {
             .filter { $0.targetTypes?.contains(target.targetType) ?? true }
     }
 
-    private func syncFromTarget() {
-        let cfg = target.effectiveConfig
-        model = cfg.model ?? appState.gatewayState?.ai?.model ?? "auto"
-        effort = cfg.reasoningEffort ?? appState.gatewayState?.ai?.reasoningEffort ?? "auto"
-        contextLimit = cfg.contextTokenLimit ?? .auto
-        permissionMode = cfg.permissionMode ?? "workspaceWrite"
-        calendarEnabled = cfg.calendarRemindersEnabled ?? false
-        haPermission = cfg.homeAssistantPermission ?? "owner"
-        groupEssenceEnabled = cfg.groupEssenceEnabled ?? false
-        groupMuteEnabled = cfg.groupMuteEnabled ?? false
-        greetings = cfg.speakerGreetings ?? []
+    private func syncAllFromTarget() {
+        syncConfigFromTarget(clearMessages: true)
         contextLinkGroupId = target.contextLink?.groupId ?? ""
-        statusMessage = nil
+        contextLinkStatusMessage = nil
+        contextLinkErrorMessage = nil
+    }
+
+    private func syncConfigFromTarget(clearMessages: Bool) {
+        let draft = ConversationConfigDraft(target: target, aiDefaults: appState.gatewayState?.ai)
+        applyConfigDraft(draft)
+        baselineDraft = draft
+        if clearMessages {
+            statusMessage = nil
+            errorMessage = nil
+        }
+    }
+
+    private func applyConfigDraft(_ draft: ConversationConfigDraft) {
+        isSyncingForm = true
+        model = draft.model
+        effort = draft.effort
+        contextLimit = draft.contextLimit
+        permissionMode = draft.permissionMode
+        calendarEnabled = draft.calendarEnabled
+        haPermission = draft.haPermission
+        groupEssenceEnabled = draft.groupEssenceEnabled
+        groupMuteEnabled = draft.groupMuteEnabled
+        greetings = draft.greetings
+        Task { @MainActor in
+            isSyncingForm = false
+        }
+    }
+
+    private func discardConfigChanges() {
+        applyConfigDraft(savedBaselineDraft)
         errorMessage = nil
+        statusMessage = nil
+    }
+
+    private func discardContextLinkChanges() {
+        contextLinkGroupId = target.contextLink?.groupId ?? ""
+        contextLinkErrorMessage = nil
+        contextLinkStatusMessage = nil
     }
 
     private func saveConfig() async {
         guard !hasMissingWeekdays else { return }
-        isSaving = true
+        isSavingConfig = true
         errorMessage = nil
         statusMessage = nil
-        defer { isSaving = false }
+        defer { isSavingConfig = false }
+        let draft = currentConfigDraft
         let payload = AgentConfig(
-            model: model,
-            reasoningEffort: effort,
-            contextTokenLimit: contextLimit,
+            model: draft.model,
+            reasoningEffort: draft.effort,
+            contextTokenLimit: draft.contextLimit,
             workingMode: "agent",
-            permissionMode: permissionMode,
-            calendarRemindersEnabled: calendarReady ? calendarEnabled : target.agentConfig?.calendarRemindersEnabled ?? false,
-            homeAssistantPermission: haReady ? haPermission : target.agentConfig?.homeAssistantPermission ?? "owner",
-            groupEssenceEnabled: target.targetType == "group" ? groupEssenceEnabled : false,
-            groupMuteEnabled: target.targetType == "group" ? groupMuteEnabled : false,
-            speakerGreetings: canEditSpeakerPlans ? greetings : target.agentConfig?.speakerGreetings
+            permissionMode: draft.permissionMode,
+            calendarRemindersEnabled: calendarReady ? draft.calendarEnabled : target.agentConfig?.calendarRemindersEnabled ?? false,
+            homeAssistantPermission: haReady ? draft.haPermission : target.agentConfig?.homeAssistantPermission ?? "owner",
+            groupEssenceEnabled: target.targetType == "group" ? draft.groupEssenceEnabled : false,
+            groupMuteEnabled: target.targetType == "group" ? draft.groupMuteEnabled : false,
+            speakerGreetings: canEditSpeakerPlans ? draft.greetings : target.agentConfig?.speakerGreetings
         )
         do {
             try await appState.apiClient.saveConfig(targetType: target.targetType, targetId: target.targetId, config: payload)
+            baselineDraft = draft
             statusMessage = "已保存；将从下一轮对话生效。"
             await appState.refreshNow()
         } catch {
@@ -428,19 +604,19 @@ private struct ConversationConfigTab: View {
     }
 
     private func saveContextLink() async {
-        isSaving = true
-        errorMessage = nil
-        statusMessage = nil
-        defer { isSaving = false }
+        isSavingContextLink = true
+        contextLinkErrorMessage = nil
+        contextLinkStatusMessage = nil
+        defer { isSavingContextLink = false }
         do {
             try await appState.apiClient.setContextLink(
                 privateId: target.targetId,
                 groupId: contextLinkGroupId.isEmpty ? nil : contextLinkGroupId
             )
-            statusMessage = "上下文关联已更新。"
+            contextLinkStatusMessage = "上下文关联已更新。"
             await appState.refreshNow()
         } catch {
-            errorMessage = error.localizedDescription
+            contextLinkErrorMessage = error.localizedDescription
         }
     }
 }
