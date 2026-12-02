@@ -142,7 +142,7 @@ export function createLiveConversationTools({
         authorize();
         if (!context.readCalled && !scheduledTask) throw new Error("请先读取当前会话消息。");
         if (name === "read_calendar_reminders") {
-          const scope = args.scope == null ? "both" : String(args.scope).trim();
+          const scope = args.scope == null ? (automationClient.calendarOnly ? "calendar" : "both") : String(args.scope).trim();
           if (!["both", "calendar", "reminders"].includes(scope)) throw new Error("scope 须为 both、calendar 或 reminders。");
           if (!Number.isInteger(args.horizon_days ?? 30) || (args.horizon_days ?? 30) < 1 || (args.horizon_days ?? 30) > 60
             || !Number.isInteger(args.limit ?? 20) || (args.limit ?? 20) < 1 || (args.limit ?? 20) > 80) throw new Error("查询范围须为 1–60 天，条数须为 1–80。");
@@ -157,7 +157,7 @@ export function createLiveConversationTools({
           const result = await automationClient.getContext({
             horizonDays: args.horizon_days ?? 30,
             limit: args.limit ?? 20,
-            ...(args.scope != null ? { scope } : {}),
+            ...(args.scope != null || automationClient.calendarOnly ? { scope } : {}),
             ...(args.start_date ? { startDate: args.start_date.trim() } : {}),
             ...(args.end_date ? { endDate: args.end_date.trim() } : {}),
             ...(args.calendar_name ? { calendarName: args.calendar_name.trim() } : {}),
@@ -167,6 +167,7 @@ export function createLiveConversationTools({
           authorize();
           return answer(JSON.stringify(result));
         }
+        if (automationClient.calendarOnly && args.type !== "calendar") throw new Error("Windows 版支持写入 iCloud 日历事件。");
         const action = conversationAction(args, targetType, targetId);
         if (calendarAttempts.has(action.actionId)) throw new Error("本轮已尝试该事项，请按原回执判断，不要重复写入。");
         calendarAttempts.add(action.actionId);
@@ -352,7 +353,9 @@ export function createLiveConversationTools({
       const notes = [];
       if (first) notes.push(store.snapshot(targetId).agentConfig?.calendarRemindersEnabled === false
         ? "【当前会话日历/待办权限】已关闭"
-        : `【当前会话日历/待办权限】已开启（当前北京时间：${formatShanghaiNow()}）。普通聊天轮次中如需查询日程/待办，或要记录明确安排、截止任务、转发通知里的活动/待办，请直接调用 read_calendar_reminders / add_calendar_reminder（时间用带 +08:00 的 ISO），不要只口头答应而漏调写入工具；写入成功后简短告知结果。`);
+        : automationClient?.calendarOnly
+          ? "【当前会话 iCloud 日历权限】已开启。查询用 read_calendar_reminders(scope=calendar)，记录明确日程用 add_calendar_reminder(type=calendar)。时间用带 +08:00 的 ISO。"
+          : `【当前会话日历/待办权限】已开启（当前北京时间：${formatShanghaiNow()}）。普通聊天轮次中如需查询日程/待办，或要记录明确安排、截止任务、转发通知里的活动/待办，请直接调用 read_calendar_reminders / add_calendar_reminder（时间用带 +08:00 的 ISO），不要只口头答应而漏调写入工具；写入成功后简短告知结果。`);
       if (first && targetType === "group") {
         const cfg = store.snapshot(targetId).agentConfig || {};
         const groupAdminLines = [];

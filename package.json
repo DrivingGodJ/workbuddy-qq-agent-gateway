@@ -11,5 +11,9 @@
   },
   "engines": {
     "node": ">=20.6"
+  },
+  "dependencies": {
+    "ical.js": "^2.2.1",
+    "saxes": "^6.0.0"
   }
 }

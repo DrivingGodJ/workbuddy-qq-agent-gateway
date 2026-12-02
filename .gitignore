@@ -10,7 +10,11 @@ config/*.plist
 modules/workbuddy-agent/.venv/
 modules/workbuddy-agent/.session-map.json
 modules/workbuddy-agent/__pycache__/
+scripts/__pycache__/
 modules/macos-app/.build/
 modules/macos-app/.swiftpm/
 *.laodai-persona.json
 .DS_Store
+node_modules/
+modules/windows-app/bin/
+modules/windows-app/obj/

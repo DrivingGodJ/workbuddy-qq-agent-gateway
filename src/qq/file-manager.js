@@ -4,8 +4,10 @@ import { mkdtemp, realpath, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, extname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
 
 const defaultExecFile = promisify(execFileCallback);
+const windowsImageScript = fileURLToPath(new URL("../../scripts/windows-image.py", import.meta.url));
 const DEFAULT_STAGING_ROOT = "/tmp/workbuddy-qq-files";
 const IMAGE_MIME_TYPES = Object.freeze({
   ".jpg": "image/jpeg",
@@ -65,7 +67,7 @@ export class QqFileManager {
       : await Promise.all(allowedRoots.map(async (root) => resolve(await this.realpathImpl(root))));
     for (const request of requests) {
       const requestedPath = String(request?.sourcePath || "").trim();
-      if (!requestedPath.startsWith("/")) throw new Error("QQ file path must be absolute");
+      if (!isAbsolute(requestedPath)) throw new Error("QQ file path must be absolute");
       const sourcePath = await this.realpathImpl(requestedPath);
       if (roots && !roots.some((root) => isWithinRoot(sourcePath, root))) {
         const error = new Error("QQ file is outside the current group's shared workspace");
@@ -94,7 +96,7 @@ export class QqFileManager {
       : await Promise.all(allowedRoots.map(async (root) => resolve(await this.realpathImpl(root))));
     for (const request of requests) {
       const requestedPath = String(request?.sourcePath || "").trim();
-      if (!requestedPath.startsWith("/")) throw new Error("QQ image path must be absolute");
+      if (!isAbsolute(requestedPath)) throw new Error("QQ image path must be absolute");
       const sourcePath = await this.realpathImpl(requestedPath);
       if (roots && !roots.some((root) => isWithinRoot(sourcePath, root))) {
         const error = new Error("QQ image is outside the current group's shared workspace");
@@ -188,7 +190,13 @@ export class QqFileManager {
       }
       args.push(sourcePath, "--out", outputPath);
       try {
-        await this.execFileImpl(this.imageOptimizerPath, args);
+        if (process.platform === "win32" && this.execFileImpl === defaultExecFile) {
+          await this.execFileImpl(process.env.WORKBUDDY_QQ_WB_PYTHON || "python.exe",
+            [windowsImageScript, "resize", sourcePath, outputPath, String(attempt.maxDimension), String(attempt.quality)],
+            { timeout: 45_000, windowsHide: true });
+        } else {
+          await this.execFileImpl(this.imageOptimizerPath, args);
+        }
         const info = await this.statImpl(outputPath);
         lastSize = info.size;
         if (info.isFile() && info.size > 0 && info.size <= this.maxImageBytes) {

@@ -1,3 +1,4 @@
+import { isAbsolute } from "node:path";
 import { AGENT_QQ_ID, OWNER_QQ_ID, getAgentName } from "../security/policy.js";
 import { shanghaiDateKey } from "./qzone-store.js";
 
@@ -898,7 +899,7 @@ function validatePost(value, { allowImages = true } = {}) {
   const content = String(value?.content || "").trim();
   if (!content || content.length > MAX_POST_LENGTH) throw new Error("动态正文须为 1–1000 字");
   const images = allowImages && Array.isArray(value?.images) ? value.images.map(String).slice(0, 9) : [];
-  if (images.some((path) => !path.startsWith("/"))) throw new Error("动态图片必须使用本机绝对路径");
+  if (images.some((path) => !isAbsolute(path))) throw new Error("动态图片必须使用本机绝对路径");
   return { content, images };
 }
 

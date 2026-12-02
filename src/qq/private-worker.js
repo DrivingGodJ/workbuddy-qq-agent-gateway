@@ -453,6 +453,7 @@ export class PrivateWorker {
             targetName: this.targetNameResolver(userId),
             pendingMessages: inputMessages,
             allowAutomations: agentOptions.calendarRemindersEnabled,
+            calendarOnly: this.automationClient?.calendarOnly === true,
             includeBaseInstructions: includeBaseInstructions && !this.agent.supportsSystemPrompt,
             sourceViaMcp,
             sharedSystemInstructions: this.agent.supportsSystemPrompt === true
@@ -541,7 +542,7 @@ export class PrivateWorker {
         contextTokenLimit: agentOptions.contextTokenLimit,
         cwd: threadCwd,
         workingMode: turnOptions.workingMode,
-        outputSchema: autoSubscriptionTurn ? autoSubscriptionOutputSchema() : null,
+        outputSchema: autoSubscriptionTurn ? autoSubscriptionOutputSchema(this.automationClient?.calendarOnly) : null,
         qqToolContext,
         turnSandbox: security.turnSandbox,
         onDelta: (delta, text) => {
@@ -554,6 +555,7 @@ export class PrivateWorker {
       const autoTurn = await runConversationTurn({ agent: this.agent, request: turnRequest,
         autoSubscription: autoSubscriptionTurn ? { contexts: inputContexts, targetType: "private", targetId: userId,
           pendingMessages: inputMessages, allowAutomations: agentOptions.calendarRemindersEnabled,
+          calendarOnly: this.automationClient?.calendarOnly === true,
           sourceReadContext: sourceViaMcp ? qqToolContext : null } : null,
         onRecovery: () => this.onEvent({ type: "private-send-tool-recovery", userId, threadId, at: new Date().toISOString() })
       });

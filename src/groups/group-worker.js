@@ -522,6 +522,7 @@ export class GroupWorker {
           targetName: this.targetNameResolver(groupId),
           pendingMessages: inputMessages,
           allowAutomations: agentOptions.calendarRemindersEnabled,
+          calendarOnly: this.automationClient?.calendarOnly === true,
           includeBaseInstructions: includeBaseInstructions && !this.agent.supportsSystemPrompt,
           sourceViaMcp,
           sharedSystemInstructions: this.agent.supportsSystemPrompt === true
@@ -623,7 +624,7 @@ export class GroupWorker {
       contextTokenLimit: agentOptions.contextTokenLimit,
       workingMode: turnOptions.workingMode,
       cwd: threadCwd,
-      outputSchema: autoSubscriptionTurn ? autoSubscriptionOutputSchema() : null,
+      outputSchema: autoSubscriptionTurn ? autoSubscriptionOutputSchema(this.automationClient?.calendarOnly) : null,
       qqToolContext,
       turnSandbox: security.turnSandbox,
       onDelta: (delta, text) => {
@@ -635,6 +636,7 @@ export class GroupWorker {
     const autoTurn = await runConversationTurn({ agent: this.agent, request: turnRequest,
       autoSubscription: autoSubscriptionTurn ? { contexts: inputContexts, targetType: "group", targetId: groupId,
         pendingMessages: inputMessages, allowAutomations: agentOptions.calendarRemindersEnabled,
+        calendarOnly: this.automationClient?.calendarOnly === true,
         sourceReadContext: sourceViaMcp ? qqToolContext : null } : null,
       onRecovery: () => this.onEvent({ type: "send-tool-recovery", groupId, threadId, at: new Date().toISOString() })
     });

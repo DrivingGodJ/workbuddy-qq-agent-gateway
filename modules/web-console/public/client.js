@@ -90,6 +90,13 @@ async function checkLanSession() {
     if (!res.ok) return true;
     const info = await res.json();
     lanMode = Boolean(info.lanMode);
+    if (info.calendarOnly) {
+      const label = document.querySelector("#calendarPermissionCopy");
+      if (label) {
+        label.querySelector("strong").textContent = "iCloud 日历自动化权限";
+        label.querySelector("small").textContent = "开启后每轮聊天可查询和添加日历事件，事件进入「学习 / 社团 / 活动」。";
+      }
+    }
     if (lanMode && !info.authenticated) {
       location.replace("/login.html");
       return false;

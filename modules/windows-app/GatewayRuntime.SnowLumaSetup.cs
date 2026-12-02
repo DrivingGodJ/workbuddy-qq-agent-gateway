@@ -1,0 +1,108 @@
+using System.Text.Json;
+
+namespace WorkBuddyQQGateway;
+
+internal sealed partial class GatewayRuntime
+{
+    private const string OfficialSnowLumaImage = "ghcr.io/zhx57/snowluma:latest";
+    private const string MirrorSnowLumaImage = "ghcr.nju.edu.cn/zhx57/snowluma:latest";
+    private const string AffectedSnowLumaImageId = "sha256:0da99e4b5e1cf9649c187ea03857779259e2e3b4f75ab47f22a023a359cc9d3b";
+
+    private Task<string> CreateSnowLumaContainerAsync(string docker, string image, CancellationToken cancellation)
+    {
+        // This image runs Xvfb and assigns ptrace to its Node executable.
+        // Its base image already uses UID and GID 1000 for the node account.
+        string[] compatibility = image is OfficialSnowLumaImage or MirrorSnowLumaImage
+            ? ["--cap-add=SYS_PTRACE", "--shm-size=1g", "-e", "SNOWLUMA_UID=10001", "-e", "SNOWLUMA_GID=10001",
+               "-e", "SNOWLUMA_SCREEN=0 1920x1080x24"]
+            : [];
+        return ChangeContainerStateAsync(docker, ["run", "-d", "--name", DesktopSettings.Container,
+            "--label", UninstallCleanup.OwnerLabel + "=" + UninstallCleanup.OwnerValue,
+            "--security-opt", "seccomp=unconfined", ..compatibility, "-e", "VNC_PASSWD",
+            ..UninstallCleanup.Volumes.SelectMany(volume => new[] { "-v", volume.Name + ":" + volume.Destination }),
+            "-p", "127.0.0.1:3000:3000", "-p", "127.0.0.1:3001:3001", "-p", "127.0.0.1:5099:5099",
+            "-p", "127.0.0.1:6081:6081", image],
+            cancellation, environment: new() { ["VNC_PASSWD"] = settings.VncPassword });
+    }
+
+    private async Task<string> EnsureSnowLumaRunningAsync(string docker, (string Id, string State) owned,
+        CancellationToken cancellation, Action<SetupProgress>? progress = null)
+    {
+        if (owned.State == "paused")
+            await ChangeContainerStateAsync(docker, ["unpause", owned.Id], cancellation);
+        if (owned.State is "created" or "exited")
+        {
+            var affectedImage = await GetRepairableImageAsync(docker, owned.Id, cancellation);
+            if (affectedImage is not null)
+                return await RepairSnowLumaContainerAsync(docker, owned.Id, affectedImage, cancellation, progress);
+            await ChangeContainerStateAsync(docker, ["start", owned.Id], cancellation);
+        }
+        await WaitForSnowLumaAsync(docker, owned.Id, cancellation);
+        return owned.Id;
+    }
+
+    private static async Task<string?> GetRepairableImageAsync(string docker, string id, CancellationToken cancellation)
+    {
+        var detail = await DockerAsync(docker, ["inspect", "--format",
+            "{{.State.ExitCode}} {{.Image}} {{.Config.Image}}", id], cancellation: cancellation);
+        var properties = detail.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (properties is not ["4", AffectedSnowLumaImageId, OfficialSnowLumaImage or MirrorSnowLumaImage]) return null;
+
+        // A replacement is safe only for the three named mounts made by this wizard.
+        var mountsJson = await DockerAsync(docker, ["inspect", "--format", "{{json .Mounts}}", id], cancellation: cancellation);
+        using var mounts = JsonDocument.Parse(mountsJson);
+        var bound = mounts.RootElement.EnumerateArray().ToArray();
+        var expected = UninstallCleanup.Volumes.All(volume => bound.Any(mount =>
+            mount.GetProperty("Type").GetString() == "volume" &&
+            mount.GetProperty("Name").GetString() == volume.Name &&
+            mount.GetProperty("Destination").GetString() == volume.Destination));
+        return expected && bound.Length == UninstallCleanup.Volumes.Length ? properties[2] : null;
+    }
+
+    private async Task<string> RepairSnowLumaContainerAsync(string docker, string oldId, string image,
+        CancellationToken cancellation, Action<SetupProgress>? progress)
+    {
+        progress?.Invoke(new("正在修复 SnowLuma 启动设置，并复用原有数据卷…"));
+        var backup = DesktopSettings.Container + "-before-uid-fix-" + oldId[..12];
+        await ChangeContainerStateAsync(docker, ["rename", oldId, backup], cancellation);
+        string newId;
+        try
+        {
+            newId = (await CreateSnowLumaContainerAsync(docker, image, cancellation)).Trim();
+            await WaitForSnowLumaAsync(docker, newId, cancellation);
+        }
+        catch
+        {
+            var replacement = await FindOwnedSnowLumaAsync(docker, CancellationToken.None);
+            if (replacement is { } failed && failed.Id != oldId)
+                await ChangeContainerStateAsync(docker, ["rm", "--force", failed.Id], CancellationToken.None);
+            await ChangeContainerStateAsync(docker, ["rename", oldId, DesktopSettings.Container], CancellationToken.None);
+            throw;
+        }
+
+        // Docker keeps named volumes when removing a stopped container without -v.
+        try { await ChangeContainerStateAsync(docker, ["rm", oldId], CancellationToken.None); }
+        catch (IOException error)
+        {
+            WindowsDependencySetup.Log(Path.Combine(LogsDirectory, "docker-lifecycle.log"),
+                $"原容器已保留为 {backup}。{error.Message}");
+        }
+        return newId;
+    }
+
+    private static async Task WaitForSnowLumaAsync(string docker, string id, CancellationToken cancellation)
+    {
+        // docker start/run returns before the entrypoint finishes its initial setup.
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            await Task.Delay(350, cancellation);
+            var state = (await DockerAsync(docker, ["inspect", "--format", "{{.State.Status}} {{.State.ExitCode}}", id],
+                cancellation: cancellation, timeout: EngineProbeTimeout)).Trim().Split(' ');
+            if (state is ["running", _]) continue;
+            var reason = state is [_, "4"]
+                ? "当前镜像的用户组可能冲突。请在「虚拟机与容器」重新准备 SnowLuma。"
+                : "请在 Docker Desktop 查看该容器的启动日志。";
+            throw new IOException($"SnowLuma 启动后退出（{string.Join(" ", state)}）。{reason}");
+        }
+    }
+}

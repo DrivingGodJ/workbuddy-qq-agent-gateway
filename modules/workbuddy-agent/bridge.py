@@ -56,7 +56,7 @@ STANDALONE_CLI_PATH = os.path.expanduser("~/.local/bin/codebuddy")
 BUNDLED_CLI_PATH = (
     "/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/bin/codebuddy"
 )
-DEFAULT_CLI_PATH = (
+DEFAULT_CLI_PATH = "" if os.name == "nt" else (
     STANDALONE_CLI_PATH
     if os.path.isfile(STANDALONE_CLI_PATH) and os.access(STANDALONE_CLI_PATH, os.X_OK)
     else BUNDLED_CLI_PATH
@@ -124,12 +124,20 @@ ENV_WHITELIST = {
     "LANG", "LC_ALL", "LC_CTYPE", "__CF_USER_TEXT_ENCODING", "TZ", "PWD",
     "WORKBUDDY_QQ_MCP_ENDPOINT", "WORKBUDDY_QQ_MCP_SECRET",
 } | _EXTRA_KEEP
+if os.name == "nt":
+    ENV_WHITELIST.update({
+        "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "USERPROFILE", "LOCALAPPDATA",
+        "APPDATA", "TEMP", "TMP", "HOMEDRIVE", "HOMEPATH", "PROGRAMFILES", "PROGRAMDATA",
+    })
+    # The Node parent normalizes Windows keys. Direct invocations may inherit mixed-case keys.
+    ENV_WHITELIST.update(k for k in os.environ if k.upper() in ENV_WHITELIST)
 
 _DROPPED_ENV = [k for k in os.environ if k not in ENV_WHITELIST]
 _KEPT_ENV = {k: v for k, v in os.environ.items() if k in ENV_WHITELIST}
 os.environ.clear()
 os.environ.update(_KEPT_ENV)
-os.environ["CODEBUDDY_CODE_PATH"] = CLI_PATH
+if CLI_PATH:
+    os.environ["CODEBUDDY_CODE_PATH"] = CLI_PATH
 
 # 与网关读同一份工作区设置；SDK 默认不加载任何本地配置，必须显式开
 DEFAULT_SETTING_SOURCES = ["user", "project", "local"]
@@ -443,11 +451,7 @@ class Bridge:
         log(f"SDK {self.sdk_version} / CLI {CLI_PATH}")
         log(f"环境白名单：放行 {len(_KEPT_ENV)} 个，丢弃 {len(_DROPPED_ENV)} 个宿主注入变量")
         # CLI 是 #!/usr/bin/env node 脚本，PATH 里必须有 node
-        if not any(
-            os.path.exists(os.path.join(d, "node"))
-            for d in os.environ.get("PATH", "").split(":")
-            if d
-        ):
+        if not shutil.which("node"):
             log("警告：PATH 里找不到 node，CLI 可能起不来（把 node 目录加进 PATH，或用 WB_AGENT_ENV_KEEP 放行）")
         # 顺带把账号与模型白名单捞一次（失败不影响启动）
         self.probe_task = asyncio.create_task(self._probe_account())
@@ -1505,6 +1509,17 @@ class Bridge:
         path: str, target_bytes: int, temp_dir: str, index: int, deadline: Optional[float] = None
     ) -> Optional[tuple[bytes, str, bool]]:
         deadline = deadline if deadline is not None else time.monotonic() + MAX_IMAGE_PREPARATION_SECONDS
+        if os.name == "nt":
+            try:
+                import importlib.util
+                helper_path = os.path.join(os.path.dirname(__file__), "..", "..", "scripts", "windows-image.py")
+                spec = importlib.util.spec_from_file_location("gateway_windows_image", helper_path)
+                helper = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(helper)
+                return helper.prompt_image(path, target_bytes, IMAGE_REDUCTION_ATTEMPTS, deadline)
+            except Exception as exc:
+                log(f"图片读取失败，跳过 {path}: {exc}")
+                return None
         try:
             size = os.path.getsize(path)
             media_type = mimetypes.guess_type(path)[0]
@@ -1725,14 +1740,22 @@ class Bridge:
 
 async def serve() -> None:
     bridge = Bridge()
-    loop = asyncio.get_running_loop()
-    reader = asyncio.StreamReader()
-    protocol = asyncio.StreamReaderProtocol(reader)
-    await loop.connect_read_pipe(lambda: protocol, sys.stdin)
+    if os.name == "nt":
+        sys.stdout.reconfigure(encoding="utf-8", newline="\n")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+        async def read_line():
+            # Windows subprocess pipes may not support overlapped IO on the inherited handle.
+            return await asyncio.to_thread(sys.stdin.buffer.readline)
+    else:
+        loop = asyncio.get_running_loop()
+        reader = asyncio.StreamReader()
+        await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
+        read_line = reader.readline
 
     tasks = set()
     while True:
-        line = await reader.readline()
+        line = await read_line()
         if not line:
             break
         text = line.decode("utf-8", errors="replace").strip()

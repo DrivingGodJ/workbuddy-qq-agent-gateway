@@ -309,6 +309,7 @@ export class LanControlServer {
       const session = this.getSession(req);
       sendJson(res, 200, {
         lanMode: true,
+        calendarOnly: process.platform === "win32",
         authenticated: Boolean(session),
       });
       return;

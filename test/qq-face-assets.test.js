@@ -246,7 +246,7 @@ test("QqFaceAssetResolver caches extracted APNG big emojis and QqMediaManager ro
   assert.equal(msg.images[0].qqFaceId, "489");
   assert.equal(msg.images[0].isSticker, false);
   assert.equal(msg.images[0].gif.format, "apng");
-  assert.match(msg.images[0].gif.previewSheetPath, /face-489-frames\/sheet\.jpg$/);
+  assert.match(msg.images[0].gif.previewSheetPath, /face-489-frames[\\/]sheet\.jpg$/);
   assert.equal(dockerCalls, 2);
 
   const routed = uniqueImagePaths([msg]);

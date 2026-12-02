@@ -9,6 +9,7 @@ import { promisify } from "node:util";
 
 const defaultExecFile = promisify(execFileCallback);
 const defaultGifFramesScript = fileURLToPath(new URL("../../scripts/macos-gif-frames.swift", import.meta.url));
+const windowsImageScript = fileURLToPath(new URL("../../scripts/windows-image.py", import.meta.url));
 const compilePromises = new Map();
 const MAX_GIF_READ_RAW_BYTES = 520 * 1024;
 
@@ -213,6 +214,9 @@ export class GifFrameExtractor {
   }
 
   async resolveRunner() {
+    if (this.platform === "win32" && this.execFileImpl === defaultExecFile) {
+      return { command: process.env.WORKBUDDY_QQ_WB_PYTHON || "python.exe", prefixArgs: [windowsImageScript, "frames"] };
+    }
     if (this.execFileImpl !== defaultExecFile) {
       return { command: this.executable || "/usr/bin/swift", prefixArgs: [this.scriptPath] };
     }
@@ -270,7 +274,7 @@ export class GifFrameExtractor {
     if (!info.animated) {
       return { ...info, extracted: false, sheetPath: null, frames: [] };
     }
-    if (this.platform !== "darwin" && this.execFileImpl === defaultExecFile) {
+    if (!["darwin", "win32"].includes(this.platform) && this.execFileImpl === defaultExecFile) {
       return {
         ...info,
         extracted: false,

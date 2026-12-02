@@ -4,6 +4,7 @@ import { setTimeout as pause } from "node:timers/promises";
 import { existsSync } from "node:fs";
 import { createServer } from "node:http";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { handleQqMcpTool } from "../qq/mcp-actions.js";
 import { prepareLiveConversationPrompt } from "../qq/live-conversation.js";
 import { TurnDiagnostics } from "./turn-diagnostics.js";
@@ -16,7 +17,7 @@ import { TurnDiagnostics } from "./turn-diagnostics.js";
  * deleteThread / activeGroups / listModels / listLoadedThreads / close）。
  *
  * 之所以走「Node -> Python 桥 -> CodeBuddy Agent SDK」：
- *   1. 网关保持零依赖（SDK 只需要装在桥自己的 venv 里）
+ *   1. WorkBuddy SDK 只需要装在桥自己的 venv 里
  *   2. 复用网关已有的会话协议抽象，改动面最小
  *   3. Node 版 SDK 在本机 initialize 会超时（实测两版 CLI 都卡住），
  *      Python SDK 实测四项全通（往返 / 会话隔离 / 续接 / 中断）
@@ -40,13 +41,7 @@ export class WorkBuddyTurnCancelledError extends Error {
   }
 }
 
-const MODULE_ROOT = path.join(
-  path.dirname(new URL(import.meta.url).pathname),
-  "..",
-  "..",
-  "modules",
-  "workbuddy-agent"
-);
+const MODULE_ROOT = fileURLToPath(new URL("../../modules/workbuddy-agent/", import.meta.url));
 
 const DEFAULT_BRIDGE = path.join(MODULE_ROOT, "bridge.py");
 
@@ -56,7 +51,10 @@ const DEFAULT_BRIDGE = path.join(MODULE_ROOT, "bridge.py");
  * `config/qq-only.env` 注入 WORKBUDDY_QQ_WB_PYTHON —— 那个文件在宿主侧
  * 会以 EPERM 读取失败，导致 run-qq-only.command 的 `source` 直接退出。
  */
-const DEFAULT_VENV_PYTHON = path.join(MODULE_ROOT, ".venv", "bin", "python");
+const isWindows = process.platform === "win32";
+const windowsEnvironment = ["SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "USERPROFILE",
+  "LOCALAPPDATA", "APPDATA", "TEMP", "TMP", "HOMEDRIVE", "HOMEPATH", "PROGRAMFILES", "PROGRAMDATA"];
+const DEFAULT_VENV_PYTHON = path.join(MODULE_ROOT, ".venv", ...(isWindows ? ["Scripts", "python.exe"] : ["bin", "python"]));
 
 /**
  * 网关早期持久化的会话里可能还留着旧模型命名（如 gpt-5.x / o3）。
@@ -108,7 +106,7 @@ export class WorkBuddyClient {
     this.python =
       python ||
       process.env.WORKBUDDY_QQ_WB_PYTHON ||
-      (existsSync(DEFAULT_VENV_PYTHON) ? DEFAULT_VENV_PYTHON : "python3");
+      (existsSync(DEFAULT_VENV_PYTHON) ? DEFAULT_VENV_PYTHON : isWindows ? "python.exe" : "python3");
     this.bridgePath = bridgePath;
     this.cwd = cwd;
     this.model = model;
@@ -163,19 +161,21 @@ export class WorkBuddyClient {
       "LANG", "LC_ALL", "LC_CTYPE", "__CF_USER_TEXT_ENCODING", "TZ", "PWD",
       "WB_AGENT_CLI", "WB_AGENT_ENV_KEEP", "WB_AGENT_NODE_DIR", "WB_AGENT_FULL_ACCESS_ROOTS",
       "WB_AGENT_SESSION_MAP_PATH",
+      ...(isWindows ? windowsEnvironment : []),
       ...extra
     ]);
     const cleaned = {};
     for (const [key, value] of Object.entries(this.env)) {
-      if (whitelist.has(key)) cleaned[key] = value;
+      const name = isWindows ? key.toUpperCase() : key;
+      if (whitelist.has(name)) cleaned[name] = value;
     }
     const nodeDir = this.env.WB_AGENT_NODE_DIR || path.dirname(process.execPath);
-    const existing = cleaned.PATH || "/usr/bin:/bin:/usr/sbin:/sbin";
-    const parts = existing.split(":").filter(Boolean);
-    for (const dir of [nodeDir, "/opt/homebrew/bin", "/usr/local/bin"]) {
+    const existing = cleaned.PATH || (isWindows ? "" : "/usr/bin:/bin:/usr/sbin:/sbin");
+    const parts = existing.split(path.delimiter).filter(Boolean);
+    for (const dir of isWindows ? [nodeDir] : [nodeDir, "/opt/homebrew/bin", "/usr/local/bin"]) {
       if (!parts.includes(dir)) parts.unshift(dir);
     }
-    cleaned.PATH = parts.join(":");
+    cleaned.PATH = parts.join(path.delimiter);
     if (this.mcpEndpoint) {
       cleaned.WORKBUDDY_QQ_MCP_ENDPOINT = this.mcpEndpoint;
       cleaned.WORKBUDDY_QQ_MCP_SECRET = this.mcpSecret;

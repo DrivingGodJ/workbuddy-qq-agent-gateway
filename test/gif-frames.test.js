@@ -302,7 +302,7 @@ test("sticker admission pre-splits animated GIFs into temporary storyboard sheet
   assert.equal(res.labels.length, 2);
   assert.equal(sheetExistedDuringTurn, true);
   assert.match(capturedTurn.imagePaths[0], /sheet\.jpg$/);
-  assert.match(capturedTurn.imagePaths[1], /pending\/st_.*\.png$/);
+  assert.match(capturedTurn.imagePaths[1], /pending[\\/]st_.*\.png$/);
   assert.ok(!capturedTurn.imagePaths[0].endsWith(".gif"), "animated GIF candidate must send extracted storyboard sheet");
   assert.match(capturedTurn.prompt, /GIF 动图/);
   assert.match(capturedTurn.prompt, /不是静态多格漫画/);
@@ -396,7 +396,7 @@ test("daily chat detects GIF metadata, annotates prompts, and read_gif_frames re
   });
   assert.equal(cached[0].mimeType, "image/gif");
   assert.match(cached[0].localPath, /\.gif$/);
-  assert.match(cached[0].gif.previewSheetPath, /image-1-gif\/sheet\.jpg$/);
+  assert.match(cached[0].gif.previewSheetPath, /image-1-gif[\\/]sheet\.jpg$/);
   assert.equal(cached[0].gif.animated, true);
   assert.equal(cached[0].gif.frameCount, 3);
   assert.equal(cached[0].gif.durationMs, 500);

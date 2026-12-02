@@ -1,0 +1,49 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <TargetPlatformMinVersion>10.0.19041.0</TargetPlatformMinVersion>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <PlatformTarget>x64</PlatformTarget>
+    <UseWinUI>true</UseWinUI>
+    <WindowsPackageType>None</WindowsPackageType>
+    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+    <SelfContained>true</SelfContained>
+    <PublishTrimmed>false</PublishTrimmed>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\AppIcon.ico</ApplicationIcon>
+    <Version>0.3.9</Version>
+    <AssemblyVersion>0.3.9.1</AssemblyVersion>
+    <FileVersion>0.3.9.1</FileVersion>
+    <GatewayRoot>$(MSBuildProjectDirectory)\..\..</GatewayRoot>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.5.1" />
+    <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.28000.2705" />
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.0" />
+  </ItemGroup>
+  <ItemGroup>
+    <Content Include="$(GatewayRoot)\src\**\*.*" Link="gateway\src\%(RecursiveDir)%(Filename)%(Extension)" />
+    <Content Include="$(GatewayRoot)\modules\web-console\public\**\*.*" Link="gateway\modules\web-console\public\%(RecursiveDir)%(Filename)%(Extension)" />
+    <Content Include="$(GatewayRoot)\modules\workbuddy-agent\*.py;$(GatewayRoot)\modules\workbuddy-agent\*.mjs;$(GatewayRoot)\modules\workbuddy-agent\requirements.txt" Link="gateway\modules\workbuddy-agent\%(Filename)%(Extension)" />
+    <Content Include="windows-requirements.txt" Link="gateway\modules\workbuddy-agent\windows-requirements.txt" />
+    <Content Include="$(GatewayRoot)\persona\**\*.*" Link="gateway\persona\%(RecursiveDir)%(Filename)%(Extension)" />
+    <Content Include="$(GatewayRoot)\node_modules\**\*.*" Exclude="$(GatewayRoot)\node_modules\.package-lock.json"
+             Link="gateway\node_modules\%(RecursiveDir)%(Filename)%(Extension)" />
+    <Content Include="$(GatewayRoot)\package.json" Link="gateway\%(Filename)%(Extension)" />
+    <Content Include="$(GatewayRoot)\scripts\windows-image.py" Link="gateway\scripts\%(Filename)%(Extension)" />
+    <Content Include="Assets\AppIcon.ico;Assets\AppIcon.png" />
+    <Content Update="@(Content)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+  <Target Name="CheckGatewayDependencies" BeforeTargets="PrepareForBuild">
+    <Error Condition="!Exists('$(GatewayRoot)\node_modules\ical.js\package.json')" Text="Run npm ci from the gateway repository before building the Windows app." />
+  </Target>
+  <Target Name="CopyWinUIResources" AfterTargets="Publish">
+    <ItemGroup>
+      <CompiledResources Include="$(TargetDir)**\*.xbf;$(TargetDir)$(AssemblyName).pri" />
+    </ItemGroup>
+    <Copy SourceFiles="@(CompiledResources)" DestinationFiles="@(CompiledResources->'$(PublishDir)%(RecursiveDir)%(Filename)%(Extension)')" />
+  </Target>
+</Project>

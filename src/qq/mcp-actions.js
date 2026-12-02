@@ -1,3 +1,4 @@
+import { isAbsolute } from "node:path";
 import { QQ_FACE_ALIASES } from "./file-directive.js";
 import { searchReactions } from "./reaction-search.js";
 
@@ -64,7 +65,7 @@ export function handleQqMcpTool({ name, args = {}, context, queued = [] }) {
     if (name === "send_file" && (!context.allowFiles || context.targetType !== "group")) return failure("当前会话不可发送群文件。");
     if (name === "send_image" && !context.allowImages) return failure("当前会话不可发送本机图片。");
     const sourcePath = String(args.path || "").trim();
-    if (!sourcePath.startsWith("/") || sourcePath.includes("\0")) return failure("请提供本机文件的绝对路径。");
+    if (!isAbsolute(sourcePath) || sourcePath.includes("\0")) return failure("请提供本机文件的绝对路径。");
     return queue(queued, name === "send_file" ? "file" : "image", `[[qq_${name === "send_file" ? "file" : "image"}:${sourcePath}]]`, 10);
   }
   if (name === "list_reactions") {
@@ -103,7 +104,7 @@ export function handleQqMcpTool({ name, args = {}, context, queued = [] }) {
     const content = String(args.content || "").trim();
     const images = args.images == null ? [] : args.images;
     if (!content || content.length > 1000) return failure("动态正文须为 1–1000 字。");
-    if (!Array.isArray(images) || images.length > 9 || images.some((path) => typeof path !== "string" || !path.startsWith("/"))) {
+    if (!Array.isArray(images) || images.length > 9 || images.some((path) => typeof path !== "string" || !isAbsolute(path))) {
       return failure("图片必须是最多九个本机绝对路径。");
     }
     if (context.scheduledQzonePost && images.length) return failure("定时动态只支持纯文字。");

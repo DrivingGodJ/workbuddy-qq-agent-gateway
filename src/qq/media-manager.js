@@ -1,6 +1,6 @@
 import { createWriteStream } from "node:fs";
 import { copyFile, mkdir, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
-import { extname, join, resolve } from "node:path";
+import { extname, isAbsolute, join, resolve, sep } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
@@ -354,7 +354,7 @@ export class QqMediaManager {
 
   isInsideRoot(path) {
     const target = resolve(path);
-    return target === this.rootDir || target.startsWith(`${this.rootDir}/`);
+    return target === this.rootDir || target.startsWith(`${this.rootDir}${sep}`);
   }
 }
 
@@ -379,7 +379,7 @@ function chooseSource(ref, resolvedRef) {
   for (const candidate of candidates) {
     if (/^https?:\/\//i.test(candidate)) return { kind: "url", url: candidate };
     if (candidate.startsWith("file://")) return { kind: "file", path: fileURLToPath(candidate) };
-    if (candidate.startsWith("/")) return { kind: "file", path: candidate };
+    if (isAbsolute(candidate)) return { kind: "file", path: candidate };
   }
   return null;
 }

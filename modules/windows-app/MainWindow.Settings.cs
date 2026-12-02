@@ -1,0 +1,425 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Text.Json;
+using Microsoft.UI;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.Win32;
+using Windows.ApplicationModel.DataTransfer;
+using Windows.Graphics;
+
+namespace WorkBuddyQQGateway;
+
+public sealed partial class MainWindow
+{
+    private static readonly string[] SettingsPages =
+        ["服务与启动", "账号与登录", "人格与模型", "局域网面板", "智能家居与权限", "存储、日志与卸载"];
+
+    private ContentDialog CreateDialog(string title, FrameworkElement content)
+    {
+        var dialog = new ContentDialog
+        {
+            XamlRoot = Root.XamlRoot, Title = title, Content = content, CloseButtonText = "关闭"
+        };
+        dialog.Resources["ContentDialogMaxWidth"] = 940.0;
+        return dialog;
+    }
+
+    private async Task OpenSettingsAsync(int selected)
+    {
+        if (dialogOpen) return;
+        dialogOpen = true;
+        try
+        {
+            var panel = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch };
+            var scroller = Scroll(panel);
+            scroller.Padding = new Thickness(18, 8, 10, 0);
+            var pages = NavigationPanel(190, scroller);
+            pages.Width = Math.Clamp(Root.ActualWidth - 90, 440, 790);
+            pages.Height = Math.Clamp(Root.ActualHeight - 180, 340, 510);
+            string[] icons = ["\uE713", "\uE77B", "\uE8D4", "\uE774", "\uE72E", "\uEDA2"];
+            for (int index = 0; index < SettingsPages.Length; index++)
+                pages.MenuItems.Add(NavigationItem(SettingsPages[index], index, icons[index]));
+            var dialog = CreateDialog("设置", pages);
+            pages.SelectionChanged += (_, args) =>
+            {
+                if (args.SelectedItem is not NavigationViewItem { Tag: int index }) return;
+                scroller.ChangeView(null, 0, null, disableAnimation: true);
+                panel.Content = index switch
+                {
+                    0 => GeneralPage(dialog),
+                    1 => AccountsPage(),
+                    2 => NativePersonaPage(),
+                    3 => LanPage(),
+                    4 => PermissionsPage(),
+                    _ => NativeMaintenancePage()
+                };
+            };
+            pages.SelectedItem = pages.MenuItems[selected];
+            await dialog.ShowAsync();
+        }
+        finally { dialogOpen = false; }
+    }
+
+    private StackPanel GeneralPage(ContentDialog dialog)
+    {
+        var page = Page("服务与启动");
+        var line = Body(runtime.Running ? "网关正在运行" : "网关未启动");
+        page.Children.Add(line);
+        page.Children.Add(Row(
+            ActionButton("启动", line, async () => { manuallyStopped = false; await ConnectAsync(); return runtime.Running ? "网关已启动" : "网关启动失败，请查看主窗口提示。"; }),
+            ActionButton("停止", line, async () => { await StopGatewayAsync(); return "网关已停止。"; }),
+            ActionButton("重启", line, async () => { await StopGatewayAsync(); manuallyStopped = false; await ConnectAsync(); return runtime.Running ? "网关已重新启动" : "网关启动失败。"; }),
+            Button("安装向导", async () => { dialog.Hide(); await NextDialogAsync(OpenOnboardingAsync); })));
+        var options = new[]
+        {
+            SettingToggle("登录 Windows 后自启", settings.StartAtLogin),
+            SettingToggle("关闭主窗口时继续在托盘运行", settings.RunInTray),
+            SettingToggle("启动时检查更新", settings.CheckUpdates),
+            SettingToggle("防止系统空闲休眠", settings.KeepAwake),
+            SettingToggle("退出后保留 Docker Desktop 运行", settings.KeepDockerDesktopRunningAfterExit)
+        };
+        foreach (var item in options) page.Children.Add(item);
+        page.Children.Add(Muted("退出网关时总会停止 SnowLuma。关闭 Docker Desktop 也会停止其中运行的其他容器。"));
+        page.Children.Add(ActionButton("保存启动设置", line, () =>
+        {
+            settings.RunInTray = options[1].IsOn;
+            settings.CheckUpdates = options[2].IsOn;
+            settings.KeepAwake = options[3].IsOn;
+            settings.KeepDockerDesktopRunningAfterExit = options[4].IsOn;
+            SetStartAtLogin(options[0].IsOn);
+            ApplyPowerMode();
+            return Task.FromResult("已保存启动设置。");
+        }));
+        page.Children.Add(Button("检查更新", async () => { await CheckUpdatesAsync(true, line); }));
+        page.Children.Add(Heading("SnowLuma 容器"));
+        var containerStatus = Muted("");
+        page.Children.Add(InlineActions(
+            ActionButton("启动 / 恢复", containerStatus, async () =>
+            {
+                pauseSnowLuma = false;
+                await runtime.ManageSnowLumaAsync("start");
+                return "SnowLuma 已启动。";
+            }),
+            ActionButton("重启容器", containerStatus, async () =>
+            {
+                pauseSnowLuma = false;
+                await runtime.ManageSnowLumaAsync("restart");
+                return "SnowLuma 已重启。";
+            }),
+            ActionButton("停止容器", containerStatus, async () =>
+            {
+                pauseSnowLuma = true;
+                try { await runtime.ManageSnowLumaAsync("stop"); }
+                catch { pauseSnowLuma = false; throw; }
+                return "SnowLuma 已停止。";
+            })));
+        page.Children.Add(containerStatus);
+        return page;
+    }
+
+    private StackPanel AccountsPage()
+    {
+        var page = Page("账号与登录");
+        var state = Body("查看 WorkBuddy SDK 与机器人 QQ 在线状态。");
+        page.Children.Add(Heading("WorkBuddy / CodeBuddy 账号"));
+        page.Children.Add(Body("在 WorkBuddy CLI 完成浏览器授权。已登录时可在终端输入 /login 切换账号，或输入 /logout 退出。"));
+        page.Children.Add(Row(
+            ActionButton("打开 WorkBuddy 登录终端", state, () =>
+            {
+                Directory.CreateDirectory(GatewayRuntime.RuntimeDirectory);
+                if (codeBuddyTerminal is { HasExited: false }) return Task.FromResult("登录终端已打开。");
+                codeBuddyTerminal?.Dispose();
+                codeBuddyTerminal = GatewayRuntime.OpenCodeBuddy();
+                return Task.FromResult("登录完成后请选择「刷新探测」。");
+            }),
+            ActionButton("刷新探测", state, WorkBuddyStatusAsync)));
+        page.Children.Add(state);
+        page.Children.Add(Heading("QQ 小号与 SnowLuma"));
+        var qq = Body(settings.Configured ? $"管理员 {settings.OwnerQq} · 机器人 {settings.BotQq}" : "请先完成安装向导。");
+        page.Children.Add(qq);
+        page.Children.Add(Row(
+            Button("打开 QQ 扫码桌面 (noVNC)", () => ShowLocalWebAsync(GatewayRuntime.VncUri, "QQ 登录桌面")),
+            Button("打开 SnowLuma 管理页", () => ShowLocalWebAsync(GatewayRuntime.AdminUri, "SnowLuma 管理页"))));
+        page.Children.Add(ActionButton("重新检测 QQ", qq, QqStatusAsync));
+        return page;
+    }
+
+    private StackPanel LanPage()
+    {
+        var page = Page("局域网面板");
+        page.Children.Add(Body("手机可在同一局域网内通过浏览器打开面板。连接时使用独立的面板密码。"));
+        var enabled = SettingToggle("启用局域网面板", false);
+        var port = Field("端口", "3790");
+        var password = new PasswordBox { Header = "面板密码", PlaceholderText = "6–128 位，留空保留已保存的密码" };
+        var state = Body("");
+        var address = new StackPanel { Spacing = 4 };
+        void Show(JsonElement info)
+        {
+            enabled.IsOn = info.GetProperty("enabled").GetBoolean();
+            port.Text = info.GetProperty("port").ToString();
+            state.Text = info.GetProperty("running").GetBoolean()
+                ? $"局域网面板运行中 · {info.GetProperty("activeSessions")} 个设备已登录" : "局域网面板未启用";
+            address.Children.Clear();
+            foreach (var item in info.GetProperty("urls").EnumerateArray())
+            {
+                if (!Uri.TryCreate(item.GetString(), UriKind.Absolute, out var uri)) continue;
+                address.Children.Add(Row(Button(uri.AbsoluteUri, () => { OpenExternal(uri); return Task.CompletedTask; }),
+                    Button("复制", () => { Copy(uri.AbsoluteUri); return Task.CompletedTask; })));
+            }
+        }
+        page.Children.Add(enabled);
+        page.Children.Add(port);
+        page.Children.Add(password);
+        var save = ActionButton("保存并应用", state, async () =>
+            {
+                if (!int.TryParse(port.Text, out int number) || number is < 1024 or > 65535 || number == GatewayRuntime.CallbackPort)
+                    throw new ArgumentException("请填写 1024–65535 的可用端口。");
+                Show(await runtime.ApiAsync("/api/lan-panel/config", new { enabled = enabled.IsOn, port = number, password = password.Password }));
+                password.Password = "";
+                return state.Text;
+            });
+        page.Children.Add(InlineActions(save,
+            ActionButton("读取当前设置", state, async () => { Show(await runtime.ApiAsync("/api/lan-panel/status")); return state.Text; }),
+            Button("生成强密码", () =>
+            {
+                password.Password = Convert.ToHexString(RandomNumberGenerator.GetBytes(10)).ToLowerInvariant();
+                return Task.CompletedTask;
+            }),
+            Button("复制密码", () =>
+            {
+                if (password.Password.Length > 0) { Copy(password.Password); state.Text = "已复制输入框中的密码。"; }
+                return Task.CompletedTask;
+            }),
+            ActionButton("踢出已登录设备", state, async () =>
+            {
+                Show(await runtime.ApiAsync("/api/lan-panel/config", new { revokeSessions = true }));
+                return state.Text;
+            })));
+        page.Children.Add(state);
+        page.Children.Add(address);
+        save.IsEnabled = false;
+        page.Loaded += async (_, _) =>
+        {
+            try { Show(await runtime.ApiAsync("/api/lan-panel/status")); save.IsEnabled = true; }
+            catch (Exception error) { state.Text = error.Message; }
+        };
+        return page;
+    }
+
+    private StackPanel PermissionsPage()
+    {
+        var page = Page("智能家居与权限");
+        AddCalendarSettings(page);
+        page.Children.Add(Heading("Home Assistant 与小爱音箱"));
+        var ha = Field("Home Assistant 地址", settings.HomeAssistantUrl, "http://192.168.x.x:8123");
+        var key = new PasswordBox { Header = "长期访问令牌", PlaceholderText = "留空保留已保存的令牌" };
+        var speaker = Field("小爱音箱实体", settings.HomeAssistantSpeaker, "media_player.xiaoai");
+        var weather = Field("问候天气地点", settings.SpeakerLocation);
+        var state = Body("");
+        foreach (var control in new Control[] { ha, key, speaker, weather }) page.Children.Add(control);
+        page.Children.Add(Row(ActionButton("测试连接并保存", state, async () =>
+        {
+            if (!Uri.TryCreate(ha.Text.Trim(), UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https")
+                || uri.UserInfo.Length > 0 || uri.Fragment.Length > 0 || uri.Query.Length > 0)
+                throw new ArgumentException("请输入有效的 Home Assistant 地址。");
+            var token = key.Password.Trim();
+            if (token.Length == 0) token = settings.HomeAssistantToken;
+            if (token.Length == 0) throw new ArgumentException("请输入长期访问令牌。");
+            using var client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(10) };
+            using var probe = new HttpRequestMessage(HttpMethod.Get, ha.Text.Trim().TrimEnd('/') + "/api/");
+            probe.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            using var response = await client.SendAsync(probe);
+            response.EnsureSuccessStatusCode();
+            settings.HomeAssistantUrl = ha.Text.Trim().TrimEnd('/');
+            settings.HomeAssistantToken = token;
+            settings.HomeAssistantSpeaker = speaker.Text.Trim();
+            settings.SpeakerLocation = weather.Text.Trim();
+            settings.Save();
+            key.Password = "";
+            return "已保存。重新启动网关后生效。";
+        }), ActionButton("断开", state, () =>
+        {
+            settings.HomeAssistantToken = "";
+            settings.Save();
+            key.Password = "";
+            return Task.FromResult("已移除令牌。重新启动网关后生效。");
+        })));
+        page.Children.Add(state);
+        return page;
+    }
+
+    private void AddCalendarSettings(StackPanel page)
+    {
+        page.Children.Add(Heading("iCloud 日历"));
+        page.Children.Add(Body("使用 Apple ID 和应用专用密码连接。随后在会话操作栏开启「iCloud 日历自动化权限」。"));
+        var appleId = Field("Apple ID", settings.AppleId, "Apple 账户电子邮件地址");
+        var password = new PasswordBox { Header = "应用专用密码", PlaceholderText = "xxxx-xxxx-xxxx-xxxx" };
+        var state = Body(string.IsNullOrEmpty(settings.ApplePassword) ? "尚未连接" : "已保存 iCloud 日历账号");
+        page.Children.Add(appleId);
+        page.Children.Add(password);
+        page.Children.Add(Row(
+            ActionButton("连接并保存", state, async () =>
+            {
+                if (!runtime.Running) throw new InvalidOperationException("请先启动网关。");
+                var id = appleId.Text.Trim();
+                var secret = password.Password.Trim();
+                if (secret.Length == 0 && id == settings.AppleId) secret = settings.ApplePassword;
+                var response = await runtime.ApiAsync("/api/desktop/icloud", new { appleId = id, password = secret });
+                settings.AppleId = id;
+                settings.ApplePassword = secret;
+                settings.Save();
+                password.Password = "";
+                var names = response.GetProperty("calendars").EnumerateArray().Select(x => x.GetString());
+                var calendars = string.Join("、", names);
+                return string.IsNullOrEmpty(calendars) ? "已连接 iCloud 日历。" : "已连接。可用日历 " + calendars;
+            }),
+            ActionButton("断开", state, async () =>
+            {
+                if (runtime.Running) await runtime.ApiAsync("/api/desktop/icloud", new { disconnect = true });
+                settings.AppleId = settings.ApplePassword = "";
+                settings.Save();
+                appleId.Text = password.Password = "";
+                return "已断开 iCloud 日历。";
+            }),
+            Button("管理应用专用密码", () => { OpenExternal(new Uri("https://account.apple.com/")); return Task.CompletedTask; })));
+        page.Children.Add(state);
+    }
+
+    private async Task NextDialogAsync(Func<Task> action)
+    {
+        // The old ContentDialog must finish dismissing before another dialog opens.
+        while (dialogOpen) await Task.Delay(30);
+        await action();
+    }
+
+    private async Task<string> WorkBuddyStatusAsync()
+    {
+        if (!File.Exists(GatewayRuntime.CodeBuddy)) return "尚未安装 WorkBuddy SDK。";
+        string version = (await GatewayRuntime.RunAsync(GatewayRuntime.CodeBuddy, ["--version"])).Trim();
+        if (!runtime.Running) return $"CLI {version} · 启动网关后可探测模型与登录状态。";
+        var result = await runtime.ApiAsync("/api/maintenance");
+        var engine = result.GetProperty("engine");
+        if (!engine.TryGetProperty("account", out var account) || account.ValueKind != JsonValueKind.Object)
+            return $"CLI {version} · 正在探测账号。";
+        var logged = account.TryGetProperty("loggedIn", out var flag) && flag.ValueKind == JsonValueKind.True;
+        return logged ? $"CLI {version} · 已登录 · {account.GetProperty("modelCount")} 个模型" : $"CLI {version} · 尚未检测到登录";
+    }
+
+    private async Task<string> QqStatusAsync()
+    {
+        var login = await runtime.ApiAsync("/api/qq/login-status");
+        if (!login.TryGetProperty("ok", out var ok) || ok.ValueKind != JsonValueKind.True)
+            return login.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.String
+                ? error.GetString()! : "QQ 小号尚未上线。";
+        var data = login.GetProperty("login");
+        return "QQ 已上线 · " + (data.TryGetProperty("nickname", out var name) ? name.ToString() : settings.BotQq);
+    }
+
+    private async Task CheckUpdatesAsync(bool manual, TextBlock? label = null)
+    {
+        try
+        {
+            using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(8) };
+            client.DefaultRequestHeaders.UserAgent.ParseAdd("WorkBuddy-QQ-Gateway-Windows");
+            var releases = await client.GetFromJsonAsync<JsonElement>(
+                "https://api.github.com/repos/DrivingGodJ/workbuddy-qq-agent-gateway/releases?per_page=25");
+            var available = releases.EnumerateArray()
+                .Where(release => release.GetProperty("assets").EnumerateArray().Any(asset =>
+                    asset.GetProperty("name").GetString()?.EndsWith("-win-x64-setup.exe", StringComparison.OrdinalIgnoreCase) == true))
+                .Select(release => release.GetProperty("tag_name").ToString())
+                .Select(tag => (Tag: tag, Version: ParseWindowsRelease(tag)))
+                .OrderByDescending(release => release.Version)
+                .FirstOrDefault();
+            var current = typeof(MainWindow).Assembly.GetName().Version;
+            bool newer = available.Version is { } version && current is not null && version > current;
+            if (newer) ShowStatus("有新的 Windows 版本", available.Tag + " 已发布，可在 GitHub Releases 下载。", InfoBarSeverity.Informational);
+            if (manual && label is not null) label.Text = newer ? "发现 Windows 更新 " + available.Tag : "当前没有可用的 Windows 更新。";
+        }
+        catch (Exception error) { if (manual && label is not null) label.Text = "更新检查失败 · " + error.Message; }
+    }
+
+    private static Version? ParseWindowsRelease(string tag)
+    {
+        var parts = tag.TrimStart('v').Split("-windows.", StringSplitOptions.None);
+        if (!Version.TryParse(parts[0], out var version) || version.Build < 0) return null;
+        if (parts.Length == 1) return new Version(version.Major, version.Minor, version.Build, 0);
+        return parts.Length == 2 && int.TryParse(parts[1], out int revision) && revision >= 0
+            ? new Version(version.Major, version.Minor, version.Build, revision) : null;
+    }
+
+    private Task ShowLocalWebAsync(Uri uri, string title)
+    {
+        var window = new Window { Title = title };
+        var content = Page(title);
+        content.Padding = new Thickness(20);
+        content.Children.Add(Body(uri == GatewayRuntime.VncUri
+            ? "用浏览器连接 SnowLuma 远程桌面，使用机器人 QQ 扫码。首次登录后，第二次启动 Linux QQ 时可勾选「自动登录」。"
+            : "在浏览器中打开 SnowLuma 的本机管理页。"));
+        content.Children.Add(Muted(uri.AbsoluteUri));
+        var status = Muted("");
+        var toolbar = InlineActions(Button("浏览器打开", () => { OpenExternal(uri); return Task.CompletedTask; }));
+        if (uri == GatewayRuntime.VncUri)
+            toolbar.Children.Add(Button("复制 VNC 密码", () => { Copy(settings.VncPassword); status.Text = "已复制 VNC 密码。"; return Task.CompletedTask; }));
+        toolbar.Children.Add(Button("完成", () => { window.Close(); return Task.CompletedTask; }));
+        content.Children.Add(toolbar);
+        content.Children.Add(status);
+        DesktopPageChrome.SetContent(window, content, 550, 320);
+        window.Activate();
+        return Task.CompletedTask;
+    }
+
+    private static void Copy(string value)
+    {
+        var data = new DataPackage();
+        data.SetText(value);
+        Clipboard.SetContent(data);
+    }
+
+    private void ApplyPowerMode()
+    {
+        SetThreadExecutionState(settings.KeepAwake && runtime.Running ? 0x80000001u : 0x80000000u);
+    }
+
+    [DllImport("kernel32.dll")]
+    private static extern uint SetThreadExecutionState(uint flags);
+
+    private static StackPanel Page(string heading)
+    {
+        var panel = new StackPanel { Spacing = 12, Padding = new Thickness(0, 0, 8, 8) };
+        panel.Children.Add(new TextBlock { Text = heading, FontSize = 22, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+        return panel;
+    }
+
+    private static TextBlock Heading(string text) => new()
+    {
+        Text = text, FontSize = 16, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Margin = new Thickness(0, 5, 0, 0)
+    };
+    private static TextBlock Body(string text) => new() { Text = text, TextWrapping = TextWrapping.Wrap };
+    private static TextBox Field(string label, string text = "", string placeholder = "") =>
+        new() { Header = label, Text = text, PlaceholderText = placeholder };
+    private static ToggleSwitch SettingToggle(string label, bool state) => new() { Header = label, IsOn = state };
+    private static FlowPanel Row(params UIElement[] children) => InlineActions(children);
+
+    private static Button Button(string text, Func<Task> run)
+    {
+        var button = new Button { Content = text };
+        button.Click += async (_, _) =>
+        {
+            button.IsEnabled = false;
+            try { await run(); }
+            finally { button.IsEnabled = true; }
+        };
+        return button;
+    }
+
+    private static Button ActionButton(string text, TextBlock status, Func<Task<string>> run) => Button(text, async () =>
+    {
+        try { status.Text = "正在处理…"; status.Text = await run(); }
+        catch (Exception error) { status.Text = error.Message; }
+    });
+}

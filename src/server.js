@@ -48,6 +48,7 @@ import { resolvePersonaFiles, validateRuntimeConfig } from "./security/runtime-c
 const sourceDir = fileURLToPath(new URL(".", import.meta.url));
 const projectDir = resolve(sourceDir, "..");
 const packageVersion = await readPackageVersion(join(projectDir, "package.json"));
+const isWindows = process.platform === "win32";
 const publicDir = join(projectDir, "modules", "web-console", "public");
 const runtimeDir = process.env.WORKBUDDY_QQ_RUNTIME_DIR || join(projectDir, "runtime");
 const dataDir = process.env.WORKBUDDY_QQ_DATA_DIR || join(runtimeDir, "qq-only-data");
@@ -114,7 +115,7 @@ const contextTokenOptions = [
 const permissionModeOptions = [
   { value: "readOnly", label: "只读分析", description: "可读取和分析，不修改文件或外部状态", targetTypes: ["group", "private"] },
   { value: "workspaceWrite", label: "工作区写入", description: "可在当前目标工作区内创建、修改和运行文件", targetTypes: ["group", "private"] },
-  { value: "dangerFullAccess", label: "完全访问", description: "可操作整台 Mac 并发送本机文件；群聊启用后所有群成员的触发消息都会获得此权限", targetTypes: ["group", "private"] }
+  { value: "dangerFullAccess", label: "完全访问", description: "可操作整台电脑并发送本机文件；群聊启用后所有群成员的触发消息都会获得此权限", targetTypes: ["group", "private"] }
 ];
 const homeAssistantPermissionOptions = [
   { value: "disabled", label: "关闭", description: "这个会话不能读取或控制智能家居，也不能让小爱音箱说话", targetTypes: ["group", "private"] },
@@ -230,8 +231,8 @@ const privateMetadata = Object.fromEntries(privateStore.listGroups().map((item) 
 const mentionNameCache = new Map();
 const fileManager = new QqFileManager({
   oneBot,
-  dockerPath: process.env.WORKBUDDY_QQ_DOCKER_PATH || "/opt/homebrew/bin/docker",
-  dockerContext: process.env.WORKBUDDY_QQ_DOCKER_CONTEXT || "colima-snowluma",
+  dockerPath: process.env.WORKBUDDY_QQ_DOCKER_PATH || (isWindows ? "docker.exe" : "/opt/homebrew/bin/docker"),
+  dockerContext: process.env.WORKBUDDY_QQ_DOCKER_CONTEXT || (isWindows ? "desktop-linux" : "colima-snowluma"),
   container: process.env.WORKBUDDY_QQ_SNOWLUMA_CONTAINER || "snowluma",
   stagingRoot: process.env.WORKBUDDY_QQ_FILE_STAGING_ROOT || "/tmp/workbuddy-qq-files",
   maxFileBytes: Number(process.env.WORKBUDDY_QQ_FILE_MAX_BYTES || settings.qq?.files?.maxFileBytes || 1024 * 1024 * 1024),
@@ -250,8 +251,8 @@ const defaultMediaTtlMs = settings.qq?.media?.orphanTtlDays != null
   : Number(process.env.WORKBUDDY_QQ_MEDIA_TTL_HOURS || 24) * 60 * 60 * 1000;
 const faceAssetResolver = new QqFaceAssetResolver({
   cacheDir: join(dataDir, "qq-face-cache"),
-  dockerPath: process.env.WORKBUDDY_QQ_DOCKER_PATH || "/opt/homebrew/bin/docker",
-  dockerContext: process.env.WORKBUDDY_QQ_DOCKER_CONTEXT || "colima-snowluma",
+  dockerPath: process.env.WORKBUDDY_QQ_DOCKER_PATH || (isWindows ? "docker.exe" : "/opt/homebrew/bin/docker"),
+  dockerContext: process.env.WORKBUDDY_QQ_DOCKER_CONTEXT || (isWindows ? "desktop-linux" : "colima-snowluma"),
   container: process.env.WORKBUDDY_QQ_SNOWLUMA_CONTAINER || "snowluma"
 });
 await faceAssetResolver.init();
@@ -307,7 +308,12 @@ const agent = new WorkBuddyClient({
 });
 console.log(`agent engine: workbuddy (model=${defaultModel}, effort=${defaultEffort})`);
 let availableModels = fallbackWorkBuddyModels(defaultModel, defaultEffort);
-const automationClient = new MacActionClient();
+const automationClient = isWindows ? new (await import("./automation/icloud-calendar.js")).ICloudCalendarClient({
+  appleId: process.env.WORKBUDDY_QQ_ICLOUD_ID,
+  password: process.env.WORKBUDDY_QQ_ICLOUD_PASSWORD
+}) : new MacActionClient();
+delete process.env.WORKBUDDY_QQ_ICLOUD_ID;
+delete process.env.WORKBUDDY_QQ_ICLOUD_PASSWORD;
 const stickerLabeler = new EphemeralStickerLabeler({
   agent,
   stickerManager,
@@ -525,6 +531,22 @@ lanControl = new LanControlServer({
 await lanControl.init();
 
 server.listen(hubPort, hubHost, () => console.log(`WorkBuddy QQ Agent Gateway: http://${hubHost}:${hubPort}`));
+const callbackPort = Number(process.env.WORKBUDDY_QQ_ONEBOT_CALLBACK_PORT || 0);
+if (isWindows && callbackPort && oneBotAccessToken) {
+  // Docker Desktop reaches the host on a non-loopback address. Expose only the signed callback.
+  createServer(async (req, res) => {
+    try {
+      const url = requestUrl(req);
+      if (req.method !== "POST" || url.pathname !== "/api/onebot/event") return sendJson(res, 404, { error: "Not found" });
+      const rawBody = await readRawBody(req);
+      if (!isAuthorized(req, url.pathname, rawBody)) return sendJson(res, 401, { error: "Unauthorized" });
+      await handleAuthorizedApi(req, res, url, rawBody);
+    } catch (error) {
+      if (!res.headersSent) sendJson(res, error.statusCode || 500, { error: String(error?.message || error) });
+      else res.end();
+    }
+  }).listen(callbackPort, "0.0.0.0");
+}
 refreshAvailableModels().catch((error) => console.warn(`Unable to refresh WorkBuddy model catalog: ${error.message}`));
 
 async function handleApi(req, res, url) {
@@ -538,13 +560,25 @@ async function handleApi(req, res, url) {
     return;
   }
   if (req.method === "GET" && url.pathname === "/api/lan-auth/status") {
-    sendJson(res, 200, { lanMode: false, authenticated: true });
+    sendJson(res, 200, { lanMode: false, authenticated: true, calendarOnly: isWindows });
     return;
   }
   const rawBody = req.method === "POST" ? await readRawBody(req) : null;
   if (!isAuthorized(req, url.pathname, rawBody)) {
     sendJson(res, 401, { error: "Unauthorized" });
     return;
+  }
+  if (isWindows && req.method === "POST" && url.pathname === "/api/desktop/icloud") {
+    if (!apiToken || req.headers.authorization !== `Bearer ${apiToken}`
+      || !["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress)
+      || req.headers.origin) return sendJson(res, 403, { error: "仅允许 Windows 桌面应用管理 iCloud 账号" });
+    const body = parseJson(rawBody);
+    try {
+      const result = await automationClient.configure(body);
+      return sendJson(res, 200, result);
+    } catch (error) {
+      return sendJson(res, 400, { error: error.message });
+    }
   }
   if (req.method === "GET" && url.pathname === "/api/lan-panel/status") {
     sendJson(res, 200, lanControl.status());
@@ -2185,7 +2219,7 @@ async function serveStatic(req, res, path) {
   const requested = path === "/" ? "/index.html" : path;
   const relative = normalize(decodeURIComponent(requested)).replace(/^([/\\])+/, "");
   const filePath = resolve(publicDir, relative);
-  if (filePath !== publicDir && !filePath.startsWith(`${publicDir}/`)) {
+  if (filePath !== publicDir && !filePath.startsWith(`${publicDir}${sep}`)) {
     sendJson(res, 403, { error: "Forbidden" });
     return;
   }

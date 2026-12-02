@@ -1,0 +1,6 @@
+# PyPI SHA-256 hashes for the bundled Python 3.13 Windows x64 runtime.
+codebuddy-agent-sdk==0.3.261 --hash=sha256:af79b27b0c32a545aaf6e0979b87b24fce5c36396c4befa8459c217407c71e91
+Pillow==12.3.0 --hash=sha256:1cca606cd25738df4ed873d5ad46bbdb3d83b5cbca291f6b4ff13a4df6b0bbe8
+anyio==4.16.0 --hash=sha256:c66ae634e0b8228396b801741beb3294326d4b6102f7bba4041c0dfb58c29026
+idna==3.20 --hash=sha256:ab7ae7122974553370f0bdb919e1a960b2cd1bc1ef0276416d896db81c14582c
+typing-extensions==4.16.0 --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8

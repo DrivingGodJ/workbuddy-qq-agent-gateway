@@ -2,8 +2,12 @@
 
 <h1 align="center"><img src="docs/assets/hero-banner.svg" alt="WorkBuddy QQ Agent 网关"></h1>
 
-<p align="center">在 Mac 上用原生 SwiftUI 应用管理 WorkBuddy，让它在 QQ 群聊和私聊里接话、处理文件、整理通知。</p>
+<p align="center">用原生桌面应用管理 WorkBuddy，让它在 QQ 群聊和私聊里接话、处理文件、整理通知。</p>
 <p align="center"><a href="https://github.com/DrivingGodJ/workbuddy-qq-agent-gateway/releases/latest"><strong>下载安装包</strong></a> · <a href="docs/GUIDE.zh-CN.md">使用与部署指南</a> · <a href="docs/PERSONA_GUIDE.md"><strong>人格指南与文件规范</strong></a> · macOS 14+ · Apple Silicon</p>
+
+## Windows 原生工作台
+
+Windows 版使用 WinUI 3，提供会话三栏、动态、表情和原生设置。可用 Apple ID 和应用专用密码连接 iCloud 日历。[下载 Windows x64 预览版](https://github.com/DrivingGodJ/workbuddy-qq-agent-gateway/releases/tag/v0.3.9-windows.1) · [Windows 启动与构建指南](docs/WINDOWS.zh-CN.md)
 
 ## macOS 原生工作台
 
