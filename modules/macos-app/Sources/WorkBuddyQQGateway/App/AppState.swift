@@ -150,6 +150,7 @@ public final class AppState {
     public var errorBanner: String?
     public var retryingTargetKeys: Set<String> = []
     public var retryingSubscriptionIds: Set<String> = []
+    public var isRefreshingModels: Bool = false
     public var shouldPromptOnboarding: Bool = false
     public var qqLoginPromptMode: QQLoginPromptMode?
     public var qqLoginPromptDismissed: Bool = false
@@ -583,6 +584,25 @@ public final class AppState {
             await refreshNow()
         } catch {
             errorBanner = "重试订阅失败：\(error.localizedDescription)"
+        }
+    }
+
+    public func refreshModelCatalog(silent: Bool = false) async {
+        guard !isRefreshingModels else { return }
+        isRefreshingModels = true
+        defer { isRefreshingModels = false }
+        do {
+            let response = try await apiClient.refreshAvailableModels()
+            await refreshNow()
+            if !silent {
+                let count = response.count ?? gatewayState?.ai?.availableModels?.count ?? 0
+                statusBanner = "模型列表已刷新（\(count) 个可用模型）。"
+                errorBanner = nil
+            }
+        } catch {
+            if !silent {
+                errorBanner = "刷新模型列表失败：\(error.localizedDescription)"
+            }
         }
     }
 

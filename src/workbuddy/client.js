@@ -104,6 +104,7 @@ export class WorkBuddyClient {
     recoveryDelayMs = 15_000,
     env = process.env,
     onTurnEvent = () => {},
+    onModelsUpdated = () => {},
   } = {}) {
     this.python =
       python ||
@@ -121,6 +122,7 @@ export class WorkBuddyClient {
     this.recoveries = new Map();
     this.env = env;
     this.onTurnEvent = onTurnEvent;
+    this.onModelsUpdated = onModelsUpdated;
     this.diagnostics = new TurnDiagnostics();
     this.child = null;
     this.startPromise = null;
@@ -603,10 +605,19 @@ export class WorkBuddyClient {
     return [...new Set([...this.activeByGroup.keys(), ...[...this.recoveries.values()].map((item) => item.groupId)])];
   }
 
-  async listModels() {
+  async listModels({ force = false } = {}) {
+    const catalog = await this.listModelsCatalog({ force });
+    return catalog.data;
+  }
+
+  async listModelsCatalog({ force = false } = {}) {
     await this.ensureProcess();
-    const response = await this.request("model/list", {}, 30_000);
-    return response?.data || [];
+    const response = await this.request("model/list", { force: Boolean(force) }, 35_000);
+    return {
+      data: Array.isArray(response?.data) ? response.data : [],
+      source: typeof response?.source === "string" ? response.source : "live",
+      updatedAt: typeof response?.updatedAt === "string" ? response.updatedAt : null,
+    };
   }
 
   async listLoadedThreads() {
@@ -736,6 +747,13 @@ export class WorkBuddyClient {
         this.reportProgress(active, "response");
         this.touchTurn(active);
       }
+      return;
+    }
+
+    if (message.method === "models/updated") {
+      try {
+        this.onModelsUpdated(message.params || {});
+      } catch { /* ignore listener errors */ }
       return;
     }
 

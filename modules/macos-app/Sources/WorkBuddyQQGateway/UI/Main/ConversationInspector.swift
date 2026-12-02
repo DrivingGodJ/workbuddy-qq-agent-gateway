@@ -85,8 +85,34 @@ private struct ConversationConfigTab: View {
         appState.gatewayState?.ai?.availableModels ?? []
     }
 
+    private var pickerModels: [AIModelDescriptor] {
+        guard !model.isEmpty, !availableModels.contains(where: { $0.model == model }) else {
+            return availableModels
+        }
+        return [
+            AIModelDescriptor(
+                model: model,
+                displayName: "\(model)（当前已保存）",
+                description: "该模型已不在最新可用目录中，继续保留当前选择"
+            )
+        ] + availableModels
+    }
+
     private var currentModelDescriptor: AIModelDescriptor? {
-        availableModels.first { $0.model == model } ?? availableModels.first
+        pickerModels.first { $0.model == model } ?? pickerModels.first
+    }
+
+    private var modelCatalogStatusText: String {
+        let ai = appState.gatewayState?.ai
+        let count = availableModels.count
+        let minutes = max(1, ai?.modelCatalogAutoRefreshMinutes ?? 30)
+        if ai?.modelCatalogSource == "live" {
+            if let updatedAt = ai?.modelCatalogUpdatedAt, !updatedAt.isEmpty {
+                return "每 \(minutes) 分钟自动更新 · \(count) 个可用 · 更新于 \(DateFormatting.shortTime(updatedAt))"
+            }
+            return "每 \(minutes) 分钟自动更新 · \(count) 个可用"
+        }
+        return "当前为兜底列表 · 将自动探测最新模型"
     }
 
     private var supportedEfforts: [ReasoningEffortOption] {
@@ -139,7 +165,7 @@ private struct ConversationConfigTab: View {
             GroupBox("模型与执行权限") {
                 VStack(alignment: .leading, spacing: 10) {
                     Picker("模型", selection: $model) {
-                        ForEach(availableModels) { item in
+                        ForEach(pickerModels) { item in
                             Text(item.displayName ?? item.model).tag(item.model)
                         }
                     }
@@ -148,6 +174,28 @@ private struct ConversationConfigTab: View {
                         if !supportedEfforts.contains(where: { $0.reasoningEffort == effort }) {
                             effort = supportedEfforts.first?.reasoningEffort ?? "auto"
                         }
+                    }
+
+                    HStack(spacing: 8) {
+                        Text(modelCatalogStatusText)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 4)
+                        Button {
+                            Task { await appState.refreshModelCatalog() }
+                        } label: {
+                            HStack(spacing: 4) {
+                                if appState.isRefreshingModels {
+                                    ProgressView().controlSize(.mini)
+                                } else {
+                                    Image(systemName: "arrow.clockwise")
+                                }
+                                Text(appState.isRefreshingModels ? "刷新中" : "刷新")
+                            }
+                        }
+                        .controlSize(.mini)
+                        .buttonStyle(.bordered)
+                        .disabled(appState.isRefreshingModels)
                     }
 
                     Picker("思考强度", selection: $effort) {

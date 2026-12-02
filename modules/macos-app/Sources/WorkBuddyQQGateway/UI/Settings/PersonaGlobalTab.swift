@@ -20,6 +20,32 @@ struct PersonaGlobalTab: View {
         appState.gatewayState?.persona
     }
 
+    private var pickerModels: [AIModelDescriptor] {
+        let live = appState.gatewayState?.ai?.availableModels ?? []
+        guard !stickerLabelModel.isEmpty, !live.contains(where: { $0.model == stickerLabelModel }) else {
+            return live
+        }
+        return [
+            AIModelDescriptor(
+                model: stickerLabelModel,
+                displayName: "\(stickerLabelModel)（当前已保存）"
+            )
+        ] + live
+    }
+
+    private var modelCatalogStatusText: String {
+        let ai = appState.gatewayState?.ai
+        let count = (ai?.availableModels ?? []).count
+        let minutes = max(1, ai?.modelCatalogAutoRefreshMinutes ?? 30)
+        if ai?.modelCatalogSource == "live" {
+            if let updatedAt = ai?.modelCatalogUpdatedAt, !updatedAt.isEmpty {
+                return "每 \(minutes) 分钟自动更新 · \(count) 个可用 · 更新于 \(DateFormatting.shortTime(updatedAt))"
+            }
+            return "每 \(minutes) 分钟自动更新 · \(count) 个可用"
+        }
+        return "当前为兜底列表 · 将自动探测最新模型"
+    }
+
     var body: some View {
         Form {
             Section("人格备份导入与导出") {
@@ -115,15 +141,29 @@ struct PersonaGlobalTab: View {
             Section("临时任务共用模型（表情识图与每日筛选）") {
                 HStack {
                     Picker("共用模型", selection: $stickerLabelModel) {
-                        ForEach(appState.gatewayState?.ai?.availableModels ?? []) { item in
+                        ForEach(pickerModels) { item in
                             Text(item.displayName ?? item.model).tag(item.model)
                         }
                     }
+                    Button {
+                        Task { await appState.refreshModelCatalog() }
+                    } label: {
+                        if appState.isRefreshingModels {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Label("刷新模型", systemImage: "arrow.clockwise")
+                        }
+                    }
+                    .controlSize(.small)
+                    .disabled(appState.isRefreshingModels || isSaving)
                     Button("保存共用模型") {
                         Task { await saveStickerLabelModel() }
                     }
                     .disabled(isSaving)
                 }
+                Text(modelCatalogStatusText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
 
                 DisclosureGroup("查看完整共用人格提示词预览", isExpanded: $showPreview) {
                     ScrollView {

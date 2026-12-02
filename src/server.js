@@ -303,10 +303,20 @@ const agent = new WorkBuddyClient({
   effort: defaultEffort,
   systemPrompt: personaStore.systemPromptForClient(),
   timeoutMs: agentTimeoutMs,
-  onTurnEvent: (event) => recordEvent({ ...event, at: new Date().toISOString() })
+  onTurnEvent: (event) => recordEvent({ ...event, at: new Date().toISOString() }),
+  onModelsUpdated: () => {
+    refreshAvailableModels({ force: false }).catch((error) => {
+      console.warn(`Unable to sync updated WorkBuddy model catalog: ${error.message}`);
+    });
+  }
 });
 console.log(`agent engine: workbuddy (model=${defaultModel}, effort=${defaultEffort})`);
 let availableModels = fallbackWorkBuddyModels(defaultModel, defaultEffort);
+let modelCatalogSource = "fallback";
+let modelCatalogUpdatedAt = null;
+let modelCatalogSyncedOnce = false;
+let modelCatalogRefreshPromise = null;
+const modelCatalogRefreshMs = Math.max(60_000, Number(process.env.WORKBUDDY_QQ_MODEL_REFRESH_MS || 30 * 60 * 1000));
 const automationClient = new MacActionClient();
 const stickerLabeler = new EphemeralStickerLabeler({
   agent,
@@ -526,6 +536,18 @@ await lanControl.init();
 
 server.listen(hubPort, hubHost, () => console.log(`WorkBuddy QQ Agent Gateway: http://${hubHost}:${hubPort}`));
 refreshAvailableModels().catch((error) => console.warn(`Unable to refresh WorkBuddy model catalog: ${error.message}`));
+const bootModelCatalogTimer = setInterval(() => {
+  if (modelCatalogSyncedOnce) {
+    clearInterval(bootModelCatalogTimer);
+    return;
+  }
+  refreshAvailableModels({ force: true }).catch(() => {});
+}, 60_000);
+bootModelCatalogTimer.unref?.();
+const modelCatalogTimer = setInterval(() => {
+  refreshAvailableModels({ force: true }).catch((error) => console.warn(`Periodic WorkBuddy model catalog refresh failed: ${error.message}`));
+}, modelCatalogRefreshMs);
+modelCatalogTimer.unref?.();
 
 async function handleApi(req, res, url) {
   if (req.method === "OPTIONS") {
@@ -749,6 +771,17 @@ async function handleAuthorizedApi(req, res, url, rawBody) {
     const labeling = await stickerLabelSettingsStore.setModel(model);
     recordEvent({ type: "sticker-label-settings-updated", model, at: new Date().toISOString() });
     sendJson(res, 200, { ...labeling, ephemeralSession: true, retainsContext: false });
+    return;
+  }
+  if (req.method === "POST" && url.pathname === "/api/ai/models/refresh") {
+    const refreshed = await refreshAvailableModels({ force: true });
+    sendJson(res, 200, {
+      ok: true,
+      count: refreshed.availableModels.length,
+      source: refreshed.source,
+      updatedAt: refreshed.updatedAt,
+      availableModels: refreshed.availableModels
+    });
     return;
   }
   if (req.method === "GET" && url.pathname === "/api/qq/login-status") {
@@ -1624,6 +1657,9 @@ function publicState() {
       autoCompactTokenLimit,
       autoCompactTokenScope,
       availableModels,
+      modelCatalogSource,
+      modelCatalogUpdatedAt,
+      modelCatalogAutoRefreshMinutes: Math.round(modelCatalogRefreshMs / 60_000),
       contextTokenOptions,
       permissionModeOptions,
       homeAssistantPermissionOptions,
@@ -1989,30 +2025,52 @@ function reservationTarget(targetType, conversation) {
   };
 }
 
-async function refreshAvailableModels() {
-  const listed = await agent.listModels();
-  const normalized = listed
-    .filter((item) => !item.hidden && (item.model || item.id))
-    .map((item) => ({
-      model: String(item.model || item.id),
-      displayName: String(item.displayName || item.model || item.id),
-      description: String(item.description || ""),
-      isDefault: Boolean(item.isDefault),
-      defaultReasoningEffort: String(item.defaultReasoningEffort || "low"),
-      reasoningCapabilitySource: String(item.reasoningCapabilitySource || "model-catalog"),
-      supportedReasoningEfforts: (item.supportedReasoningEfforts || []).map((effort) => ({
-        reasoningEffort: String(effort.reasoningEffort || ""),
-        description: String(effort.description || "")
-      })).filter((effort) => effort.reasoningEffort)
-    }))
-    .filter((item) => item.supportedReasoningEfforts.length);
-  if (!normalized.some((item) => item.model === defaultModel)) {
-    const fallback = fallbackWorkBuddyModels(defaultModel, defaultEffort);
-    normalized.push(...fallback.filter((item) => item.model === defaultModel));
+async function refreshAvailableModels({ force = false } = {}) {
+  if (modelCatalogRefreshPromise) {
+    if (!force) return modelCatalogRefreshPromise;
+    await modelCatalogRefreshPromise.catch(() => {});
   }
-  if (normalized.length) availableModels = normalized;
-  await ensureStickerLabelModelAvailable();
-  broadcast({ type: "model-catalog", state: publicState() });
+  const run = (async () => {
+    const catalog = await agent.listModelsCatalog({ force });
+    const normalized = (catalog.data || [])
+      .filter((item) => !item.hidden && (item.model || item.id))
+      .map((item) => ({
+        model: String(item.model || item.id),
+        displayName: String(item.displayName || item.model || item.id),
+        description: String(item.description || ""),
+        isDefault: Boolean(item.isDefault),
+        defaultReasoningEffort: String(item.defaultReasoningEffort || "low"),
+        reasoningCapabilitySource: String(item.reasoningCapabilitySource || "model-catalog"),
+        supportedReasoningEfforts: (item.supportedReasoningEfforts || []).map((effort) => ({
+          reasoningEffort: String(effort.reasoningEffort || ""),
+          description: String(effort.description || "")
+        })).filter((effort) => effort.reasoningEffort)
+      }))
+      .filter((item) => item.supportedReasoningEfforts.length);
+    if (!normalized.some((item) => item.model === defaultModel)) {
+      const fallback = fallbackWorkBuddyModels(defaultModel, defaultEffort);
+      normalized.push(...fallback.filter((item) => item.model === defaultModel));
+    }
+    if (normalized.length) availableModels = normalized;
+    modelCatalogSource = catalog.source || (normalized.length ? "live" : "fallback");
+    if (catalog.updatedAt || modelCatalogSource === "live") {
+      modelCatalogUpdatedAt = catalog.updatedAt || new Date().toISOString();
+      modelCatalogSyncedOnce = true;
+    }
+    await ensureStickerLabelModelAvailable();
+    broadcast({ type: "model-catalog", state: publicState() });
+    return {
+      availableModels,
+      source: modelCatalogSource,
+      updatedAt: modelCatalogUpdatedAt
+    };
+  })();
+  modelCatalogRefreshPromise = run;
+  try {
+    return await run;
+  } finally {
+    if (modelCatalogRefreshPromise === run) modelCatalogRefreshPromise = null;
+  }
 }
 
 function stickerLabelingState() {
@@ -2035,10 +2093,10 @@ async function ensureStickerLabelModelAvailable() {
 
 function fallbackWorkBuddyModels(currentModel, currentEffort) {
   const models = [
-    "auto", "hy4-preview-f", "hy3", "hy3-x", "deepseek-v4.1-flash",
-    "glm-5.3", "glm-5.3-flash", "glm-5.2", "glm-5.1", "glm-5v-turbo",
-    "minimax-m3", "kimi-k3-1", "kimi-k2.8-preview", "kimi-k2.7", "kimi-k2.6",
-    "deepseek-v4-pro", "hy4-preview"
+    "auto", "hy4std", "hy4flash-free", "hy4flash", "deepseek-v4.1-flash",
+    "glm-5.4", "glm-5.3", "glm-5.3-flash", "glm-5.2", "space-bunny",
+    "minimax-m3.1-flash", "minimax-m2.7", "kimi-k3.1-pro", "kimi-k3-1",
+    "kimi-k2.8-preview", "deepseek-v4-pro", "step-5", "mimo-v2.6-pro"
   ];
   if (currentModel && !models.includes(currentModel)) models.unshift(currentModel);
   const efforts = ["auto", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -2250,6 +2308,8 @@ async function shutdown() {
   clearTimeout(bootQzoneTimer);
   clearInterval(storageHygieneTimer);
   clearInterval(groupMetadataTimer);
+  clearInterval(bootModelCatalogTimer);
+  clearInterval(modelCatalogTimer);
   await lanControl.close();
   await agent.close();
   server.close(() => process.exit(0));

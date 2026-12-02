@@ -28,7 +28,8 @@ const els = Object.fromEntries([
   "personaNameForm", "personaNameInput", "personaNameStatus", "savePersonaNameButton",
   "personaCatchphraseForm", "personaCatchphraseRows", "personaCatchphraseStatus", "personaCatchphraseSaveStatus", "addPersonaCatchphraseButton", "savePersonaCatchphraseButton",
   "personaPortabilityBadge", "exportPersonaButton", "importPersonaButton", "resetPersonaButton", "importPersonaFileInput", "personaPortabilityStatus",
-  "stickerLabelDetails", "stickerLabelSummary", "stickerLabelForm", "stickerLabelModel", "stickerLabelStatus", "saveStickerLabelButton",
+  "stickerLabelDetails", "stickerLabelSummary", "stickerLabelForm", "stickerLabelModel", "stickerModelCatalogMeta", "refreshStickerModelsButton", "stickerLabelStatus", "saveStickerLabelButton",
+  "agentModelCatalogMeta", "refreshModelsButton",
   "addSubscriptionButton", "subscriptionForm", "subscriptionId", "subscriptionSource", "subscriptionIntake",
   "subscriptionDelayLabel", "subscriptionDelay", "subscriptionEnabled", "cancelSubscriptionButton",
   "threadId", "threadLockState", "threadCreatedAt", "lastActivityAt", "pendingCount", "workerState", "triggerState",
@@ -73,6 +74,7 @@ let personaNameDirty = false;
 let personaCatchphraseDirty = false;
 let personaCatchphraseSignature = "";
 let replySwitchSaving = false;
+let modelsRefreshing = false;
 let groupCandidatesLoading = false;
 let inputPreviewKey = "";
 let deletingTarget = null;
@@ -672,7 +674,7 @@ function renderAgentSettings(item) {
   const modelConfig = data.contextLink ? data.effectiveAgentConfig || config : config;
   const model = modelInfo(modelConfig.model);
   els.agentSettingsSummary.textContent = `${data.contextLink ? "共享群 · " : ""}${permissionModeLabel(config.permissionMode)} · ${model?.displayName || modelConfig.model || "默认"} · ${effortLabel(modelConfig.reasoningEffort)} · 自动化${config.calendarRemindersEnabled === false ? "关" : "开"}`;
-  const nextSignature = JSON.stringify([item.key, config, modelConfig, data.contextLink, data.botRole, data.isBotGroupAdmin, state?.ai?.availableModels, state?.ai?.contextTokenOptions, state?.ai?.permissionModeOptions, state?.ai?.homeAssistantPermissionOptions]);
+  const nextSignature = JSON.stringify([item.key, config, modelConfig, data.contextLink, data.botRole, data.isBotGroupAdmin, state?.ai?.availableModels, state?.ai?.modelCatalogSource, state?.ai?.modelCatalogUpdatedAt, state?.ai?.contextTokenOptions, state?.ai?.permissionModeOptions, state?.ai?.homeAssistantPermissionOptions]);
   const nextContextKey = `${item.key}:${data.contextLink?.groupId || ""}`;
   if ((!settingsDirty || settingsContextKey !== nextContextKey) && settingsSignature !== nextSignature) {
     populateModelOptions(modelConfig.model);
@@ -691,6 +693,7 @@ function renderAgentSettings(item) {
     settingsSignature = nextSignature;
   }
   updateParameterExplanation(item);
+  renderModelCatalogMeta();
   const busy = Boolean(settingsSavingKey === item.key || contextLinkDrafts.get(item.key)?.saving || data.busy || data.activeReply?.running || isSpeakerGreetingBusy(data));
   for (const control of [els.agentModel, els.agentReasoningEffort, els.agentContextTokenLimit]) control.disabled = busy || Boolean(data.contextLink);
   els.agentPermissionMode.disabled = busy;
@@ -830,7 +833,7 @@ function renderStickerLabelSettings() {
   const labeling = state?.qq?.stickers?.labeling || { model: "hy3" };
   const model = modelInfo(labeling.model);
   els.stickerLabelSummary.textContent = `${model?.displayName || labeling.model || "hy3"} · 两项共用`;
-  const nextSignature = JSON.stringify([labeling.model, state?.ai?.availableModels]);
+  const nextSignature = JSON.stringify([labeling.model, state?.ai?.availableModels, state?.ai?.modelCatalogSource, state?.ai?.modelCatalogUpdatedAt]);
   if (!stickerLabelDirty && stickerLabelSignature !== nextSignature) {
     const models = [...(state?.ai?.availableModels || [])];
     if (labeling.model && !models.some((item) => item.model === labeling.model)) {
@@ -842,7 +845,31 @@ function renderStickerLabelSettings() {
     els.stickerLabelModel.value = labeling.model || models[0]?.model || "";
     stickerLabelSignature = nextSignature;
   }
+  renderModelCatalogMeta();
   els.saveStickerLabelButton.disabled = !stickerLabelDirty;
+}
+
+function modelCatalogSummaryText() {
+  const ai = state?.ai || {};
+  const count = Array.isArray(ai.availableModels) ? ai.availableModels.length : 0;
+  const minutes = Math.max(1, Number(ai.modelCatalogAutoRefreshMinutes || 30));
+  if (ai.modelCatalogSource === "live") {
+    const updatedLabel = ai.modelCatalogUpdatedAt ? formatTime(ai.modelCatalogUpdatedAt) : "";
+    return updatedLabel
+      ? `每 ${minutes} 分钟自动更新 · ${count} 个可用 · ${updatedLabel} 同步`
+      : `每 ${minutes} 分钟自动更新 · ${count} 个可用`;
+  }
+  return "当前为兜底列表 · 将自动探测最新模型";
+}
+
+function renderModelCatalogMeta() {
+  const text = modelCatalogSummaryText();
+  if (els.agentModelCatalogMeta) els.agentModelCatalogMeta.textContent = text;
+  if (els.stickerModelCatalogMeta) els.stickerModelCatalogMeta.textContent = text;
+  for (const btn of document.querySelectorAll("[data-refresh-models]")) {
+    btn.disabled = modelsRefreshing;
+    btn.textContent = modelsRefreshing ? "刷新中…" : "刷新模型";
+  }
 }
 
 function populateModelOptions(selectedModel) {
@@ -1463,6 +1490,21 @@ async function retrySubscription(subscriptionId) {
   }
 }
 
+async function refreshModelCatalog() {
+  if (modelsRefreshing) return;
+  modelsRefreshing = true;
+  renderModelCatalogMeta();
+  try {
+    await api("/api/ai/models/refresh", { method: "POST", body: "{}" });
+    await refresh();
+  } catch (error) {
+    showError(error);
+  } finally {
+    modelsRefreshing = false;
+    renderModelCatalogMeta();
+  }
+}
+
 function selectTarget(key) {
   if (key !== selectedKey) {
     rememberCurrentScroll();
@@ -1994,6 +2036,12 @@ els.workspace.addEventListener("click", (event) => {
   const conversationRetryButton = event.target.closest("[data-retry-conversation]");
   if (conversationRetryButton) {
     retryCurrentConversation();
+  }
+});
+document.addEventListener("click", (event) => {
+  const refreshModelsButton = event.target.closest("[data-refresh-models]");
+  if (refreshModelsButton) {
+    refreshModelCatalog();
   }
 });
 els.resetButton.addEventListener("click", () => triggerResetConversation());

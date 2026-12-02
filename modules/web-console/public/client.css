@@ -806,6 +806,21 @@ h2 { font-size: 17px; line-height: 1.25; letter-spacing: -0.015em; }
   stroke-linecap: round;
   stroke-linejoin: round;
 }
+.model-catalog-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: -2px;
+}
+.model-catalog-row .field-note {
+  margin: 0;
+  font-size: 11px;
+}
+.model-refresh-btn {
+  flex: 0 0 auto;
+  padding: 4px 10px;
+}
 
 .conversation-panel {
   display: flex;

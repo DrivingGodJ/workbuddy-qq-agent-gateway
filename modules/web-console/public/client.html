@@ -199,6 +199,10 @@
                   <label for="agentModel">模型
                     <select id="agentModel" required></select>
                   </label>
+                  <div class="model-catalog-row">
+                    <span id="agentModelCatalogMeta" class="field-note"></span>
+                    <button id="refreshModelsButton" class="button ghost model-refresh-btn" type="button" data-refresh-models>刷新模型</button>
+                  </div>
                   <label for="agentReasoningEffort">思考强度
                     <select id="agentReasoningEffort" required></select>
                   </label>
@@ -355,6 +359,10 @@
                 <label for="stickerLabelModel">共用模型
                   <select id="stickerLabelModel" required></select>
                 </label>
+                <div class="model-catalog-row">
+                  <span id="stickerModelCatalogMeta" class="field-note"></span>
+                  <button id="refreshStickerModelsButton" class="button ghost model-refresh-btn" type="button" data-refresh-models>刷新模型</button>
+                </div>
                 <div class="parameter-explanation">
                   <p><strong>同时用于两项任务</strong>新表情识图、每天 05:00 超过 100 个表情时的筛选。仅影响之后启动的临时任务，不改变群聊、私聊和动态会话的模型。</p>
                   <p><strong>不积累上下文</strong>各任务使用独立临时会话，完成后立即清理目录和线程。</p>

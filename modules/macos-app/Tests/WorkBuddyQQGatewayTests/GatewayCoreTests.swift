@@ -823,4 +823,43 @@ struct GatewayCoreTests {
         #expect(decoded[2].resolvedLabel == "只有备注")
         #expect(decoded[3].resolvedLabel == "QQ 100000004")
     }
+
+    @Test("AIStateConfig and ModelCatalogRefreshResponse decode model catalog sync metadata")
+    func modelCatalogMetadataDecoding() throws {
+        let json = """
+        {
+          "provider": "workbuddy-agent-sdk",
+          "model": "auto",
+          "modelCatalogSource": "live",
+          "modelCatalogUpdatedAt": "2026-12-02T12:40:00Z",
+          "modelCatalogAutoRefreshMinutes": 30,
+          "availableModels": [
+            { "model": "hy4std", "displayName": "hy4std", "isDefault": true }
+          ]
+        }
+        """
+        let ai = try JSONDecoder().decode(AIStateConfig.self, from: Data(json.utf8))
+        #expect(ai.modelCatalogSource == "live")
+        #expect(ai.modelCatalogUpdatedAt == "2026-12-02T12:40:00Z")
+        #expect(ai.modelCatalogAutoRefreshMinutes == 30)
+        #expect(ai.availableModels?.map(\.model) == ["hy4std"])
+
+        let refreshJson = """
+        {
+          "ok": true,
+          "count": 2,
+          "source": "live",
+          "updatedAt": "2026-12-02T12:45:00Z",
+          "availableModels": [
+            { "model": "hy4std" },
+            { "model": "glm-5.4" }
+          ]
+        }
+        """
+        let refreshed = try JSONDecoder().decode(ModelCatalogRefreshResponse.self, from: Data(refreshJson.utf8))
+        #expect(refreshed.ok == true)
+        #expect(refreshed.count == 2)
+        #expect(refreshed.source == "live")
+        #expect(refreshed.availableModels?.map(\.model) == ["hy4std", "glm-5.4"])
+    }
 }

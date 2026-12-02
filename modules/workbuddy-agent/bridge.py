@@ -46,6 +46,7 @@ import tempfile
 import time
 import traceback
 import uuid
+from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
 # 优先使用独立安装的最新版 CLI：`/login` 写入的账号状态与它绑定，且桌面
@@ -85,6 +86,8 @@ IMAGE_REDUCTION_ATTEMPTS = [
 ]
 # model/list 最多等账号探测多久（网关启动后立刻会拉一次目录）
 MODEL_PROBE_WAIT_S = 30.0
+# 实时模型目录缓存有效期（秒）；过期或 force=true 时自动重新向 WorkBuddy CLI 探测
+MODEL_CACHE_TTL_S = max(60.0, float(os.environ.get("WB_MODEL_CATALOG_TTL_SECONDS") or 1800.0))
 # thread_id -> SDK session_id 的落盘映射，桥重启后靠它续接会话
 # Must be captured before os.environ.clear() strips host variables.
 SESSION_MAP_PATH = os.environ.get("WB_AGENT_SESSION_MAP_PATH") or os.path.join(
@@ -139,10 +142,10 @@ DEFAULT_SETTING_SOURCES = ["user", "project", "local"]
 # 一选就报错的模型。
 FALLBACK_MODELS = [
     "auto",
-    "hy4-preview", "hy4-preview-f", "hy3", "hy3-x",
-    "deepseek-v4.1-flash", "deepseek-v4-pro",
-    "glm-5.3", "glm-5.3-flash", "glm-5.2", "glm-5.1", "glm-5v-turbo",
-    "minimax-m3", "kimi-k3-1", "kimi-k2.8-preview", "kimi-k2.7", "kimi-k2.6",
+    "hy4std", "hy4flash-free", "hy4flash", "deepseek-v4.1-flash",
+    "glm-5.4", "glm-5.3", "glm-5.3-flash", "glm-5.2", "space-bunny",
+    "minimax-m3.1-flash", "minimax-m2.7", "kimi-k3.1-pro", "kimi-k3-1",
+    "kimi-k2.8-preview", "deepseek-v4-pro", "step-5", "mimo-v2.6-pro",
 ]
 
 # 网关沙箱语汇 -> WorkBuddy 的权限模式
@@ -416,9 +419,11 @@ class Bridge:
         self.turns: Dict[str, Turn] = {}
         self.active_by_group: Dict[str, Turn] = {}
         self.models: list = list(FALLBACK_MODELS)
+        self.models_source: str = "fallback"
+        self.models_updated_at: Optional[str] = None
         self.account: Dict[str, Any] = {}
         self.sdk_version = "unknown"
-        self._loaded_models = False
+        self._last_probe_monotonic: float = 0.0
         self.probe_task: Optional[asyncio.Task] = None
         # The SDK occasionally acknowledges interrupt without ending its response
         # iterator.  Keep both waits bounded so one stale turn cannot block a QQ
@@ -459,16 +464,41 @@ class Bridge:
             "account": self.account,
         }
 
-    async def _probe_account(self) -> None:
-        """用一次极短的会话拿账号信息与模型白名单，失败就静默保留兜底值。"""
-        if self._loaded_models:
+    def _ensure_probe_task(self, force: bool = False) -> Optional[asyncio.Task]:
+        """按需启动或复用账号模型探测任务，避免并发重复拉起 CLI 子进程。"""
+        if self.probe_task is not None and not self.probe_task.done():
+            return self.probe_task
+        expired = (
+            self.models_source != "live"
+            or self._last_probe_monotonic <= 0.0
+            or (time.monotonic() - self._last_probe_monotonic) >= MODEL_CACHE_TTL_S
+        )
+        if not force and not expired:
+            return None
+        self.probe_task = asyncio.create_task(self._probe_account(force=force))
+        return self.probe_task
+
+    async def _probe_account(self, force: bool = False) -> None:
+        """用一次极短的会话拿账号信息与模型白名单，失败时保留现有目录不退化。"""
+        if (
+            not force
+            and self.models_source == "live"
+            and self._last_probe_monotonic > 0.0
+            and (time.monotonic() - self._last_probe_monotonic) < MODEL_CACHE_TTL_S
+        ):
             return
-        self._loaded_models = True
-        self.account = {"probed": False, "loggedIn": False, "modelCount": len(self.models), "error": None}
+        previous_error = self.account.get("error") if self.models_source == "live" else None
+        if not self.account:
+            self.account = {"probed": False, "loggedIn": False, "modelCount": len(self.models), "error": None}
         try:
             from codebuddy_agent_sdk import CodeBuddyAgentOptions, query
         except Exception as exc:
-            self.account = {"probed": True, "loggedIn": False, "modelCount": len(self.models), "error": str(exc)[:200]}
+            self.account = {
+                "probed": True,
+                "loggedIn": self.account.get("loggedIn", False),
+                "modelCount": len(self.models),
+                "error": str(exc)[:200],
+            }
             return
         try:
             # 故意传一个不存在的模型：SDK 会抛错并列出本账号可用模型
@@ -481,21 +511,33 @@ class Bridge:
             self.account = {"probed": True, "loggedIn": True, "modelCount": len(self.models), "error": None}
         except Exception as exc:
             text = str(exc)
-            harvested = []
-            for line in text.splitlines():
-                line = line.strip()
-                if line.startswith("- "):
-                    harvested.append(line[2:].strip())
+            harvested = list(dict.fromkeys(
+                line.strip()[2:].strip()
+                for line in text.splitlines()
+                if line.strip().startswith("- ") and line.strip()[2:].strip()
+            ))
             if harvested:
                 self.models = harvested
+                self.models_source = "live"
+                self.models_updated_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+                self._last_probe_monotonic = time.monotonic()
                 log(f"模型白名单已探测到 {len(harvested)} 个")
+                emit({
+                    "jsonrpc": "2.0",
+                    "method": "models/updated",
+                    "params": {
+                        "count": len(self.models),
+                        "source": self.models_source,
+                        "updatedAt": self.models_updated_at,
+                    },
+                })
             lower = text.lower()
             auth_failed = any(marker in lower for marker in ("authentication required", "not logged in", "unauthorized", "login required"))
             self.account = {
                 "probed": True,
                 "loggedIn": (not auth_failed) and (bool(harvested) or "not found" in lower or "currently supported models" in lower),
                 "modelCount": len(self.models),
-                "error": None if ("not found" in lower or harvested) else text[:200],
+                "error": None if ("not found" in lower or harvested) else (text[:200] or previous_error),
             }
             if "not found" not in text:
                 log(f"账号探测异常（忽略）: {text[:200]}")
@@ -508,6 +550,8 @@ class Bridge:
             "cli": CLI_PATH,
             "account": self.account,
             "modelCount": len(self.models),
+            "modelsSource": self.models_source,
+            "modelsUpdatedAt": self.models_updated_at,
         }
 
     # ---------------- thread_id -> SDK session_id 映射 ----------------
@@ -1656,15 +1700,16 @@ class Bridge:
         网关的 refreshAvailableModels 会要求每个条目携带 supportedReasoningEfforts，
         所以这里统一带上支持档位，以免模型目录退化为默认兜底名单。
 
-        网关是在启动后立刻拉一次目录的，此时账号探测（要跑一次 CLI 往返）可能还没回来，
-        所以这里有限度地等它一下，避免目录短暂显示成兜底名单。
+        支持 `force=True` 强制重探，以及缓存过期后自动向 CLI 重探。
         """
-        if self.probe_task is not None and not self.probe_task.done():
+        force = bool((params or {}).get("force", False))
+        task = self._ensure_probe_task(force=force)
+        if task is not None and not task.done():
             try:
                 # shield：等超时也不能把探测任务本身取消掉
-                await asyncio.wait_for(asyncio.shield(self.probe_task), timeout=MODEL_PROBE_WAIT_S)
+                await asyncio.wait_for(asyncio.shield(task), timeout=MODEL_PROBE_WAIT_S)
             except Exception:
-                log("账号探测未在等待窗口内返回，先用兜底名单")
+                log("账号探测未在等待窗口内返回，先用当前已缓存名单")
         data = []
         for index, model_id in enumerate(self.models):
             data.append({
@@ -1685,7 +1730,12 @@ class Bridge:
                 ],
                 "reasoningCapabilitySource": "workbuddy-cli-global",
             })
-        return {"data": data, "nextCursor": None}
+        return {
+            "data": data,
+            "nextCursor": None,
+            "source": self.models_source,
+            "updatedAt": self.models_updated_at,
+        }
 
     async def thread_loaded_list(self, params: Dict[str, Any]) -> Dict[str, Any]:
         return {"data": list(self.sessions.keys()), "nextCursor": None}

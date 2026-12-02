@@ -146,6 +146,7 @@ struct AccountsLoginTab: View {
         cliVersion = info.version ?? "—"
         cliLoggedIn = info.loggedIn
         cliModelCount = info.modelCount
+        await appState.refreshModelCatalog(silent: true)
         await appState.refreshNow()
     }
 
@@ -184,6 +185,7 @@ struct AccountsLoginTab: View {
             cliModelCount = status.modelCount
             if status.loggedIn {
                 statusMessage = status.detail ?? "WorkBuddy 账号登录成功。"
+                await appState.refreshModelCatalog(silent: true)
             }
             await appState.refreshNow()
         } catch is CancellationError {
@@ -204,6 +206,7 @@ struct AccountsLoginTab: View {
             cliModelCount = status.modelCount
             capturedURL = nil
             statusMessage = status.loggedIn ? "退出登录未生效：\(status.detail ?? "")" : "已退出 WorkBuddy 账号。"
+            await appState.refreshModelCatalog(silent: true)
             await appState.refreshNow()
         } catch {
             errorMessage = error.localizedDescription
