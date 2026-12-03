@@ -113,19 +113,152 @@ export class OneBotClient {
   async resolveImageRef(ref) {
     if (ref?.url) return { url: ref.url };
     if (!ref?.file) return null;
-    const result = await this.request("/get_image", { file: ref.file });
-    return result?.data || null;
+    try {
+      const result = await this.request("/get_image", { file: ref.file });
+      return result?.data || null;
+    } catch (error) {
+      throw classifyOneBotMediaError(error);
+    }
   }
 
-  async resolveGroupFileRef(groupId, ref) {
-    if (ref?.url) return { url: ref.url };
-    if (!ref?.fileId) return null;
-    const result = await this.request("/get_group_file_url", {
-      group_id: Number(groupId),
-      file_id: String(ref.fileId),
-      ...(ref.busid != null && Number.isFinite(Number(ref.busid)) ? { busid: Number(ref.busid) } : {})
-    });
-    return result?.data || null;
+  async resolveGroupFileRef(groupId, ref, { forceRefresh = false } = {}) {
+    if (!forceRefresh && ref?.url) return { url: ref.url };
+    if (!ref?.fileId) return ref?.url ? { url: ref.url } : null;
+    try {
+      const result = await this.request("/get_group_file_url", {
+        group_id: Number(groupId),
+        file_id: String(ref.fileId),
+        ...(ref.busid != null && Number.isFinite(Number(ref.busid)) ? { busid: Number(ref.busid) } : {})
+      });
+      return result?.data || null;
+    } catch (error) {
+      throw classifyOneBotMediaError(error);
+    }
+  }
+
+  async resolvePrivateFileRef(_userId, ref, { forceRefresh = false } = {}) {
+    if (!forceRefresh && ref?.url) return { url: ref.url };
+    if (!ref?.fileId && !ref?.file) return ref?.url ? { url: ref.url } : null;
+    try {
+      const result = await this.request("/get_file", {
+        ...(ref.file ? { file: String(ref.file) } : {}),
+        ...(ref.fileId ? { file_id: String(ref.fileId) } : {})
+      });
+      return result?.data || null;
+    } catch (error) {
+      throw classifyOneBotMediaError(error);
+    }
+  }
+
+  async resolveMediaRef({ targetType = "group", groupId = null, messageId = null, ref = null, kind = null, forceRefresh = false } = {}) {
+    if (!ref) return null;
+    if (!forceRefresh && ref.url) {
+      return { url: ref.url, ...(ref.file ? { file: ref.file } : {}) };
+    }
+
+    const effectiveKind = String(kind || ref.type || (ref.emojiId || ref.subType != null ? "image" : "file"));
+    let lastError = null;
+
+    if (targetType === "group" && effectiveKind === "file" && groupId) {
+      if (ref.fileId) {
+        try {
+          const data = await this.resolveGroupFileRef(groupId, ref, { forceRefresh: true });
+          if (data?.url || data?.file) return data;
+        } catch (error) {
+          lastError = classifyOneBotMediaError(error);
+        }
+      }
+      if (messageId != null) {
+        const fromMessage = await this.resolveMediaFromMessage(messageId, ref, "file").catch((error) => {
+          lastError ||= classifyOneBotMediaError(error);
+          return null;
+        });
+        if (fromMessage) return fromMessage;
+      }
+      if (lastError?.code === "EXPIRED_OR_DELETED") throw lastError;
+      if (ref.url) return { url: ref.url };
+      if (lastError) throw lastError;
+      return null;
+    }
+
+    if (effectiveKind === "image") {
+      if (ref.file) {
+        try {
+          const result = await this.request("/get_image", { file: String(ref.file) });
+          if (result?.data?.url || result?.data?.file) return result.data;
+        } catch (error) {
+          lastError = classifyOneBotMediaError(error);
+        }
+      }
+      if (messageId != null) {
+        const fromMessage = await this.resolveMediaFromMessage(messageId, ref, "image").catch((error) => {
+          lastError ||= classifyOneBotMediaError(error);
+          return null;
+        });
+        if (fromMessage) return fromMessage;
+      }
+      if (lastError?.code === "EXPIRED_OR_DELETED") throw lastError;
+      if (ref.url) return { url: ref.url };
+      if (ref.file) return { file: ref.file };
+      if (lastError) throw lastError;
+      return null;
+    }
+
+    if (ref.fileId || ref.file) {
+      try {
+        const result = await this.request("/get_file", {
+          ...(ref.file ? { file: String(ref.file) } : {}),
+          ...(ref.fileId ? { file_id: String(ref.fileId) } : {})
+        });
+        if (result?.data?.url || result?.data?.file) return result.data;
+      } catch (error) {
+        lastError = classifyOneBotMediaError(error);
+      }
+    }
+    if (messageId != null) {
+      const fromMessage = await this.resolveMediaFromMessage(messageId, ref, effectiveKind).catch((error) => {
+        lastError ||= classifyOneBotMediaError(error);
+        return null;
+      });
+      if (fromMessage) return fromMessage;
+    }
+    if (lastError?.code === "EXPIRED_OR_DELETED") throw lastError;
+    if (ref.url) return { url: ref.url };
+    if (lastError) throw lastError;
+    return null;
+  }
+
+  async resolveMediaFromMessage(messageId, ref, effectiveKind) {
+    const message = await this.getMessage(messageId);
+    const segments = Array.isArray(message?.message) ? message.message : [];
+    if (segments.length === 0) return null;
+
+    if (effectiveKind === "image") {
+      const imageSegments = segments.filter((seg) => seg?.type === "image" || seg?.type === "mface");
+      const matched = imageSegments.find((seg) =>
+        (ref.file && seg.data?.file === ref.file)
+        || (ref.emojiId && seg.data?.emoji_id === ref.emojiId)
+      ) || (Number.isInteger(ref.index) ? imageSegments[ref.index] : null)
+        || (imageSegments.length === 1 ? imageSegments[0] : null);
+      const url = matched?.data?.url || matched?.data?.src || "";
+      const file = matched?.data?.file || "";
+      return url || file ? { ...(url ? { url } : {}), ...(file ? { file } : {}) } : null;
+    }
+
+    const allowedTypes = effectiveKind === "record" || effectiveKind === "audio"
+      ? new Set(["record", "audio", "file"])
+      : effectiveKind === "video"
+        ? new Set(["video", "file"])
+        : new Set(["file"]);
+    const mediaSegments = segments.filter((seg) => allowedTypes.has(seg?.type));
+    const matched = mediaSegments.find((seg) =>
+      (ref.fileId && (String(seg.data?.file_id || seg.data?.id || "") === String(ref.fileId)))
+      || (ref.file && seg.data?.file === ref.file)
+      || (ref.name && seg.data?.name === ref.name)
+    ) || (mediaSegments.length === 1 ? mediaSegments[0] : null);
+    const url = matched?.data?.url || "";
+    const file = matched?.data?.file || "";
+    return url || file ? { ...(url ? { url } : {}), ...(file ? { file } : {}) } : null;
   }
 
   async sendGroupMessage(groupId, text, { replyToMessageId = null } = {}) {
@@ -460,4 +593,17 @@ function requestJsonOverNodeHttp(url, { method = "POST", headers = {}, body = nu
 function normalizeTimeout(value, fallback) {
   const parsed = Number(value);
   return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallback;
+}
+
+const EXPIRED_ONEBOT_PATTERN = /expired|not.?found|deleted|no such|不存在|已过期|过期|失效|已删除|已撤回|无法找到/iu;
+
+function classifyOneBotMediaError(error) {
+  if (!error) return error;
+  if (error.code === "EXPIRED_OR_DELETED") return error;
+  const status = Number(error.status || 0);
+  const text = `${error.message || ""} ${error.body?.wording || ""} ${error.body?.message || ""}`;
+  if ([403, 404, 410].includes(status) || EXPIRED_ONEBOT_PATTERN.test(text)) {
+    error.code = "EXPIRED_OR_DELETED";
+  }
+  return error;
 }

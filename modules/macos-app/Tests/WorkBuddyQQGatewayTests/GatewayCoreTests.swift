@@ -720,15 +720,19 @@ struct GatewayCoreTests {
         let storageJSON = """
         {
           "updatedAt": "2026-11-24T12:00:00Z",
-          "totalBytes": 1048576,
+          "totalBytes": 1572864,
           "ephemeralBytes": 262144,
           "categories": {
-            "media": { "label": "QQ 临时图片/文件", "bytes": 131072 },
+            "media": { "label": "QQ 临时图片缓存", "bytes": 131072 },
+            "workspaces": { "label": "会话工作区文件（长期保留）", "bytes": 524288 },
             "logs": { "label": "网关运行日志", "bytes": 131072 }
           },
           "policy": {
             "mediaTtlHours": 24,
             "mediaMaxMb": 200,
+            "workspaceMaxMb": 2048,
+            "workspaceMinMb": 512,
+            "workspaceMaxLimitMb": 51200,
             "chatQueueTtlHours": 72,
             "chatQueueMaxPerTarget": 120,
             "qzoneRetention": "today-only",
@@ -737,9 +741,28 @@ struct GatewayCoreTests {
         }
         """
         let storage = try JSONDecoder().decode(StorageUsageReport.self, from: Data(storageJSON.utf8))
-        #expect(storage.totalBytes == 1048576)
+        #expect(storage.totalBytes == 1572864)
+        #expect(storage.ephemeralBytes == 262144)
         #expect(storage.categories.media?.bytes == 131072)
+        #expect(storage.categories.workspaces?.bytes == 524288)
         #expect(storage.policy?.qzoneRetention == "today-only")
+        #expect(storage.policy?.workspaceMaxMb == 2048)
+        #expect(storage.policy?.workspaceMinMb == 512)
+        #expect(storage.policy?.workspaceMaxLimitMb == 51200)
+
+        let updateJSON = """
+        {
+          "ok": true,
+          "maxMb": 4096,
+          "maxBytes": 4294967296,
+          "storage": \(storageJSON)
+        }
+        """
+        let updateResult = try JSONDecoder().decode(WorkspaceLimitUpdateResult.self, from: Data(updateJSON.utf8))
+        #expect(updateResult.ok == true)
+        #expect(updateResult.maxMb == 4096)
+        #expect(updateResult.maxBytes == 4294967296)
+        #expect(updateResult.storage?.categories.workspaces?.bytes == 524288)
     }
 
     @Test("LaunchAgentManager installs/removes app login plist and UninstallService scans isolated temp tree")

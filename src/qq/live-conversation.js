@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { handleQqMcpTool } from "./mcp-actions.js";
 import { QQ_FACE_ALIASES } from "./file-directive.js";
 import { AGENT_QQ_ID, OWNER_QQ_ID, sanitizeGroupReply } from "../security/policy.js";
-import { formatShanghaiNow } from "../security/subscription-policy.js";
+import { formatShanghaiNow, formatSubscriptionContexts } from "../security/subscription-policy.js";
 import { QqMessageReader, MESSAGE_READER_TOOLS } from "./message-reader.js";
 import { readGroupManagement, manageGroup } from "./group-management.js";
 import { conversationReadSequence, unreadConversationMessages } from "../groups/group-state.js";
@@ -25,7 +25,8 @@ function answer(text, isError = false) {
 /** Only a directly read OWNER group message in this turn may authorize management. */
 export function currentOwnerManagementMessage(messageReader, groupId, ownerId, isRecalled = () => false) {
   return [...((messageReader?.directMessages || messageReader?.messages)?.values() || [])]
-    .filter((message) => String(message.groupId) === String(groupId)
+    .filter((message) => !message.fromSubscriptionSource
+      && String(message.groupId) === String(groupId)
       && String(message.senderId) === String(ownerId) && message.trust === "OWNER"
       && message.source === "qq" && Number.isInteger(Number(message.sequence))
       && Number(message.sequence) > 0 && !isPokeEvent(message) && !isRecalled(message.messageId))
@@ -36,7 +37,8 @@ export function currentOwnerManagementMessage(messageReader, groupId, ownerId, i
 function currentOwnerQzoneMessages(store, messageReader, targetId) {
   const pending = new Set(store.snapshot(targetId).pendingMessages.map((message) => String(message.messageId)));
   return [...(messageReader.directMessages || messageReader.messages).values()].filter((message) =>
-    pending.has(String(message.messageId)) && String(message.groupId) === String(targetId)
+    !message.fromSubscriptionSource
+      && pending.has(String(message.messageId)) && String(message.groupId) === String(targetId)
       && String(message.senderId) === OWNER_QQ_ID && message.trust === "OWNER"
       && message.source === "qq" && Number.isInteger(Number(message.sequence))
       && Number(message.sequence) > 0 && !isPokeEvent(message) && !store.isRecalled?.(targetId, message.messageId))
@@ -45,28 +47,57 @@ function currentOwnerQzoneMessages(store, messageReader, targetId) {
 
 /** Prepare the first bounded page using the real MCP reader, not a second history. */
 export async function prepareLiveConversationPrompt(context, prompt) {
-  if (!context?.liveMode || !context.requireRead || context.readCalled) return prompt;
-  const result = await context.liveTool("read_messages", {}, { cancelRequested: false });
-  if (result?.isError || !context.readCalled) {
-    const detail = result?.content?.find((item) => item.type === "text")?.text;
-    throw new Error(detail || "本轮消息预读取失败；待处理消息仍保留");
+  if (!context?.liveMode) return prompt;
+  const sections = [];
+  if (context.requireRead && !context.readCalled) {
+    const result = await context.liveTool("read_messages", {}, { cancelRequested: false });
+    if (result?.isError || !context.readCalled) {
+      const detail = result?.content?.find((item) => item.type === "text")?.text;
+      throw new Error(detail || "本轮消息预读取失败；待处理消息仍保留");
+    }
+    sections.push(
+      "【网关预读取结果】",
+      ...result.content.filter((item) => item.type === "text").map((item) => item.text)
+    );
   }
-  return [
-    "【网关预读取结果】",
-    ...result.content.filter((item) => item.type === "text").map((item) => item.text),
-    String(prompt || "")
-  ].join("\n\n");
+  if (context.requireSourceRead && !context.sourceReadCalled) {
+    const sourceResult = await context.liveTool("read_source_messages", {}, { cancelRequested: false });
+    if (sourceResult?.isError || !context.sourceReadCalled) {
+      const detail = sourceResult?.content?.find((item) => item.type === "text")?.text;
+      throw new Error(detail || "本轮订阅来源预读取失败；来源消息仍保留");
+    }
+    const sourceTexts = sourceResult.content.filter((item) => item.type === "text").map((item) => {
+      try {
+        const parsed = JSON.parse(item.text);
+        if (parsed && typeof parsed.content === "string") return parsed.content;
+      } catch { /* fallback to raw text */ }
+      return item.text;
+    });
+    sections.push(
+      "【网关订阅来源预读取结果】",
+      ...sourceTexts
+    );
+  }
+  if (!sections.length) return prompt;
+  return [...sections, String(prompt || "")].join("\n\n");
 }
 
 /** The scope and callback never leave the Node gateway process. */
 export function createLiveConversationTools({
-  store, targetId, targetType, oneBot, fileManager, stickerManager, qzone, homeAssistant = null, automationClient = null,
+  store, targetId, targetType, oneBot, fileManager, mediaDownloader = null, stickerManager, qzone, homeAssistant = null, automationClient = null,
   trigger, triggerMessages, security, initialImageSequence, renderMessages,
   pokeSenderId = null, allowedPokeUserIds = [], stickers = [], canRun = () => true,
-  readOnlyContextMessages = [], messageReader = new QqMessageReader({ oneBot }), onEvent = () => {},
+  readOnlyContextMessages = [], messageReader = new QqMessageReader({ oneBot, mediaDownloader }), onEvent = () => {},
   scheduledTask = false, qzoneActions = null, readSharedContext = null,
+  sourceContexts = [], sourceGroupId = null, sourceReadContent = "", requireSourceRead = false, isSourceRecalled = null,
   humanPacing = false, pacingConfig = DEFAULT_HUMAN_PACING, pacingRandom = Math.random
 }) {
+  if (mediaDownloader && !messageReader.mediaDownloader) messageReader.mediaDownloader = mediaDownloader;
+  const effectiveSourceGroupId = sourceGroupId || sourceContexts?.[0]?.sourceGroupId || null;
+  const effectiveSourceReadContent = sourceReadContent || (sourceContexts?.length
+    ? formatSubscriptionContexts(sourceContexts, { heading: "本轮唯一只读通知来源；必须向当前目标会话总结，不得向来源群发送" })
+    : "");
+  const effectiveRequireSourceRead = Boolean(requireSourceRead);
   const context = {
     liveMode: true,
     canRead: () => canRun() && !context.failed && !context.ended,
@@ -81,11 +112,15 @@ export function createLiveConversationTools({
     allowQzoneFeed: scheduledTask && Boolean(qzoneActions) || Boolean(qzone?.isOwnerFeedTurn?.(triggerMessages, trigger, targetType, targetId)),
     stickers, pokeSenderId, allowedPokeUserIds,
     canReplyToMessage: (messageId) => {
-      const message = messageReader.messages.get(String(messageId));
-      return Boolean(message && String(message.groupId) === String(targetId)
+      const message = messageReader.directMessages.get(String(messageId));
+      return Boolean(message && !message.fromSubscriptionSource && String(message.groupId) === String(targetId)
         && !isPokeEvent(message) && !store.isRecalled?.(targetId, messageId));
     },
     requireRead: !scheduledTask,
+    requireSourceRead: effectiveRequireSourceRead,
+    sourceGroupId: effectiveSourceGroupId,
+    sourceReadContent: effectiveSourceReadContent,
+    sourceReadCalled: false,
     scheduledTask,
     scheduledQzonePost: scheduledTask,
     qzoneReadCalled: false,
@@ -131,6 +166,23 @@ export function createLiveConversationTools({
     if (active?.cancelRequested || !canRun()) return answer("本轮已停止或回复开关已关闭，不能再操作 QQ。", true);
     if (context.failed) return answer("本轮发送状态有误，已停止操作；待处理消息仍保留。", true);
     if (context.ended && name !== "end_conversation") return answer("本轮对话已经结束，不能再读取或发送。", true);
+    if (name === "read_source_messages") {
+      if (!context.sourceReadContent || !context.sourceGroupId) {
+        return answer("当前轮次没有可读取的只读来源群快照。", true);
+      }
+      if (active?.cancelRequested || !canRun() || context.canRead?.() === false) {
+        return answer("当前轮次已停止，不能继续读取通知来源。", true);
+      }
+      for (const sourceCtx of sourceContexts || []) {
+        const sourceMsgs = (sourceCtx.messages || []).map((msg) => ({
+          ...msg,
+          _sourceGroupId: msg.groupId || sourceCtx.sourceGroupId || context.sourceGroupId || null
+        }));
+        messageReader.capture(sourceMsgs, { fromSubscriptionSource: true });
+      }
+      context.sourceReadCalled = true;
+      return answer(JSON.stringify({ sourceGroupId: context.sourceGroupId, content: context.sourceReadContent }));
+    }
     if (["read_calendar_reminders", "add_calendar_reminder"].includes(name)) {
       const authorize = () => {
         if (store.snapshot(targetId).agentConfig?.calendarRemindersEnabled === false) throw new Error("当前会话日历自动化已关闭。");
@@ -208,8 +260,10 @@ export function createLiveConversationTools({
         const authorization = () => {
           if (active?.cancelRequested || context.ended || context.failed || !canRun()) throw new Error("本轮已停止，未发送家居指令。");
           store.assertReplyEnabled(targetId);
-          return homeAssistantRequest({ store, messageReader, targetId, targetType, ownerId: OWNER_QQ_ID,
+          const reqMsg = homeAssistantRequest({ store, messageReader, targetId, targetType, ownerId: OWNER_QQ_ID,
             messageId: args.request_message_id, scheduledTask });
+          if (reqMsg?.fromSubscriptionSource) throw new Error("订阅来源群消息不能授权智能家居。");
+          return reqMsg;
         };
         const requestMessage = authorization();
         if (name === "read_home_devices") {
@@ -266,8 +320,21 @@ export function createLiveConversationTools({
       return answer("旧版动态发布提议工具已停用。需要发布时用 post_qzone；不想发布可直接结束轮次。", true);
     }
     if (MESSAGE_READER_TOOLS.has(name)) {
-      if (!context.readCalled) return answer("请先读取当前会话的消息，再展开转发、打开链接或查看动图。", true);
-      return messageReader.callTool(name, args, { shouldStop: () => active?.cancelRequested || !canRun() });
+      if (!context.readCalled && !context.sourceReadCalled) return answer("请先读取当前会话或订阅来源的消息，再展开转发、打开链接、查看动图或保存媒体。", true);
+      return messageReader.callTool(name, args, {
+        shouldStop: () => active?.cancelRequested || !canRun(),
+        workspaceDir: security?.workspaceDir || security?.cwd || null,
+        canWriteWorkspace: () => ["workspaceWrite", "dangerFullAccess"].includes(String(security?.turnSandbox?.type || "")),
+        isRecalled: (message) => {
+          if (!message) return false;
+          if (message.fromSubscriptionSource) {
+            return Boolean(isSourceRecalled?.(message._sourceGroupId || message.groupId, message.messageId));
+          }
+          return Boolean(store.isRecalled?.(targetId, message.messageId));
+        },
+        targetType,
+        targetId
+      });
     }
     if (name === "end_conversation") {
       if (!scheduledTask && !context.readCalled) return answer("请先调用 read_messages 读取当前消息，再决定结束。", true);
@@ -335,7 +402,7 @@ export function createLiveConversationTools({
       const output = renderMessages(readable, { first, snapshot, activeMessages });
       if (active?.cancelRequested || !canRun()) return answer("本轮已停止，消息未标记已读。", true);
       messageReader.capture(readable.filter((message) => !message.isSelf));
-      if (first) messageReader.capture(readOnlyContextMessages);
+      if (first) messageReader.capture(readOnlyContextMessages, { fromSubscriptionSource: true });
       if (readable.length) {
         const incoming = readable.filter((message) => !message.isSelf);
         if (incoming.length) context.lastReadMessages = [...context.lastReadMessages, ...incoming].slice(-8);
@@ -351,28 +418,21 @@ export function createLiveConversationTools({
       }
       context.readCalled = true;
       const notes = [];
-      if (first) notes.push(store.snapshot(targetId).agentConfig?.calendarRemindersEnabled === false
-        ? "【当前会话日历/待办权限】已关闭"
-        : automationClient?.calendarOnly
-          ? "【当前会话 iCloud 日历权限】已开启。查询用 read_calendar_reminders(scope=calendar)，记录明确日程用 add_calendar_reminder(type=calendar)。时间用带 +08:00 的 ISO。"
-          : `【当前会话日历/待办权限】已开启（当前北京时间：${formatShanghaiNow()}）。普通聊天轮次中如需查询日程/待办，或要记录明确安排、截止任务、转发通知里的活动/待办，请直接调用 read_calendar_reminders / add_calendar_reminder（时间用带 +08:00 的 ISO），不要只口头答应而漏调写入工具；写入成功后简短告知结果。`);
-      if (first && targetType === "group") {
+      if (first) {
         const cfg = store.snapshot(targetId).agentConfig || {};
-        const groupAdminLines = [];
-        if (cfg.groupEssenceEnabled) {
-          groupAdminLines.push("• 已开启「设置精华消息」：若确认机器人为本群管理员，看到本群高质量干货、重要通知、神回复或大家认可的精彩内容时，可自主调用 manage_group(action=\"pin_message\", message_id=...) 设为精华（误设可用 unpin_message 移除），无需等待 OWNER 指令。");
+        const statusParts = [
+          cfg.calendarRemindersEnabled === false
+            ? "日历/待办：已关闭"
+            : automationClient?.calendarOnly ? "日历：iCloud已开启" : "日历/待办：已开启"
+        ];
+        if (targetType === "group") {
+          statusParts.push(`自主精华：${cfg.groupEssenceEnabled ? "已开启" : "已关闭"}`);
+          statusParts.push(`自主禁言：${cfg.groupMuteEnabled ? "已开启" : "已关闭"}`);
         }
-        if (cfg.groupMuteEnabled) {
-          groupAdminLines.push("• 已开启「管理群禁言」：若确认机器人为本群管理员，发现本轮已读发言中有普通成员明显违反公序良俗、恶意辱骂人身攻击、涉黄涉政、恶意刷屏广告或严重扰乱群秩序时，可按情节轻重自主调用 manage_group(action=\"mute_member\", user_id=..., duration_seconds=60~600) 酌情限时禁言（正常玩梗或普通吐槽请勿滥用；严禁对群主、其他管理员或 OWNER 禁言；误禁可用 unmute_member 解除）。");
+        if (!scheduledTask && (context.stickers?.length || stickerManager)) {
+          statusParts.push("表情包库：可用");
         }
-        if (groupAdminLines.length) {
-          notes.push(["【当前群管自主权限（已开启）】", ...groupAdminLines].join("\n"));
-        } else {
-          notes.push("【当前群管权限】自主设置精华消息：已关闭；管理群禁言：已关闭（勿调用 pin_message / unpin_message / mute_member / unmute_member / mute_all）。");
-        }
-      }
-      if (first && !scheduledTask && (context.stickers?.length || stickerManager)) {
-        notes.push("【表情包引导】日常聊天、接梗、吐槽、打招呼或表达情绪时请积极使用 send_reaction 发 QQ 收藏表情包或内置表情（可单发，也可配合短句顺手补一张）；不记得合适 ID 就直接 list_reactions 按 1–2 个关键词搜一张真实的发，不必只发纯文字。");
+        notes.push(`【本轮状态】${statusParts.join("｜")}`);
       }
       if (!scheduledTask) {
         refreshQzonePermissions();
@@ -386,13 +446,18 @@ export function createLiveConversationTools({
       if (firstBlockedMedia >= 0 && readable.length === 0) notes.push("有新图片在本轮启动后到达，尚未作为视觉输入提供；请结束本轮，图片和其后的消息会保留给下一轮。");
       else if (firstBlockedMedia >= 0) notes.push("后面还有新图片未作为视觉输入提供；请结束本轮，图片和其后的消息会保留给下一轮。");
       else if (fresh.length > readable.length) notes.push("还有未读取的消息；请再次调用 read_messages。");
-      if (!readable.length && firstBlockedMedia < 0) notes.push("目前没有新消息；可以继续等待，也可以结束本轮。");
+      if (!readable.length && firstBlockedMedia < 0) {
+        notes.push(context.requireSourceRead && first
+          ? "目前目标会话没有新消息；请结合订阅来源通知处理。"
+          : "目前没有新消息；可以继续等待，也可以结束本轮。");
+      }
       if (readable.length && readable.every((message) => message.isSelf)) notes.push("本批只有你已发送的消息，用于确认时间顺序，不需要回复自己。");
       if (first && readSharedContext) {
         const status = await readSharedContext({}, active);
         if (!status.isError) notes.push(`【关联渠道新消息状态】\n${status.content.filter((item) => item.type === "text").map((item) => item.text).join("\n")}`);
       }
       if (scheduledTask) notes.push("这是定时任务按需读取：已标记已读，不重复返回；未标记处理完成，不清理 pending。");
+      if (first) notes.push(`【当前北京时间】${formatShanghaiNow()}`);
       return answer([output, ...notes].filter(Boolean).join("\n\n"));
     }
     if (name === "recall_message") {
@@ -471,6 +536,15 @@ export function createLiveConversationTools({
             permissions: store.snapshot(targetId).agentConfig || {}
           });
           return answer(JSON.stringify(result));
+        }
+        if (["pin_message", "unpin_message"].includes(String(args.action || ""))) {
+          const msgId = String(args.message_id || "").trim();
+          const captured = messageReader.messages.get(msgId);
+          if (captured?.fromSubscriptionSource && !messageReader.directMessages.has(msgId)) {
+            const err = new Error("订阅来源群消息不能设为或移除当前群精华消息。");
+            err.code = "GROUP_MANAGEMENT_DENIED";
+            throw err;
+          }
         }
         const ownerMessage = currentOwnerManagementMessage(messageReader, targetId, OWNER_QQ_ID,
           (messageId) => store.isRecalled?.(targetId, messageId));

@@ -24,11 +24,17 @@ export function notificationFingerprint(message, sourceGroupId) {
   if (text.length < 12 || /现在|刚刚|刚才|马上|稍后|一会儿|稍等/.test(text)) return null;
   const timestamp = Date.parse(message.timestamp);
   if (!Number.isFinite(timestamp)) return null;
-  const media = [...(message.images || []), ...(message.attachments || [])].map((item) => {
-    const identity = item.sha256 || item.fileId || item.file;
-    // Mutable URLs and failed/unavailable media are not proof of sameness.
-    return identity && item.localPath && !item.error ? [identity, item.name || "", item.size || 0] : null;
-  });
+  const media = [
+    ...(message.images || []).map((item) => {
+      const identity = item.sha256 || item.fileId || item.file;
+      // Mutable URLs and failed/unavailable images are not proof of sameness.
+      return identity && item.localPath && !item.error ? [identity, item.name || "", item.size || 0] : null;
+    }),
+    ...(message.attachments || []).map((item) => {
+      const identity = item.sha256 || item.fileId || item.file || item.name;
+      return identity && !item.error ? [identity, item.name || "", item.size || 0] : null;
+    })
+  ];
   if (media.some((item) => item == null)) return null;
   const day = new Date(timestamp + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
   return createHash("sha256").update(JSON.stringify([

@@ -16,7 +16,7 @@ import { DEFAULT_HUMAN_PACING } from "./human-pacing.js";
 import { sharedContextLabel } from "./shared-context-reader.js";
 import { conversationReadSequence } from "../groups/group-state.js";
 import { runConversationTurn } from "./conversation-turn.js";
-import { QqMessageReader } from "./message-reader.js";
+import { ensureWorkspaceMemoryFile } from "./workspace-bootstrap.js";
 import { ConversationFollowup } from "./conversation-followup.js";
 import { StickerLabelCoordinator } from "./sticker-label-coordinator.js";
 import { markNotifiedClaims, optimizeSubscriptionInput, uniqueImagePaths } from "../security/subscription-input.js";
@@ -25,16 +25,16 @@ import {
   buildAutoSubscriptionPrompt,
   buildPrivateTurnPrompt,
   formatAutomationConfirmations,
-  formatSubscriptionContexts,
   privateSandbox
 } from "../security/subscription-policy.js";
 
 export class PrivateWorker {
-  constructor({ store, agent, oneBot, mediaManager, fileManager = null, stickerManager = null, stickerLabeler = null, triggerManager, subscriptionStore = null, automationClient = null, homeAssistant = null, persona = null, targetNameResolver = () => null, workspaceRoot = null, defaultCwd = null, taskGate = null, canRun = () => true, onEvent = () => {}, followupDurationMs, humanPacing = false, pacingConfig = DEFAULT_HUMAN_PACING } = {}) {
+  constructor({ store, agent, oneBot, mediaManager, mediaDownloader = null, fileManager = null, stickerManager = null, stickerLabeler = null, triggerManager, subscriptionStore = null, automationClient = null, homeAssistant = null, persona = null, targetNameResolver = () => null, groupMemberDirectory = null, workspaceRoot = null, defaultCwd = null, taskGate = null, canRun = () => true, onEvent = () => {}, followupDurationMs, humanPacing = false, pacingConfig = DEFAULT_HUMAN_PACING } = {}) {
     this.store = store;
     this.agent = agent;
     this.oneBot = oneBot;
     this.mediaManager = mediaManager;
+    this.mediaDownloader = mediaDownloader;
     this.fileManager = fileManager;
     this.stickerManager = stickerManager;
     this.stickerLabeler = stickerLabeler;
@@ -44,6 +44,7 @@ export class PrivateWorker {
     this.homeAssistant = homeAssistant;
     this.persona = persona;
     this.targetNameResolver = targetNameResolver;
+    this.groupMemberDirectory = groupMemberDirectory;
     this.workspaceRoot = workspaceRoot ? resolve(workspaceRoot) : null;
     this.defaultCwd = defaultCwd ? resolve(defaultCwd) : null;
     this.canRun = (id) => canRun(id) && this.store.snapshot(id).replyEnabled !== false;
@@ -320,7 +321,10 @@ export class PrivateWorker {
     const thread = this.threadContext(userId);
     let conversation = thread.session;
     const options = thread.options;
-    if (thread.cwd) await mkdir(thread.cwd, { recursive: true });
+    if (thread.cwd) {
+      await mkdir(thread.cwd, { recursive: true });
+      await ensureWorkspaceMemoryFile(thread.cwd);
+    }
     const scheduledSandbox = trigger === "speaker-greeting" ? "readOnly" : qqToolContext && this.agent?.supportsQqMcp
       ? options.permissionMode
       : "readOnly";
@@ -374,7 +378,7 @@ export class PrivateWorker {
     const security = constrainConversationSecurity(privateSandbox(userId, trigger), optionsForConversation(conversation));
     return createLiveConversationTools({
       store: this.store, targetId: userId, targetType: "private", oneBot: this.oneBot,
-      fileManager: this.fileManager, stickerManager: this.stickerManager, qzone: this.qzone, automationClient: this.automationClient,
+      fileManager: this.fileManager, mediaDownloader: this.mediaDownloader, stickerManager: this.stickerManager, qzone: this.qzone, automationClient: this.automationClient,
       trigger, triggerMessages: [], security, scheduledTask: true, qzoneActions,
       initialImageSequence: Number(conversation.pendingMessages.at(-1)?.sequence || 0),
       stickers: this.stickerManager?.promptCatalog() || [],
@@ -420,11 +424,21 @@ export class PrivateWorker {
       let session = thread.session;
       let threadId = session.threadId;
       const agentOptions = thread.options;
-      const sourceViaMcp = autoSubscriptionTurn && this.agent.supportsQqMcp === true;
+      const useMcpRead = this.agent.supportsQqMcp === true;
+      const legacyAutoMode = autoSubscriptionTurn && !useMcpRead;
       const turnOptions = agentOptions;
       const security = constrainConversationSecurity(privateSandbox(userId, work.trigger), agentOptions);
       const threadCwd = thread.cwd || security.cwd;
-      if (thread.cwd) await mkdir(thread.cwd, { recursive: true });
+      if (thread.cwd) {
+      await mkdir(thread.cwd, { recursive: true });
+      await ensureWorkspaceMemoryFile(thread.cwd);
+      if (this.groupMemberDirectory) {
+        await this.groupMemberDirectory.initPrivate(userId, {
+          displayName: this.targetNameResolver(userId),
+          workspaceDir: thread.cwd
+        }).catch(() => {});
+      }
+    }
       if (!threadId) {
         threadId = await this.agent.startThread({ ...turnOptions, cwd: threadCwd, threadSandbox: security.threadSandbox });
         await thread.store.setThread(thread.id, threadId, { bootstrapComplete: false });
@@ -442,10 +456,9 @@ export class PrivateWorker {
       const includeBaseInstructions = !session.bootstrapComplete
         || session.bootstrapRevision !== THREAD_INSTRUCTIONS_REVISION;
       // Read-only limits local filesystem access, not the gateway's scoped QQ MCP.
-      const useMcpRead = !autoSubscriptionTurn && this.agent.supportsQqMcp === true;
       const inputMessages = useMcpRead
         ? work.messages.filter((message) => !message.readAt && Number(message.sequence) > conversationReadSequence(conversation))
-        : autoSubscriptionTurn ? work.messages.filter((message) => !message.readAt) : work.messages;
+        : legacyAutoMode ? work.messages.filter((message) => !message.readAt) : work.messages;
       let prompt = autoSubscriptionTurn
         ? buildAutoSubscriptionPrompt(inputContexts, {
             targetType: "private",
@@ -455,7 +468,9 @@ export class PrivateWorker {
             allowAutomations: agentOptions.calendarRemindersEnabled,
             calendarOnly: this.automationClient?.calendarOnly === true,
             includeBaseInstructions: includeBaseInstructions && !this.agent.supportsSystemPrompt,
-            sourceViaMcp,
+            sourceViaMcp: useMcpRead,
+            liveMode: useMcpRead,
+            security,
             sharedSystemInstructions: this.agent.supportsSystemPrompt === true
           })
         : buildPrivateTurnPrompt(inputMessages, contexts, {
@@ -480,7 +495,7 @@ export class PrivateWorker {
           extraReadSections.push(feedContext);
         }
       }
-      if (useMcpRead) prompt = buildMcpTurnPrompt({ includeBaseInstructions: includeBaseInstructions && !this.agent.supportsSystemPrompt, trigger: work.trigger, security, targetType: "private", sharedSystemInstructions: this.agent.supportsSystemPrompt === true });
+      if (useMcpRead && !autoSubscriptionTurn) prompt = buildMcpTurnPrompt({ includeBaseInstructions: includeBaseInstructions && !this.agent.supportsSystemPrompt, trigger: work.trigger, security, targetType: "private", sharedSystemInstructions: this.agent.supportsSystemPrompt === true });
       if (this.persona) {
         try {
           const personaPrompt = this.agent.supportsSystemPrompt
@@ -492,27 +507,26 @@ export class PrivateWorker {
         }
       }
       const imagePaths = uniqueImagePaths([...inputMessages, ...inputContexts.flatMap((context) => context.messages || [])]);
-      const qqToolContext = sourceViaMcp ? {
-        sourceGroupId: inputContexts[0].sourceGroupId,
-        sourceReadContent: formatSubscriptionContexts(inputContexts, { heading: "本轮唯一只读通知来源；必须向当前目标会话总结，不得向来源群发送" }),
-        requireSourceRead: true,
-        sourceReadCalled: false,
-        canRead: () => this.canRun(userId),
-        messageReader: new QqMessageReader({ oneBot: this.oneBot })
-      } : useMcpRead ? createLiveConversationTools({
+      const qqToolContext = useMcpRead ? createLiveConversationTools({
         store: this.store, targetId: userId, targetType: "private", oneBot: this.oneBot,
-        fileManager: this.fileManager, stickerManager: this.stickerManager, qzone: this.qzone, automationClient: this.automationClient,
+        fileManager: this.fileManager, mediaDownloader: this.mediaDownloader, stickerManager: this.stickerManager, qzone: this.qzone, automationClient: this.automationClient,
         homeAssistant: this.homeAssistant,
         readSharedContext: this.readSharedContextFor?.("private", userId),
         canRun: () => this.canRun(userId),
         trigger: work.trigger, triggerMessages: inputMessages, security,
         initialImageSequence: Number(work.messages.at(-1)?.sequence || 0),
         stickers: this.stickerManager?.promptCatalog() || [],
-        readOnlyContextMessages: inputContexts.flatMap((context) => context.messages || []),
+        ...(autoSubscriptionTurn ? {
+          sourceContexts: inputContexts,
+          requireSourceRead: true,
+          isSourceRecalled: (sourceGroupId, messageId) => this.subscriptionStore?.isSourceRecalled?.(sourceGroupId, messageId)
+        } : {
+          readOnlyContextMessages: inputContexts.flatMap((context) => context.messages || [])
+        }),
         humanPacing: this.humanPacing, pacingConfig: this.pacingConfig,
         renderMessages: (messages, { first, activeMessages }) => [
           first ? sharedContextLabel(this.sharedContexts, "private", userId) : "",
-          buildPrivateTurnPrompt(messages, first ? contexts : [], {
+          buildPrivateTurnPrompt(messages, first && !autoSubscriptionTurn ? contexts : [], {
             userId, displayName: this.targetNameResolver(userId), security,
             includeBaseInstructions: false, includeResponseInstruction: false, stickerCatalog: [],
             activeMessages, imagePaths, compact: true, includePermissionNotice: false
@@ -524,7 +538,6 @@ export class PrivateWorker {
         stickers: this.stickerManager?.promptCatalog() || [],
         allowQzonePost: Boolean(this.qzone?.isOwnerPostTurn(work.messages, work.trigger, "private", userId))
       } : null;
-      if (sourceViaMcp) qqToolContext.messageReader.capture(inputContexts[0].messages || []);
       this.setLive(userId, {
         status: "running", threadId, turnId: null, trigger: work.trigger.reason, text: "",
         startedAt: new Date().toISOString(), error: null
@@ -542,21 +555,21 @@ export class PrivateWorker {
         contextTokenLimit: agentOptions.contextTokenLimit,
         cwd: threadCwd,
         workingMode: turnOptions.workingMode,
-        outputSchema: autoSubscriptionTurn ? autoSubscriptionOutputSchema(this.automationClient?.calendarOnly) : null,
+        outputSchema: legacyAutoMode ? autoSubscriptionOutputSchema(this.automationClient?.calendarOnly) : null,
         qqToolContext,
         turnSandbox: security.turnSandbox,
         onDelta: (delta, text) => {
-          const visibleText = autoSubscriptionTurn ? "正在整理订阅通知…" : text;
+          const visibleText = legacyAutoMode ? "正在整理订阅通知…" : text;
           this.setLive(userId, { status: "running", threadId, text: visibleText, updatedAt: new Date().toISOString() });
-          this.onEvent({ type: "private-delta", userId, threadId, delta: autoSubscriptionTurn ? "" : delta, text: visibleText, at: new Date().toISOString() });
+          this.onEvent({ type: "private-delta", userId, threadId, delta: legacyAutoMode ? "" : delta, text: visibleText, at: new Date().toISOString() });
         }
       };
-      if (autoSubscriptionTurn && inputMessages.length) await this.store.markMessagesRead(userId, inputMessages);
+      if (legacyAutoMode && inputMessages.length) await this.store.markMessagesRead(userId, inputMessages);
       const autoTurn = await runConversationTurn({ agent: this.agent, request: turnRequest,
-        autoSubscription: autoSubscriptionTurn ? { contexts: inputContexts, targetType: "private", targetId: userId,
+        autoSubscription: legacyAutoMode ? { contexts: inputContexts, targetType: "private", targetId: userId,
           pendingMessages: inputMessages, allowAutomations: agentOptions.calendarRemindersEnabled,
           calendarOnly: this.automationClient?.calendarOnly === true,
-          sourceReadContext: sourceViaMcp ? qqToolContext : null } : null,
+          sourceReadContext: null } : null,
         onRecovery: () => this.onEvent({ type: "private-send-tool-recovery", userId, threadId, at: new Date().toISOString() })
       });
       const result = autoTurn.result;
@@ -566,10 +579,18 @@ export class PrivateWorker {
       if (useMcpRead) {
         if (qqToolContext.failed) throw new Error("本轮 QQ 操作失败；待处理消息仍保留");
         if (!qqToolContext.readCalled) throw new Error("Agent 本轮未读取消息；待处理消息仍保留");
+        if (autoSubscriptionTurn && !qqToolContext.sourceReadCalled) {
+          throw new Error("Agent 本轮未读取订阅来源消息；来源消息仍保留");
+        }
         const live = this.store.snapshot(userId).liveSession;
+        if (autoSubscriptionTurn && qqToolContext.chatSendCount > 0) {
+          markNotifiedClaims(contexts, inputContexts);
+        }
         const removedSourceMessages = this.subscriptionStore ? await this.subscriptionStore.completeClaims(contexts) : [];
         claimsCompleted = true;
-        await this.followup.arm(userId, qqToolContext);
+        if (!autoSubscriptionTurn || qqToolContext.chatSendCount > 0) {
+          await this.followup.arm(userId, qqToolContext);
+        }
         const processed = await this.store.completeLiveConversation(userId, {
           turnId: result.turnId, trigger: work.trigger,
           bootstrapComplete: !result.compacted, bootstrapRevision: THREAD_INSTRUCTIONS_REVISION,
@@ -579,6 +600,9 @@ export class PrivateWorker {
         await this.mediaManager.removeMessages([...processed, ...sharedProcessed, ...removedSourceMessages]);
         this.followup.publishWaiting(userId, { threadId, turnId: result.turnId });
         this.onEvent({ type: "private-turn-completed", userId, threadId, turnId: result.turnId, reply: live?.lastReply || "", at: new Date().toISOString() });
+        if (autoSubscriptionTurn) {
+          this.onEvent({ type: "private-subscription-auto-completed", userId, notified: qqToolContext.chatSendCount > 0, automationResults: [], at: new Date().toISOString() });
+        }
         return;
       }
       let resultText = autoSubscriptionTurn ? String(result.text || "").trim() : requireAgentReply(result.text);
@@ -786,6 +810,10 @@ export class PrivateWorker {
       if (workspaceDir) {
         await rm(workspaceDir, { recursive: true, force: true });
         await mkdir(workspaceDir, { recursive: true });
+        await ensureWorkspaceMemoryFile(workspaceDir);
+        if (this.groupMemberDirectory) {
+          await this.groupMemberDirectory.resetPrivate(userId, { workspaceDir }).catch(() => {});
+        }
       }
       const discarded = await this.store.resetSessionState(userId, { keepSequence: message.sequence, threadId: null });
       await this.mediaManager.removeMessages(discarded);

@@ -115,6 +115,7 @@ public struct StorageCategoryUsage: Codable, Equatable, Sendable {
 
 public struct StorageCategoriesMap: Codable, Equatable, Sendable {
     public var media: StorageCategoryUsage?
+    public var workspaces: StorageCategoryUsage?
     public var stickers: StorageCategoryUsage?
     public var data: StorageCategoryUsage?
     public var logs: StorageCategoryUsage?
@@ -125,6 +126,9 @@ public struct StorageCategoriesMap: Codable, Equatable, Sendable {
 public struct StorageHygienePolicy: Codable, Equatable, Sendable {
     public var mediaTtlHours: Int?
     public var mediaMaxMb: Int?
+    public var workspaceMaxMb: Int?
+    public var workspaceMinMb: Int?
+    public var workspaceMaxLimitMb: Int?
     public var chatQueueTtlHours: Int?
     public var chatQueueMaxPerTarget: Int?
     public var qzoneRetention: String?
@@ -145,5 +149,12 @@ public struct StorageCleanupResult: Codable, Equatable, Sendable {
     public var freedBytes: Int64
     public var removedItems: Int
     public var containerCleaned: Bool?
+    public var storage: StorageUsageReport?
+}
+
+public struct WorkspaceLimitUpdateResult: Codable, Equatable, Sendable {
+    public var ok: Bool
+    public var maxMb: Int
+    public var maxBytes: Int64
     public var storage: StorageUsageReport?
 }

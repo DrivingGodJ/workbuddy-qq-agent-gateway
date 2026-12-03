@@ -44,6 +44,9 @@ import { LanControlServer } from "./network/lan-control-server.js";
 import { SubscriptionStore } from "./storage/subscription-store.js";
 import { TargetAllowlistSettings } from "./storage/target-allowlist-settings.js";
 import { StorageHygieneManager } from "./storage/storage-hygiene.js";
+import { WorkspaceQuotaSettings } from "./storage/workspace-quota.js";
+import { ensureWorkspaceMemoryFile } from "./qq/workspace-bootstrap.js";
+import { WorkspaceMediaDownloader } from "./qq/workspace-media.js";
 import { resolvePersonaFiles, validateRuntimeConfig } from "./security/runtime-config.js";
 
 const sourceDir = fileURLToPath(new URL(".", import.meta.url));
@@ -92,6 +95,11 @@ validateRuntimeConfig({ ownerId: OWNER_QQ_ID, botId: AGENT_QQ_ID, host: hubHost,
 
 const settings = await loadSettings(settingsPath);
 const targetAllowlist = new TargetAllowlistSettings({ filePath: settingsPath, settings });
+const workspaceQuota = new WorkspaceQuotaSettings({
+  filePath: settingsPath,
+  settings,
+  envMaxBytes: process.env.WORKBUDDY_QQ_WORKSPACE_MAX_BYTES
+});
 const allowedGroups = targetAllowlist.list("group");
 
 const defaultModel = process.env.WORKBUDDY_QQ_WB_MODEL || settings.ai?.model || "auto";
@@ -169,8 +177,10 @@ if (initialQzoneBinding.targetType && targetAllowlist.isRemoved(initialQzoneBind
 const sourceTargetCollisions = subscriptionStore.sourceGroupIds().filter((groupId) => allowedGroups.includes(groupId));
 if (sourceTargetCollisions.length) throw new Error(`A QQ group cannot be both AGENT_CHAT_GROUP and READ_ONLY_SOURCE_GROUP: ${sourceTargetCollisions.join(", ")}`);
 
-const groupMemberDirectory = new GroupMemberDirectory({ rootDir: groupWorkspaceRoot });
+const groupMemberDirectory = new GroupMemberDirectory({ rootDir: groupWorkspaceRoot, privateRootDir: privateWorkspaceRoot });
 for (const group of store.listGroups().filter((item) => allowedGroups.includes(item.groupId))) {
+  await ensureWorkspaceMemoryFile(join(groupWorkspaceRoot, group.groupId))
+    .catch((error) => console.warn(`QQ workspace memory initialization failed for ${group.groupId}: ${error.message}`));
   await groupMemberDirectory.initGroup(group.groupId, group.pendingMessages || [])
     .catch((error) => console.warn(`QQ member directory initialization failed for ${group.groupId}: ${error.message}`));
 }
@@ -271,6 +281,12 @@ const mediaManager = new QqMediaManager({
   faceAssetResolver
 });
 await mediaManager.init();
+const configuredMediaMaxFileBytes = Number(process.env.WORKBUDDY_QQ_ATTACHMENT_MAX_BYTES || settings.qq?.media?.maxAttachmentBytes || 0);
+const mediaDownloader = new WorkspaceMediaDownloader({
+  oneBot,
+  getMaxWorkspaceBytes: () => workspaceQuota.getMaxBytes(),
+  maxFileBytes: Number.isFinite(configuredMediaMaxFileBytes) && configuredMediaMaxFileBytes > 0 ? configuredMediaMaxFileBytes : null
+});
 const storageHygiene = new StorageHygieneManager({
   runtimeDir,
   dataDir,
@@ -279,6 +295,8 @@ const storageHygiene = new StorageHygieneManager({
   logsDir: join(runtimeDir, "logs"),
   tempJobDirs: [stickerLabelWorkspaceRoot, stickerCurationWorkspaceRoot],
   removedTargetsDir: join(dataDir, "removed-targets"),
+  workspaceRoots: [groupWorkspaceRoot, privateWorkspaceRoot],
+  getWorkspaceMaxBytes: () => workspaceQuota.getMaxBytes(),
   mediaManager,
   sessionStores: [store, privateStore],
   subscriptionStore,
@@ -373,6 +391,17 @@ for (const [id, groupId] of Object.entries(sharedContexts.state.privateGroups)) 
   if (!allowedGroups.includes(groupId) || !privateStore.listGroups().some((item) => item.groupId === id)
     || targetAllowlist.isRemoved("private", id)) throw new Error("共享上下文指向未启用的群或私聊，请先修正 context-links.json");
 }
+for (const conversation of privateStore.listGroups().filter((item) => !targetAllowlist.isRemoved("private", item.groupId))) {
+  const userId = conversation.groupId;
+  const linkedGroupId = sharedContexts.groupFor("private", userId);
+  const privateDir = linkedGroupId ? join(groupWorkspaceRoot, linkedGroupId) : join(privateWorkspaceRoot, userId);
+  await ensureWorkspaceMemoryFile(privateDir)
+    .catch((error) => console.warn(`Private workspace memory initialization failed for ${userId}: ${error.message}`));
+  await groupMemberDirectory.initPrivate(userId, {
+    displayName: privateMetadata[userId]?.displayName || (userId === OWNER_QQ_ID ? "OWNER" : null),
+    workspaceDir: privateDir
+  }).catch((error) => console.warn(`Private member directory initialization failed for ${userId}: ${error.message}`));
+}
 let activeHomeAssistant = new HomeAssistantClient({
   enabled: process.env.WORKBUDDY_QQ_HA_ENABLED === "1",
   baseUrl: process.env.WORKBUDDY_QQ_HA_BASE_URL || "",
@@ -390,7 +419,7 @@ const homeAssistant = {
 };
 let speakerWeatherLocation = parseSpeakerWeatherLocation(process.env.WORKBUDDY_QQ_SPEAKER_WEATHER_LOCATION);
 const worker = new GroupWorker({
-  store, agent, oneBot, mediaManager, fileManager, stickerManager, stickerLabeler, triggerManager, subscriptionStore, automationClient, persona: personaStore,
+  store, agent, oneBot, mediaManager, mediaDownloader, fileManager, stickerManager, stickerLabeler, triggerManager, subscriptionStore, automationClient, persona: personaStore,
   homeAssistant,
   targetNameResolver: (groupId) => groupMetadata[groupId]?.groupName || null,
   knownMemberIds: (groupId) => groupMemberDirectory.knownMemberIds(groupId),
@@ -404,9 +433,10 @@ const worker = new GroupWorker({
   onEvent: recordEvent
 });
 const privateWorker = new PrivateWorker({
-  store: privateStore, agent, oneBot, mediaManager, fileManager, stickerManager, stickerLabeler, triggerManager: privateTriggerManager, subscriptionStore, automationClient, persona: personaStore,
+  store: privateStore, agent, oneBot, mediaManager, mediaDownloader, fileManager, stickerManager, stickerLabeler, triggerManager: privateTriggerManager, subscriptionStore, automationClient, persona: personaStore,
   homeAssistant,
   targetNameResolver: (userId) => privateMetadata[userId]?.displayName || null,
+  groupMemberDirectory,
   workspaceRoot: privateWorkspaceRoot,
   defaultCwd: defaultAgentCwd,
   taskGate,
@@ -880,6 +910,23 @@ async function handleAuthorizedApi(req, res, url, rawBody) {
     sendJson(res, 200, result);
     return;
   }
+  if (req.method === "POST" && url.pathname === "/api/maintenance/workspace-limit") {
+    const body = parseJson(rawBody);
+    let updated;
+    try {
+      updated = await workspaceQuota.setMaxMb(body?.maxMb);
+    } catch (error) {
+      throw new HttpError(400, error.message);
+    }
+    recordEvent({ type: "workspace-limit-updated", maxMb: updated.maxMb, at: new Date().toISOString() });
+    sendJson(res, 200, {
+      ok: true,
+      maxMb: updated.maxMb,
+      maxBytes: updated.maxBytes,
+      storage: await storageHygiene.inspect()
+    });
+    return;
+  }
   if (req.method === "POST" && url.pathname === "/api/qq/agent-dispatch") {
     const body = parseJson(rawBody);
     if (typeof body.enabled !== "boolean") throw new HttpError(400, "enabled must be a boolean");
@@ -1129,6 +1176,8 @@ async function handleAuthorizedApi(req, res, url, rawBody) {
       }
       if (type === "group") {
         await groupMemberDirectory.forgetGroup(id).catch(() => {});
+      } else {
+        await groupMemberDirectory.forgetPrivate(id).catch(() => {});
       }
       await persistMetadataCache();
       threadReservations.reconcile().catch((error) => console.warn(`Thread lock refresh after removal failed: ${error.message}`));
@@ -1209,6 +1258,8 @@ async function handleAuthorizedApi(req, res, url, rawBody) {
     groupMetadata[groupId] = metadata;
     availableGroupMetadata[groupId] = metadata;
     await persistMetadataCache();
+    await ensureWorkspaceMemoryFile(join(groupWorkspaceRoot, groupId))
+      .catch((error) => console.warn(`QQ workspace memory initialization failed for ${groupId}: ${error.message}`));
     await groupMemberDirectory.initGroup(groupId)
       .catch((error) => console.warn(`QQ member directory initialization failed for ${groupId}: ${error.message}`));
     recordEvent({ type: "group-target-created", groupId, at: new Date().toISOString() });
@@ -1226,6 +1277,13 @@ async function handleAuthorizedApi(req, res, url, rawBody) {
     privateTriggerManager.allowGroup(userId);
     privateMetadata[userId] ||= { displayName: String(body.displayName || "").trim() || null };
     await persistMetadataCache();
+    const privateDir = join(privateWorkspaceRoot, userId);
+    await ensureWorkspaceMemoryFile(privateDir)
+      .catch((error) => console.warn(`Private workspace memory initialization failed for ${userId}: ${error.message}`));
+    await groupMemberDirectory.initPrivate(userId, {
+      displayName: privateMetadata[userId]?.displayName || (userId === OWNER_QQ_ID ? "OWNER" : null),
+      workspaceDir: privateDir
+    }).catch((error) => console.warn(`Private member directory initialization failed for ${userId}: ${error.message}`));
     refreshPrivateMetadata(userId).then(() => persistMetadataCache()).catch(() => {});
     recordEvent({ type: "private-target-created", userId, at: new Date().toISOString() });
     sendJson(res, 201, { status: "created", userId });
@@ -1477,6 +1535,11 @@ async function handlePrivateMessage(payload) {
   if (rememberMessage(`private:${message.messageId}`)) return { status: "ok", duplicate: true };
   if (known && privateStore.isRecalled(message.senderId, message.messageId)) return { status: "ignored", reason: "Message was recalled" };
   message.mentionedBot = true;
+  const privateDir = sharedContexts.contextFor("private", message.senderId)?.cwd || join(privateWorkspaceRoot, message.senderId);
+  await ensureWorkspaceMemoryFile(privateDir)
+    .catch((error) => console.warn(`Private workspace memory initialization failed for ${message.senderId}: ${error.message}`));
+  await groupMemberDirectory.recordPrivate(message, { sender: payload.sender, workspaceDir: privateDir })
+    .catch((error) => console.warn(`Private member directory update failed for ${message.senderId}: ${error.message}`));
   await hydrateMessage(payload, message);
   if (targetAllowlist.isRemoved("private",message.senderId) || removingTargets.has(`private:${message.senderId}`)) return {status:"ignored",reason:"Conversation was removed"};
   const collectedStickers = await stickerManager.collectFromMessage(message, {
@@ -1541,9 +1604,6 @@ async function hydrateMessage(payload, message) {
     }
   }
   message.images = await mediaManager.cacheMessageImages(message, { resolveImageRef: (ref) => oneBot.resolveImageRef(ref) });
-  message.attachments = await mediaManager.cacheMessageAttachments(message, {
-    resolveAttachmentRef: payload.message_type === "group" ? (ref) => oneBot.resolveGroupFileRef(message.groupId, ref) : null
-  });
 }
 
 function findSessionQuote(snapshot, messageId) {

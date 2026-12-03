@@ -102,6 +102,11 @@ test("StorageHygieneManager prunes expired idle queues, oversized logs, and temp
     const staleDate = new Date(now.getTime() - 3 * 60 * 60 * 1000);
     await utimes(join(tempJobDir, "stale-job"), staleDate, staleDate);
 
+    const groupWorkspaceDir = join(runtimeDir, "group-workspaces", "10001");
+    await mkdir(join(groupWorkspaceDir, "downloads"), { recursive: true });
+    await writeFile(join(groupWorkspaceDir, "MEMORY.md"), "# 长期记忆\n", "utf8");
+    await writeFile(join(groupWorkspaceDir, "downloads", "keep.bin"), Buffer.alloc(4096, 7));
+
     let containerCleanupCalled = false;
     const hygiene = new StorageHygieneManager({
       runtimeDir,
@@ -111,6 +116,8 @@ test("StorageHygieneManager prunes expired idle queues, oversized logs, and temp
       logsDir,
       tempJobDirs: [tempJobDir],
       removedTargetsDir: removedDir,
+      workspaceRoots: [join(runtimeDir, "group-workspaces")],
+      getWorkspaceMaxBytes: () => 4096 * 1024 * 1024,
       mediaManager,
       sessionStores: [sessionStore],
       subscriptionStore: subStore,
@@ -127,6 +134,15 @@ test("StorageHygieneManager prunes expired idle queues, oversized logs, and temp
     assert.equal(sessionStore.ensureGroup("10002").pendingMessages.length, 1);
     assert.ok((await stat(logFile)).size <= 256 * 1024);
     await assert.rejects(() => stat(join(tempJobDir, "stale-job")));
+    assert.equal(result.storage.categories.media.label, "QQ 临时图片缓存");
+    assert.equal(result.storage.categories.workspaces.label, "会话工作区文件（长期保留）");
+    assert.ok(result.storage.categories.workspaces.bytes >= 4096);
+    assert.ok(result.storage.totalBytes >= result.storage.ephemeralBytes + result.storage.categories.workspaces.bytes);
+    assert.equal(result.storage.policy.workspaceMaxMb, 4096);
+    assert.equal(result.storage.policy.workspaceMinMb, 512);
+    assert.equal(result.storage.policy.workspaceMaxLimitMb, 51200);
+    assert.ok((await stat(join(groupWorkspaceDir, "MEMORY.md"))).isFile());
+    assert.ok((await stat(join(groupWorkspaceDir, "downloads", "keep.bin"))).isFile());
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

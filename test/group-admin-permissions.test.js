@@ -195,10 +195,11 @@ test("SessionStore persists groupEssenceEnabled/groupMuteEnabled and read_messag
   });
   const firstRead = await context.liveTool("read_messages", {}, { onDelta() {} });
   const firstReadText = firstRead.content.map((item) => item.text || "").join("\n");
-  assert.match(firstReadText, /【当前群管自主权限（已开启）】/);
-  assert.match(firstReadText, /设置精华消息/);
-  assert.match(firstReadText, /管理群禁言/);
-  assert.match(firstReadText, /【表情包引导】/);
+  assert.match(firstReadText, /【本轮状态】/);
+  assert.match(firstReadText, /自主精华：已开启/);
+  assert.match(firstReadText, /自主禁言：已开启/);
+  assert.match(firstReadText, /表情包库：可用/);
+  assert.match(firstReadText, /【当前北京时间】/);
 
   // Verify disabled switches emit closed notice
   await store.setAgentConfig(GROUP, {
@@ -217,7 +218,7 @@ test("SessionStore persists groupEssenceEnabled/groupMuteEnabled and read_messag
   });
   const closedRead = await context2.liveTool("read_messages", {}, { onDelta() {} });
   const closedText = closedRead.content.map((item) => item.text || "").join("\n");
-  assert.match(closedText, /自主设置精华消息：已关闭；管理群禁言：已关闭/);
+  assert.match(closedText, /自主精华：已关闭｜自主禁言：已关闭/);
 
   // System instructions mention both toggles and active sticker guidance
   const sys = gatewaySystemInstructions();

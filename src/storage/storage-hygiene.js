@@ -1,5 +1,11 @@
 import { open, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import {
+  DEFAULT_WORKSPACE_MAX_BYTES,
+  MAX_WORKSPACE_MAX_MB,
+  MIN_WORKSPACE_MAX_MB,
+  normalizeWorkspaceMaxBytes
+} from "./workspace-quota.js";
 
 export class StorageHygieneManager {
   constructor({
@@ -10,6 +16,7 @@ export class StorageHygieneManager {
     logsDir,
     tempJobDirs = [],
     removedTargetsDir = null,
+    workspaceRoots = [],
     mediaManager = null,
     sessionStores = [],
     subscriptionStore = null,
@@ -22,6 +29,7 @@ export class StorageHygieneManager {
     chatQueueMaxPerTarget = 120,
     chatQueueTtlHours = 72,
     referencedMedia = () => [],
+    getWorkspaceMaxBytes = () => DEFAULT_WORKSPACE_MAX_BYTES,
     clock = () => Date.now()
   } = {}) {
     this.runtimeDir = runtimeDir ? resolve(runtimeDir) : null;
@@ -31,6 +39,7 @@ export class StorageHygieneManager {
     this.logsDir = logsDir ? resolve(logsDir) : null;
     this.tempJobDirs = tempJobDirs.filter(Boolean).map((p) => resolve(p));
     this.removedTargetsDir = removedTargetsDir ? resolve(removedTargetsDir) : null;
+    this.workspaceRoots = Array.isArray(workspaceRoots) ? workspaceRoots.filter(Boolean).map((p) => resolve(p)) : [];
     this.mediaManager = mediaManager;
     this.sessionStores = sessionStores.filter(Boolean);
     this.subscriptionStore = subscriptionStore;
@@ -43,6 +52,9 @@ export class StorageHygieneManager {
     this.chatQueueMaxPerTarget = Math.max(10, Math.floor(Number(chatQueueMaxPerTarget) || 120));
     this.chatQueueTtlHours = Math.max(1, Math.floor(Number(chatQueueTtlHours) || 72));
     this.referencedMedia = referencedMedia;
+    this.getWorkspaceMaxBytes = typeof getWorkspaceMaxBytes === "function"
+      ? getWorkspaceMaxBytes
+      : () => DEFAULT_WORKSPACE_MAX_BYTES;
     this.clock = clock;
     this.lastCleanupAt = null;
   }
@@ -51,18 +63,21 @@ export class StorageHygieneManager {
     const venvPath = this.runtimeDir ? join(this.runtimeDir, "venv") : null;
     const tempPaths = [...this.tempJobDirs, ...(this.removedTargetsDir ? [this.removedTargetsDir] : [])];
 
-    const [mediaBytes, stickersBytes, dataBytes, logsBytes, venvBytes, ...tempSizes] = await Promise.all([
+    const [mediaBytes, stickersBytes, dataBytes, logsBytes, venvBytes, workspaceSizes, ...tempSizes] = await Promise.all([
       measurePathBytes(this.mediaRoot),
       measurePathBytes(this.stickerLibraryDir),
       measurePathBytes(this.dataDir),
       measurePathBytes(this.logsDir),
       measurePathBytes(venvPath),
+      Promise.all(this.workspaceRoots.map((dir) => measurePathBytes(dir))),
       ...tempPaths.map((dir) => measurePathBytes(dir))
     ]);
 
     const tempJobsBytes = tempSizes.reduce((sum, n) => sum + n, 0);
+    const workspacesBytes = workspaceSizes.reduce((sum, n) => sum + n, 0);
     const ephemeralBytes = mediaBytes + logsBytes + tempJobsBytes;
-    const totalBytes = mediaBytes + stickersBytes + dataBytes + logsBytes + tempJobsBytes + venvBytes;
+    const totalBytes = mediaBytes + stickersBytes + dataBytes + logsBytes + tempJobsBytes + venvBytes + workspacesBytes;
+    const workspaceMaxBytes = normalizeWorkspaceMaxBytes(this.getWorkspaceMaxBytes());
 
     return {
       updatedAt: new Date(this.clock()).toISOString(),
@@ -70,16 +85,20 @@ export class StorageHygieneManager {
       totalBytes,
       ephemeralBytes,
       categories: {
-        media: { label: "QQ 临时图片/文件", path: this.mediaRoot, bytes: mediaBytes },
+        media: { label: "QQ 临时图片缓存", path: this.mediaRoot, bytes: mediaBytes },
         stickers: { label: "收藏表情库", path: this.stickerLibraryDir, bytes: stickersBytes },
         data: { label: "状态与今日空间数据", path: this.dataDir, bytes: dataBytes },
         logs: { label: "网关运行日志", path: this.logsDir, bytes: logsBytes },
         tempJobs: { label: "临时识图/归档缓存", path: this.tempJobDirs[0] || this.removedTargetsDir, bytes: tempJobsBytes },
+        workspaces: { label: "会话工作区文件（长期保留）", path: this.workspaceRoots[0] || null, bytes: workspacesBytes },
         venv: { label: "Python SDK 环境", path: venvPath, bytes: venvBytes }
       },
       policy: {
         mediaTtlHours: Math.max(1, Math.round((this.mediaManager?.orphanTtlMs || 24 * 60 * 60 * 1000) / (60 * 60 * 1000))),
         mediaMaxMb: Math.max(1, Math.round((this.mediaManager?.maxTotalBytes || 200 * 1024 * 1024) / (1024 * 1024))),
+        workspaceMaxMb: Math.round(workspaceMaxBytes / (1024 * 1024)),
+        workspaceMinMb: MIN_WORKSPACE_MAX_MB,
+        workspaceMaxLimitMb: MAX_WORKSPACE_MAX_MB,
         chatQueueTtlHours: this.chatQueueTtlHours,
         chatQueueMaxPerTarget: this.chatQueueMaxPerTarget,
         qzoneRetention: "today-only",

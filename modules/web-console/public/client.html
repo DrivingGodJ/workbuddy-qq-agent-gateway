@@ -390,11 +390,19 @@
               <div class="storage-summary-head">
                 <div>
                   <strong>自动防膨胀策略（运行中持续生效）</strong>
-                  <p id="storagePolicyNote" class="field-note">QQ 临时图片与文件仅保留 24 小时且封顶 200 MB；空闲队列最多保留 72 小时 / 120 条；QQ 空间今日动态跨日自动清理；运行日志封顶 5 MB。</p>
+                  <p id="storagePolicyNote" class="field-note">QQ 临时图片保留 24 小时且封顶 200 MB；会话工作区文件长期保留（单工作区默认上限 2048 MB）；空闲队列最多保留 72 小时 / 120 条；QQ 空间今日动态跨日自动清理；运行日志封顶 5 MB。</p>
                 </div>
               </div>
               <div id="storageSummaryCards" class="storage-cards">
                 <p class="empty compact">正在读取磁盘占用…</p>
+              </div>
+              <div class="agent-settings-form persona-editor">
+                <label for="workspaceMaxMbInput">单工作区保存上限（MB）</label>
+                <div style="display:grid;grid-template-columns:1fr auto;gap:8px;align-items:center;">
+                  <input id="workspaceMaxMbInput" type="number" min="512" max="51200" step="256" value="2048" />
+                  <button id="saveWorkspaceLimitButton" class="button ghost" type="button">保存上限</button>
+                </div>
+                <p class="field-note">单个会话工作区长期保留，最低 512 MB（0.5 GB），默认 2048 MB（2 GB），上限 51200 MB（50 GB）。</p>
               </div>
               <div class="compact-actions">
                 <button id="refreshStorageButton" class="button ghost" type="button">刷新占用统计</button>

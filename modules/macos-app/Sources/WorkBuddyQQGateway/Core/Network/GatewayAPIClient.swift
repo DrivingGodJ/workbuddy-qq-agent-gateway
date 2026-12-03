@@ -382,6 +382,13 @@ public actor GatewayAPIClient {
         return try await post("/api/maintenance/storage/cleanup", body: EmptyBody())
     }
 
+    public func updateWorkspaceMaxMb(_ maxMb: Int) async throws -> WorkspaceLimitUpdateResult {
+        struct WorkspaceLimitBody: Encodable, Sendable {
+            let maxMb: Int
+        }
+        return try await post("/api/maintenance/workspace-limit", body: WorkspaceLimitBody(maxMb: maxMb))
+    }
+
     // MARK: - Helpers
 
     private func segment(for targetType: String) -> String {

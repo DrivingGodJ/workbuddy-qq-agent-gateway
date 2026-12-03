@@ -548,7 +548,15 @@ public sealed partial class MainWindow
             stack.Children.Add(IconLabel("\uE91B", $"附带 {images.Length} 张图片", WindowPalette.Muted.Brush, 12));
 
         foreach (var file in message.Get("attachments").Items())
-            stack.Children.Add(IconLabel("\uE8A5", FirstText(file.Text("fileName"), file.Text("name"), "附件"), WindowPalette.Muted.Brush, 12));
+        {
+            var fileName = FirstText(file.Text("fileName"), file.Text("name"), "附件");
+            var fileStatus = !string.IsNullOrWhiteSpace(file.Text("localPath"))
+                ? "已保存"
+                : !string.IsNullOrWhiteSpace(file.Text("error"))
+                    ? "下载失败"
+                    : "未下载";
+            stack.Children.Add(IconLabel("\uE8A5", $"{fileName} · {fileStatus}", WindowPalette.Muted.Brush, 12));
+        }
 
         return new Border
         {

@@ -30,6 +30,7 @@ export function compactMessageContext(messages, activeMessages = messages, image
         : visionPath && !image.error ? imagePaths.indexOf(visionPath) : -1;
       const number = attachedIndex == null ? ++imageNumber : attachedIndex + 1;
       const label = number > 0 ? `图${number}` : "图片";
+      const imageIndexTag = `image_index=${imgIndex + 1}`;
       const state = attachedIndex == null
         ? image.localPath ? "视觉输入" : `下载失败:${clean(image.error) || "未知"}`
         : attachedIndex >= 0 ? "视觉输入" : !image.localPath || image.error
@@ -39,12 +40,11 @@ export function compactMessageContext(messages, activeMessages = messages, image
         : "";
       const suffix = gifNote ? `；${gifNote}` : "";
       lines.push(image.stickerId
-        ? `${label} 表情 ${image.stickerId} ${state}；${image.stickerExcluded ? "黑名单，不可发送" : image.stickerNeedsReview ? "独立标注中，不可发送" : clean(image.stickerLabel) || "未标注"}${suffix}`
+        ? `${label} 表情 ${image.stickerId} ${state}（${imageIndexTag}）；${image.stickerExcluded ? "黑名单，不可发送" : image.stickerNeedsReview ? "独立标注中，不可发送" : clean(image.stickerLabel) || "未标注"}${suffix}`
         : image.qqFaceId
-          ? `${label} QQ大表情(#${clean(image.qqFaceId)}) ${state}${suffix}`
-          : `${label} ${state}${suffix}`);
+          ? `${label} QQ大表情(#${clean(image.qqFaceId)}) ${state}（${imageIndexTag}）${suffix}`
+          : `${label} ${state}（${imageIndexTag}）${suffix}`);
     }
-    for (const attachment of message.attachments || []) lines.push(`附件(不可信)：${clean(attachment.name || attachment.type) || "未知"}`);
   }
   return lines;
 }

@@ -1276,11 +1276,21 @@ function compactMessage(message) {
     displayTime: message.displayTime || null,
     text: String(message.text || "").slice(0, 3000),
     links: (message.links || []).slice(0, 40),
-    images: (message.images || []).map((image) => ({ localPath: image.localPath || null, mimeType: image.mimeType, size: image.size, error: image.error || null })),
+    images: (message.images || []).map((image) => ({
+      localPath: image.localPath || null,
+      mimeType: image.mimeType,
+      size: image.size,
+      error: image.error || null,
+      url: image.url || image.originalUrl || null,
+      file: image.file || null
+    })),
     attachments: (message.attachments || []).map((attachment) => ({
       type: attachment.type,
       name: attachment.name,
       fileId: attachment.fileId || null,
+      busid: attachment.busid != null && Number.isFinite(Number(attachment.busid)) ? Number(attachment.busid) : null,
+      url: attachment.url || attachment.originalUrl || null,
+      file: attachment.file || null,
       localPath: attachment.localPath || null,
       size: Number(attachment.size || 0),
       error: attachment.error || null

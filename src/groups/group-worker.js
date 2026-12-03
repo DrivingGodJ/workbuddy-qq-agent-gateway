@@ -18,20 +18,19 @@ import { DEFAULT_HUMAN_PACING } from "../qq/human-pacing.js";
 import { sharedContextLabel } from "../qq/shared-context-reader.js";
 import { conversationReadSequence } from "./group-state.js";
 import { runConversationTurn } from "../qq/conversation-turn.js";
-import { QqMessageReader } from "../qq/message-reader.js";
+import { ensureWorkspaceMemoryFile } from "../qq/workspace-bootstrap.js";
 import { ConversationFollowup } from "../qq/conversation-followup.js";
 import { StickerLabelCoordinator } from "../qq/sticker-label-coordinator.js";
 import { markNotifiedClaims, optimizeSubscriptionInput, uniqueImagePaths } from "../security/subscription-input.js";
 import {
   autoSubscriptionOutputSchema,
   buildAutoSubscriptionPrompt,
-  formatAutomationConfirmations,
-  formatSubscriptionContexts
+  formatAutomationConfirmations
 } from "../security/subscription-policy.js";
 
 export class GroupWorker {
   constructor({
-    store, agent, oneBot, mediaManager, fileManager, stickerManager = null, stickerLabeler = null, triggerManager,
+    store, agent, oneBot, mediaManager, mediaDownloader = null, fileManager, stickerManager = null, stickerLabeler = null, triggerManager,
     subscriptionStore = null, automationClient = null, homeAssistant = null, persona = null, targetNameResolver = () => null,
     knownMemberIds = () => [], groupMemberDirectory = null, defaultCwd = null,
     sharedWorkspaceRoot = null, taskGate = null, canRun = () => true, onEvent = () => {}, followupDurationMs,
@@ -41,6 +40,7 @@ export class GroupWorker {
     this.agent = agent;
     this.oneBot = oneBot;
     this.mediaManager = mediaManager;
+    this.mediaDownloader = mediaDownloader;
     this.fileManager = fileManager;
     this.stickerManager = stickerManager;
     this.stickerLabeler = stickerLabeler;
@@ -263,7 +263,10 @@ export class GroupWorker {
   async performQzoneTurn(groupId, prompt, trigger, qqToolContext = null) {
     let group = this.store.snapshot(groupId);
     const workspaceDir = this.workspaceDirFor(groupId);
-    if (workspaceDir) await mkdir(workspaceDir, { recursive: true });
+    if (workspaceDir) {
+      await mkdir(workspaceDir, { recursive: true });
+      await ensureWorkspaceMemoryFile(workspaceDir);
+    }
     const options = optionsForConversation(group);
     const scheduledSandbox = trigger === "speaker-greeting" ? "readOnly" : qqToolContext && this.agent?.supportsQqMcp
       ? options.permissionMode
@@ -320,7 +323,7 @@ export class GroupWorker {
     );
     return createLiveConversationTools({
       store: this.store, targetId: groupId, targetType: "group", oneBot: this.oneBot,
-      fileManager: this.fileManager, stickerManager: this.stickerManager, qzone: this.qzone, automationClient: this.automationClient,
+      fileManager: this.fileManager, mediaDownloader: this.mediaDownloader, stickerManager: this.stickerManager, qzone: this.qzone, automationClient: this.automationClient,
       trigger, triggerMessages: [], security, scheduledTask: true, qzoneActions,
       initialImageSequence: Number(group.pendingMessages.at(-1)?.sequence || 0),
       stickers: this.stickerManager?.promptCatalog() || [],
@@ -337,7 +340,10 @@ export class GroupWorker {
     const group = this.store.snapshot(groupId);
     if (!group.threadId) return { groupId, status: "skipped", reason: "no-thread" };
     const workspaceDir = this.workspaceDirFor(groupId);
-    if (workspaceDir) await mkdir(workspaceDir, { recursive: true });
+    if (workspaceDir) {
+      await mkdir(workspaceDir, { recursive: true });
+      await ensureWorkspaceMemoryFile(workspaceDir);
+    }
     const agentOptions = optionsForConversation(group);
     const cwd = workspaceDir || undefined;
     this.setLive(groupId, {
@@ -484,9 +490,13 @@ export class GroupWorker {
     let group = this.store.snapshot(groupId);
     let threadId = group.threadId;
     const workspaceDir = this.workspaceDirFor(groupId);
-    if (workspaceDir) await mkdir(workspaceDir, { recursive: true });
+    if (workspaceDir) {
+      await mkdir(workspaceDir, { recursive: true });
+      await ensureWorkspaceMemoryFile(workspaceDir);
+    }
     const agentOptions = optionsForConversation(group);
-    const sourceViaMcp = autoSubscriptionTurn && this.agent.supportsQqMcp === true;
+    const useMcpRead = this.agent.supportsQqMcp === true;
+    const legacyAutoMode = autoSubscriptionTurn && !useMcpRead;
     const turnOptions = agentOptions;
     const security = constrainConversationSecurity(
       sandboxForTrigger(work.trigger, { workspaceDir }),
@@ -511,10 +521,9 @@ export class GroupWorker {
     const includeBaseInstructions = !group.bootstrapComplete
       || group.bootstrapRevision !== THREAD_INSTRUCTIONS_REVISION;
     // Read-only limits local filesystem access, not the gateway's scoped QQ MCP.
-    const useMcpRead = !autoSubscriptionTurn && this.agent.supportsQqMcp === true;
     const inputMessages = useMcpRead
       ? work.messages.filter((message) => !message.readAt && Number(message.sequence) > conversationReadSequence(group))
-      : autoSubscriptionTurn ? work.messages.filter((message) => !message.readAt) : work.messages;
+      : legacyAutoMode ? work.messages.filter((message) => !message.readAt) : work.messages;
     let prompt = autoSubscriptionTurn
       ? buildAutoSubscriptionPrompt(inputContexts, {
           targetType: "group",
@@ -524,7 +533,9 @@ export class GroupWorker {
           allowAutomations: agentOptions.calendarRemindersEnabled,
           calendarOnly: this.automationClient?.calendarOnly === true,
           includeBaseInstructions: includeBaseInstructions && !this.agent.supportsSystemPrompt,
-          sourceViaMcp,
+          sourceViaMcp: useMcpRead,
+          liveMode: useMcpRead,
+          security,
           sharedSystemInstructions: this.agent.supportsSystemPrompt === true
         })
       : buildTurnPrompt(inputMessages, {
@@ -548,7 +559,7 @@ export class GroupWorker {
         extraReadSections.push(feedContext);
       }
     }
-    if (useMcpRead) prompt = buildMcpTurnPrompt({ includeBaseInstructions: includeBaseInstructions && !this.agent.supportsSystemPrompt, trigger: work.trigger, security, sharedSystemInstructions: this.agent.supportsSystemPrompt === true });
+    if (useMcpRead && !autoSubscriptionTurn) prompt = buildMcpTurnPrompt({ includeBaseInstructions: includeBaseInstructions && !this.agent.supportsSystemPrompt, trigger: work.trigger, security, sharedSystemInstructions: this.agent.supportsSystemPrompt === true });
     if (this.persona) {
       try {
         const personaPrompt = this.agent.supportsSystemPrompt
@@ -565,16 +576,9 @@ export class GroupWorker {
       .map((message) => String(message.senderId || ""))
       .concat(this.knownMemberIds(groupId), pokeSenderId)
       .filter((id) => /^\d{5,14}$/.test(id)))];
-    const qqToolContext = sourceViaMcp ? {
-      sourceGroupId: inputContexts[0].sourceGroupId,
-      sourceReadContent: formatSubscriptionContexts(inputContexts, { heading: "本轮唯一只读通知来源；必须向当前目标会话总结，不得向来源群发送" }),
-      requireSourceRead: true,
-      sourceReadCalled: false,
-      canRead: () => this.canRun(groupId),
-      messageReader: new QqMessageReader({ oneBot: this.oneBot })
-    } : useMcpRead ? createLiveConversationTools({
+    const qqToolContext = useMcpRead ? createLiveConversationTools({
       store: this.store, targetId: groupId, targetType: "group", oneBot: this.oneBot,
-      fileManager: this.fileManager, stickerManager: this.stickerManager, qzone: this.qzone, automationClient: this.automationClient,
+      fileManager: this.fileManager, mediaDownloader: this.mediaDownloader, stickerManager: this.stickerManager, qzone: this.qzone, automationClient: this.automationClient,
       homeAssistant: this.homeAssistant,
       readSharedContext: this.readSharedContextFor?.("group", groupId),
       onEvent: this.onEvent,
@@ -582,7 +586,13 @@ export class GroupWorker {
       trigger: work.trigger, triggerMessages: inputMessages, security,
       initialImageSequence: Number(work.messages.at(-1)?.sequence || 0),
       pokeSenderId, allowedPokeUserIds, stickers: this.stickerManager?.promptCatalog() || [],
-      readOnlyContextMessages: inputContexts.flatMap((context) => context.messages || []),
+      ...(autoSubscriptionTurn ? {
+        sourceContexts: inputContexts,
+        requireSourceRead: true,
+        isSourceRecalled: (sourceGroupId, messageId) => this.subscriptionStore?.isSourceRecalled?.(sourceGroupId, messageId)
+      } : {
+        readOnlyContextMessages: inputContexts.flatMap((context) => context.messages || [])
+      }),
       humanPacing: this.humanPacing, pacingConfig: this.pacingConfig,
       renderMessages: (messages, { first, activeMessages }) => [
         first ? sharedContextLabel(this.sharedContexts, "group", groupId) : "",
@@ -600,7 +610,6 @@ export class GroupWorker {
       allowedPokeUserIds,
       allowQzonePost: Boolean(this.qzone?.isOwnerPostTurn(work.messages, work.trigger, "group", groupId))
     } : null;
-    if (sourceViaMcp) qqToolContext.messageReader.capture(inputContexts[0].messages || []);
     this.setLive(groupId, {
       status: "running",
       threadId,
@@ -613,7 +622,7 @@ export class GroupWorker {
     this.onEvent({ type: "turn-started", groupId, threadId, trigger: work.trigger.reason, at: new Date().toISOString() });
 
     this.store.assertReplyEnabled(groupId);
-    if (autoSubscriptionTurn && inputMessages.length) await this.store.markMessagesRead(groupId, inputMessages);
+    if (legacyAutoMode && inputMessages.length) await this.store.markMessagesRead(groupId, inputMessages);
     const turnRequest = {
       groupId,
       threadId,
@@ -624,20 +633,20 @@ export class GroupWorker {
       contextTokenLimit: agentOptions.contextTokenLimit,
       workingMode: turnOptions.workingMode,
       cwd: threadCwd,
-      outputSchema: autoSubscriptionTurn ? autoSubscriptionOutputSchema(this.automationClient?.calendarOnly) : null,
+      outputSchema: legacyAutoMode ? autoSubscriptionOutputSchema(this.automationClient?.calendarOnly) : null,
       qqToolContext,
       turnSandbox: security.turnSandbox,
       onDelta: (delta, text) => {
-        const visibleText = autoSubscriptionTurn ? "正在整理订阅通知…" : text;
+        const visibleText = legacyAutoMode ? "正在整理订阅通知…" : text;
         this.setLive(groupId, { status: "running", threadId, text: visibleText, updatedAt: new Date().toISOString() });
-        this.onEvent({ type: "delta", groupId, threadId, delta: autoSubscriptionTurn ? "" : delta, text: visibleText, at: new Date().toISOString() });
+        this.onEvent({ type: "delta", groupId, threadId, delta: legacyAutoMode ? "" : delta, text: visibleText, at: new Date().toISOString() });
       }
     };
     const autoTurn = await runConversationTurn({ agent: this.agent, request: turnRequest,
-      autoSubscription: autoSubscriptionTurn ? { contexts: inputContexts, targetType: "group", targetId: groupId,
+      autoSubscription: legacyAutoMode ? { contexts: inputContexts, targetType: "group", targetId: groupId,
         pendingMessages: inputMessages, allowAutomations: agentOptions.calendarRemindersEnabled,
         calendarOnly: this.automationClient?.calendarOnly === true,
-        sourceReadContext: sourceViaMcp ? qqToolContext : null } : null,
+        sourceReadContext: null } : null,
       onRecovery: () => this.onEvent({ type: "send-tool-recovery", groupId, threadId, at: new Date().toISOString() })
     });
     const result = autoTurn.result;
@@ -645,11 +654,19 @@ export class GroupWorker {
     if (useMcpRead) {
       if (qqToolContext.failed) throw new Error("本轮 QQ 操作失败；待处理消息仍保留");
       if (!qqToolContext.readCalled) throw new Error("Agent 本轮未读取消息；待处理消息仍保留");
+      if (autoSubscriptionTurn && !qqToolContext.sourceReadCalled) {
+        throw new Error("Agent 本轮未读取订阅来源消息；来源消息仍保留");
+      }
       const live = this.store.snapshot(groupId).liveSession;
+      if (autoSubscriptionTurn && qqToolContext.chatSendCount > 0) {
+        markNotifiedClaims(subscriptionContexts, inputContexts);
+      }
       const removedSourceMessages = this.subscriptionStore
         ? await this.subscriptionStore.completeClaims(subscriptionContexts) : [];
       claimsCompleted = true;
-      await this.followup.arm(groupId, qqToolContext);
+      if (!autoSubscriptionTurn || qqToolContext.chatSendCount > 0) {
+        await this.followup.arm(groupId, qqToolContext);
+      }
       const processed = await this.store.completeLiveConversation(groupId, {
         turnId: result.turnId, trigger: work.trigger,
         bootstrapComplete: !result.compacted, bootstrapRevision: THREAD_INSTRUCTIONS_REVISION,
@@ -659,6 +676,9 @@ export class GroupWorker {
       await this.mediaManager.removeMessages([...processed, ...sharedProcessed, ...removedSourceMessages]);
       this.followup.publishWaiting(groupId, { threadId, turnId: result.turnId });
       this.onEvent({ type: "turn-completed", groupId, threadId, turnId: result.turnId, reply: live?.lastReply || "", at: new Date().toISOString() });
+      if (autoSubscriptionTurn) {
+        this.onEvent({ type: "subscription-auto-completed", groupId, notified: qqToolContext.chatSendCount > 0, automationResults: [], at: new Date().toISOString() });
+      }
       return;
     }
     let resultText = autoSubscriptionTurn ? String(result.text || "").trim() : requireAgentReply(result.text);
@@ -978,6 +998,7 @@ export class GroupWorker {
       if (workspaceDir) {
         await rm(workspaceDir, { recursive: true, force: true });
         await mkdir(workspaceDir, { recursive: true });
+        await ensureWorkspaceMemoryFile(workspaceDir);
         if (this.groupMemberDirectory) {
           await this.groupMemberDirectory.resetGroup(groupId).catch(() => {});
         }

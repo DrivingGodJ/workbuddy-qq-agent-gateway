@@ -8,6 +8,8 @@ struct MaintenanceDataTab: View {
     @State private var logText: String = "点击刷新加载日志…"
     @State private var isBusy = false
     @State private var isCleaningStorage = false
+    @State private var isSavingWorkspaceLimit = false
+    @State private var workspaceMaxMbInput: String = "2048"
     @State private var showUninstallSheet = false
     @State private var statusMessage: String?
     @State private var errorMessage: String?
@@ -18,7 +20,8 @@ struct MaintenanceDataTab: View {
         Form {
             Section("存储防膨胀策略与即时清理") {
                 if let report = appState.storageUsage {
-                    storageRow("QQ 临时图片与文件（24 小时 / 200 MB 上限）", report.categories.media?.bytes)
+                    storageRow("QQ 临时图片缓存（24 小时 / 200 MB 上限）", report.categories.media?.bytes)
+                    storageRow("会话工作区文件（长期保留）", report.categories.workspaces?.bytes)
                     storageRow("网关运行日志（单文件封顶 5 MB）", report.categories.logs?.bytes)
                     storageRow("临时识图任务与归档缓存", report.categories.tempJobs?.bytes)
                     storageRow("状态与今日空间数据（跨日自动清理）", report.categories.data?.bytes)
@@ -30,11 +33,11 @@ struct MaintenanceDataTab: View {
                             .font(.callout.monospacedDigit().weight(.semibold))
                     }
                     if let last = report.lastCleanupAt {
-                        Text("上次自动/手动清理：\(DateFormatting.shortTime(last)) · 空闲群/私聊未读队最多保留 72 小时 / 120 条。")
+                        Text("上次自动/手动清理：\(DateFormatting.shortTime(last)) · 单工作区上限 \(report.policy?.workspaceMaxMb ?? 2048) MB · 空闲群/私聊未读队最多保留 72 小时 / 120 条。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else {
-                        Text("系统每小时自动清理过期 QQ 临时媒体、冗余队列、超限日志与容器核心转储。")
+                        Text("系统每小时自动清理过期 QQ 临时媒体、冗余队列、超限日志与容器核心转储；会话工作区长期保留（单工作区上限 \(report.policy?.workspaceMaxMb ?? 2048) MB）。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -44,17 +47,36 @@ struct MaintenanceDataTab: View {
                         .foregroundStyle(.secondary)
                 }
 
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Text("单工作区保存上限（MB）")
+                        Spacer()
+                        TextField("2048", text: $workspaceMaxMbInput)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 110)
+                            .multilineTextAlignment(.trailing)
+                            .disabled(isSavingWorkspaceLimit)
+                        Button(isSavingWorkspaceLimit ? "保存中…" : "保存上限") {
+                            Task { await saveWorkspaceLimit() }
+                        }
+                        .disabled(isSavingWorkspaceLimit || isCleaningStorage)
+                    }
+                    Text("最低 512 MB（0.5 GB），默认 2048 MB（2 GB），上限 51200 MB（50 GB）。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
                 HStack(spacing: 10) {
                     Button("刷新占用") {
                         Task { await appState.refreshStorageUsage() }
                     }
-                    .disabled(isCleaningStorage)
+                    .disabled(isCleaningStorage || isSavingWorkspaceLimit)
 
                     Button(isCleaningStorage ? "清理中…" : "立即清理临时缓存") {
                         Task { await runStorageCleanup() }
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(isCleaningStorage)
+                    .disabled(isCleaningStorage || isSavingWorkspaceLimit)
                 }
             }
 
@@ -137,6 +159,14 @@ struct MaintenanceDataTab: View {
         .formStyle(.grouped)
         .task {
             await appState.refreshStorageUsage()
+            if let limit = appState.storageUsage?.policy?.workspaceMaxMb {
+                workspaceMaxMbInput = String(limit)
+            }
+        }
+        .onChange(of: appState.storageUsage?.policy?.workspaceMaxMb) { _, newValue in
+            if let newValue {
+                workspaceMaxMbInput = String(newValue)
+            }
         }
         .task(id: selectedLogSource) {
             await loadLog()
@@ -152,6 +182,25 @@ struct MaintenanceDataTab: View {
             Text(UninstallService.formatByteCount(bytes ?? 0))
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
+        }
+    }
+
+    private func saveWorkspaceLimit() async {
+        statusMessage = nil
+        errorMessage = nil
+        let trimmed = workspaceMaxMbInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let maxMb = Int(trimmed), (512...51200).contains(maxMb) else {
+            errorMessage = "单工作区保存上限须为 512–51200 MB（0.5–50 GB）之间的整数。"
+            return
+        }
+        isSavingWorkspaceLimit = true
+        defer { isSavingWorkspaceLimit = false }
+        do {
+            let res = try await appState.updateWorkspaceMaxMb(maxMb)
+            workspaceMaxMbInput = String(res.maxMb)
+            statusMessage = "已保存：单工作区上限 \(res.maxMb) MB。"
+        } catch {
+            errorMessage = "保存工作区上限失败：\(error.localizedDescription)"
         }
     }
 

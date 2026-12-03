@@ -460,7 +460,7 @@ export class WorkBuddyClient {
       cwd,
       outputSchema,
       refreshClientBeforeTurn: Boolean(refreshClientBeforeTurn),
-      sourceReadOnly: Boolean(qqToolContext?.requireSourceRead),
+      sourceReadOnly: !qqToolContext?.liveMode && Boolean(qqToolContext?.requireSourceRead),
       systemPrompt: /^(?:sticker-(?:label|prune)|persona-style)-/u.test(String(threadId)) ? "" : this.systemPrompt,
       turnSandbox,
     }).catch((error) => {

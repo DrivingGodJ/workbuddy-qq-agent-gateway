@@ -203,8 +203,18 @@ public sealed partial class MainWindow
         var page = Page("存储、日志与卸载");
         var accentStyle = Application.Current.Resources["AccentButtonStyle"] as Style;
         var status = Body("");
-        var policy = Muted("系统每小时自动清理过期 QQ 临时媒体、冗余队列、超限日志与核心转储。");
+        var policy = Muted("系统每小时自动清理过期 QQ 临时媒体、冗余队列、超限日志与核心转储；会话工作区文件长期保留（单工作区默认上限 2048 MB）。");
         var sizes = new StackPanel { Spacing = 5 };
+        var workspaceMaxMbBox = new NumberBox
+        {
+            Header = "单工作区保存上限（MB）",
+            Minimum = 512,
+            Maximum = 51200,
+            SmallChange = 256,
+            LargeChange = 1024,
+            Value = 2048,
+            SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Inline
+        };
         page.Children.Add(Heading("存储防膨胀策略与即时清理"));
         page.Children.Add(policy);
         page.Children.Add(sizes);
@@ -214,8 +224,11 @@ public sealed partial class MainWindow
             var rules = result.Get("policy");
             if (result is null) return;
             policy.Text = $"临时媒体 {rules.Text("mediaTtlHours", "24")} 小时 / {rules.Text("mediaMaxMb", "200")} MB。" +
+                $"单工作区上限 {rules.Text("workspaceMaxMb", "2048")} MB。" +
                 $"空闲队列 {rules.Text("chatQueueTtlHours", "72")} 小时 / {rules.Text("chatQueueMaxPerTarget", "120")} 条。" +
                 $"日志上限 {rules.Text("logMaxMb", "5")} MB。";
+            if (int.TryParse(rules.Text("workspaceMaxMb"), out var parsedMb))
+                workspaceMaxMbBox.Value = Math.Clamp(parsedMb, 512, 51200);
             foreach (var item in result.Get("categories").Items())
                 sizes.Children.Add(Body($"{item.Text("label")} · {Bytes(ReadSize(item, "bytes"))}"));
             sizes.Children.Add(Heading("本地临时缓存合计 · " + Bytes(ReadSize(result, "ephemeralBytes"))));
@@ -233,6 +246,26 @@ public sealed partial class MainWindow
             return $"清理完成 · 处理 {result.Count("removedItems")} 项 · 释放 {Bytes(ReadSize(result, "freedBytes"))}";
         });
         cleanStorageButton.Style = accentStyle;
+        var saveWorkspaceLimitButton = ActionButton("保存工作区上限", status, async () =>
+        {
+            var raw = workspaceMaxMbBox.Value;
+            if (double.IsNaN(raw) || raw < 512 || raw > 51200 || Math.Abs(raw - Math.Round(raw)) > 1e-6)
+                return "单工作区保存上限须为 512–51200 MB（0.5–50 GB）之间的整数。";
+            var maxMb = (int)Math.Round(raw);
+            var result = JsonNode.Parse((await runtime.ApiAsync("/api/maintenance/workspace-limit", new { maxMb })).GetRawText());
+            ShowStorage(result.Get("storage"));
+            return $"已保存：单工作区上限 {result.Text("maxMb", maxMb.ToString())} MB。";
+        });
+        var workspaceLimitRow = new Grid { ColumnSpacing = 8 };
+        workspaceLimitRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        workspaceLimitRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(workspaceMaxMbBox, 0);
+        Grid.SetColumn(saveWorkspaceLimitButton, 1);
+        saveWorkspaceLimitButton.VerticalAlignment = VerticalAlignment.Bottom;
+        workspaceLimitRow.Children.Add(workspaceMaxMbBox);
+        workspaceLimitRow.Children.Add(saveWorkspaceLimitButton);
+        page.Children.Add(workspaceLimitRow);
+        page.Children.Add(Muted("单个会话工作区长期保留，最低 512 MB（0.5 GB），默认 2048 MB（2 GB），上限 51200 MB（50 GB）。"));
         page.Children.Add(InlineActions(refreshStorageButton, cleanStorageButton));
         page.Children.Add(status);
         page.Children.Add(Heading("日志和数据"));

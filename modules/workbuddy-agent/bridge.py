@@ -940,9 +940,9 @@ class Bridge:
                 "command": shutil.which("node") or "node",
                 "args": [os.path.join(os.path.dirname(__file__), "qq-mcp-stdio.mjs"), session.thread_id],
                 # QQ tool schemas are small and static. Keep the entire scoped
-                # catalog inline across chat/Space turns so discovery does not
-                # add new definitions in front of the cached transcript. AUTO
-                # still advertises only its scoped read-only tools below.
+                # catalog inline across chat/Space/subscription turns so discovery
+                # does not add new definitions in front of the cached transcript.
+                # Legacy source_read_only turns still advertise scoped tools below.
                 "defer_loading": False,
                 "tools": {},
                 "env": {

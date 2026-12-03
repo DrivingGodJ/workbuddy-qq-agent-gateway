@@ -744,6 +744,16 @@ public final class AppState {
         return result
     }
 
+    public func updateWorkspaceMaxMb(_ maxMb: Int) async throws -> WorkspaceLimitUpdateResult {
+        let result = try await apiClient.updateWorkspaceMaxMb(maxMb)
+        if let updated = result.storage {
+            storageUsage = updated
+        } else {
+            await refreshStorageUsage()
+        }
+        return result
+    }
+
     public func performFullShutdown(stopQQRuntime: Bool = true, stopColima: Bool? = nil) async {
         guard !hasPerformedShutdown else { return }
         hasPerformedShutdown = true

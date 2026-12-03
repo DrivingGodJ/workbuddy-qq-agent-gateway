@@ -7,7 +7,7 @@ const els = Object.fromEntries([
   "conversationInspector", "inspectorEmptyState", "inspectorTabBtnConfig", "inspectorTabBtnSubscriptions", "inspectorTabBtnSession", "inspectorTabBtnDiagnostics",
   "inspectorPaneConfig", "inspectorPaneSubscriptions", "inspectorPaneSession", "inspectorPaneDiagnostics",
   "settingsDrawer", "closeSettingsButton", "settingsTargetName", "globalSettingsBody", "storageSettingsBody", "settingsTabBtnGlobal", "settingsTabBtnStorage",
-  "storageSummaryCards", "storagePolicyNote", "refreshStorageButton", "cleanupStorageButton", "storageActionStatus",
+  "storageSummaryCards", "storagePolicyNote", "workspaceMaxMbInput", "saveWorkspaceLimitButton", "refreshStorageButton", "cleanupStorageButton", "storageActionStatus",
   "diagnosticsDetails", "usageSummary", "turnInputPreview", "refreshInputButton", "conversationSearch",
   "stickerLibraryButton", "stickerBlacklistButton", "stickerLibraryCount", "stickerBlacklistCount", "stickerLibraryHelp", "stickerBlacklistTools", "cleanStickerBlacklistFilesButton",
   "connectionBadge", "lanLogoutButton", "refreshButton", "agentDispatchToggle", "agentDispatchLabel", "qzoneButton", "stickerGalleryButton", "stickerGalleryButtonCount",
@@ -1367,7 +1367,7 @@ function renderMessage(message, processing = false, source = false) {
   if (message.isSelf && !source) return `<article class="bubble agent"><div class="bubble-meta"><strong>${escapeHtml(agentName())} · 已发送</strong><span>${escapeHtml(message.displayTime || formatTime(message.timestamp))}</span></div><div class="bubble-text">${escapeHtml(message.text || "（无文字）")}</div><div class="message-state resolved">${message.readAt ? "已读 · 已进入上下文" : "下次读取时按时间顺序提供"}</div></article>`;
   const media = [
     ...(message.images || []).map((image) => image.error ? "图片下载失败" : `图片 · ${formatBytes(image.size)}`),
-    ...(message.attachments || []).map((attachment) => attachment.error ? `${attachment.name || "附件"} · 缓存失败` : `${attachment.name || "附件"} · ${attachment.localPath ? "已缓存" : "未缓存"}`)
+    ...(message.attachments || []).map((attachment) => attachment.error ? `${attachment.name || "附件"} · 下载失败` : `${attachment.name || "附件"} · ${attachment.localPath ? "已保存到工作区" : "未下载（按需）"}`)
   ];
   const attachments = media.length ? `<div class="attachment-row">${media.map((label) => `<span>${escapeHtml(label)}</span>`).join("")}</div>` : "";
   const sender = message.senderName || "群成员";
@@ -1705,7 +1705,7 @@ function renderStorageUsage() {
     return;
   }
   const cats = storageReport.categories || {};
-  const ordered = [cats.media, cats.logs, cats.tempJobs, cats.data, cats.stickers, cats.venv].filter(Boolean);
+  const ordered = [cats.media, cats.workspaces, cats.logs, cats.tempJobs, cats.data, cats.stickers, cats.venv].filter(Boolean);
   els.storageSummaryCards.innerHTML = ordered.map((item) => `
     <article class="storage-stat-card">
       <span>${escapeHtml(item.label)}</span>
@@ -1718,9 +1718,13 @@ function renderStorageUsage() {
     </article>
   `;
   const policy = storageReport.policy || {};
+  const workspaceMaxMb = Number(policy.workspaceMaxMb || 2048);
+  if (els.workspaceMaxMbInput && document.activeElement !== els.workspaceMaxMbInput && Number.isFinite(workspaceMaxMb)) {
+    els.workspaceMaxMbInput.value = String(workspaceMaxMb);
+  }
   if (els.storagePolicyNote) {
     const lastCleanup = storageReport.lastCleanupAt ? `上次清理：${formatTime(storageReport.lastCleanupAt)}。` : "";
-    els.storagePolicyNote.textContent = `${lastCleanup}QQ 临时图片与文件保留 ${policy.mediaTtlHours || 24} 小时且封顶 ${policy.mediaMaxMb || 200} MB；空闲队列保留 ${policy.chatQueueTtlHours || 72} 小时 / ${policy.chatQueueMaxPerTarget || 120} 条；QQ 空间今日动态跨日自动清理；日志封顶 ${policy.logMaxMb || 5} MB。`;
+    els.storagePolicyNote.textContent = `${lastCleanup}QQ 临时图片保留 ${policy.mediaTtlHours || 24} 小时且封顶 ${policy.mediaMaxMb || 200} MB；会话工作区长期保留（单工作区上限 ${workspaceMaxMb} MB）；空闲队列保留 ${policy.chatQueueTtlHours || 72} 小时 / ${policy.chatQueueMaxPerTarget || 120} 条；QQ 空间今日动态跨日自动清理；日志封顶 ${policy.logMaxMb || 5} MB。`;
   }
 }
 
@@ -1746,6 +1750,46 @@ for (const btn of [els.inspectorTabBtnConfig, els.inspectorTabBtnSubscriptions, 
 els.settingsTabBtnGlobal?.addEventListener("click", () => setSettingsTab("global"));
 els.settingsTabBtnStorage?.addEventListener("click", () => setSettingsTab("storage"));
 els.refreshStorageButton?.addEventListener("click", () => loadStorageUsage());
+els.saveWorkspaceLimitButton?.addEventListener("click", async () => {
+  if (storageBusy) return;
+  const maxMb = Number(els.workspaceMaxMbInput?.value);
+  if (!Number.isInteger(maxMb) || maxMb < 512 || maxMb > 51200) {
+    if (els.storageActionStatus) {
+      els.storageActionStatus.textContent = "单工作区保存上限须为 512–51200 MB（0.5–50 GB）之间的整数。";
+      els.storageActionStatus.className = "form-status error";
+    }
+    return;
+  }
+  storageBusy = true;
+  els.saveWorkspaceLimitButton.disabled = true;
+  if (els.storageActionStatus) {
+    els.storageActionStatus.textContent = "正在保存工作区上限…";
+    els.storageActionStatus.className = "form-status";
+  }
+  try {
+    const res = await api("/api/maintenance/workspace-limit", {
+      method: "POST",
+      body: JSON.stringify({ maxMb })
+    });
+    if (res.storage) storageReport = res.storage;
+    renderStorageUsage();
+    if (els.workspaceMaxMbInput && Number.isFinite(Number(res.maxMb))) {
+      els.workspaceMaxMbInput.value = String(res.maxMb);
+    }
+    if (els.storageActionStatus) {
+      els.storageActionStatus.textContent = `已保存：单工作区上限 ${Number(res.maxMb || maxMb)} MB。`;
+      els.storageActionStatus.className = "form-status";
+    }
+  } catch (error) {
+    if (els.storageActionStatus) {
+      els.storageActionStatus.textContent = `保存失败：${error.message}`;
+      els.storageActionStatus.className = "form-status error";
+    }
+  } finally {
+    storageBusy = false;
+    els.saveWorkspaceLimitButton.disabled = false;
+  }
+});
 els.cleanupStorageButton?.addEventListener("click", async () => {
   if (storageBusy) return;
   storageBusy = true;
