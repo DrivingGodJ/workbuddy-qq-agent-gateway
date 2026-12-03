@@ -1,3 +1,4 @@
+using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 
@@ -11,7 +12,7 @@ internal sealed class UninstallWindow : Window
     private readonly CheckBox removeWslEngine = new() { Content = $"删除本应用专用虚拟系统（{DesktopSettings.WslDistro}）" };
     private readonly CheckBox removeWindowsWsl = new() { Content = "卸载 Windows 的 WSL 组件本身" };
     private readonly TextBlock appSize = Text("正在扫描…"), dataSize = Text(""), credentialsSize = Text(""), sdkSize = Text(""), wslEngineSize = Text("");
-    private readonly TextBlock total = Text("正在扫描本地空间…"), scanStatus = Text("");
+    private readonly TextBlock total = MutedText("正在扫描本地空间…"), scanStatus = MutedText("");
     private readonly Button next = new() { Content = "继续卸载", IsEnabled = false, MinWidth = 105 };
     private readonly Button scan = new() { Content = "重新扫描" };
     private readonly bool hasWslEngine;
@@ -20,67 +21,94 @@ internal sealed class UninstallWindow : Window
 
     public UninstallWindow()
     {
-        Title = "卸载 WorkBuddy QQ Gateway";
+        Title = "彻底卸载与空间回收";
         Environment.ExitCode = InstallerIntegration.Canceled;
         hasWslEngine = WslEngineSetup.IsDistroRegistered() || Directory.Exists(WslEngineSetup.EngineDirectory);
 
-        var page = new Grid { Padding = new Thickness(24, 20, 24, 16), RowSpacing = 12 };
+        var page = new Grid { Padding = new Thickness(24, 18, 24, 18), RowSpacing = 14 };
         page.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         page.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         page.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        var headings = new StackPanel { Spacing = 6 };
+
+        var headings = new StackPanel { Spacing = 4 };
         headings.Children.Add(new TextBlock
         {
-            Text = "选择要卸载的项目", FontSize = 25,
-            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold
+            Text = "彻底卸载与空间回收",
+            FontSize = 22,
+            FontWeight = FontWeights.SemiBold
         });
         headings.Children.Add(total);
         page.Children.Add(headings);
 
-        var options = new StackPanel { Spacing = 10 };
-        var app = new CheckBox { Content = "程序、快捷方式和已注册的登录自启项", IsChecked = true, IsEnabled = false };
-        options.Children.Add(Section(app, "Windows 安装的应用文件。", appSize));
-        options.Children.Add(Section(removeData, "会话记录、表情库、导入的人格、日志与缓存。", dataSize));
-        options.Children.Add(Section(removeCredentials, "所有桌面选项、QQ / OneBot 配置、iCloud 与 Home Assistant 登录凭据。", credentialsSize));
-        options.Children.Add(Section(removeSdk, "一起移除内置的 CodeBuddy Headless CLI 和图像组件。", sdkSize));
+        var options = new StackPanel { Spacing = 14, Padding = new Thickness(0, 0, 4, 4) };
 
-        options.Children.Add(new TextBlock { Text = "WSL 轻量虚拟系统与 Windows WSL", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+        // Section 1: WSL 轻量虚拟系统与 Windows WSL
+        options.Children.Add(SectionHeading("WSL 轻量虚拟系统与 Windows WSL"));
         removeWslEngine.IsEnabled = hasWslEngine;
         removeWslEngine.IsChecked = hasWslEngine;
-        options.Children.Add(Section(removeWslEngine,
-            $"一次性注销 {DesktopSettings.WslDistro} 并删除其虚拟磁盘、镜像、容器与 QQ 登录数据，不影响你的其他 WSL 发行版。若只是重装并想保留 QQ 登录状态，取消勾选即可。",
-            wslEngineSize));
-
         removeWindowsWsl.IsEnabled = WslEngineSetup.HasSystemWsl();
-        options.Children.Add(Section(removeWindowsWsl, "卸载系统级「适用于 Linux 的 Windows 子系统（WSL）」组件。"));
         var windowsWslWarning = new InfoBar
         {
-            Severity = InfoBarSeverity.Warning, IsClosable = false,
+            Severity = InfoBarSeverity.Warning,
+            IsClosable = false,
             Title = "将卸载整个 Windows 系统的 WSL 组件",
             Message = "如果本机还有其他 WSL 发行版（如 Ubuntu）或开发工具依赖 WSL，请勿勾选此项。"
         };
-        options.Children.Add(windowsWslWarning);
-        options.Children.Add(Text("要备份人格，可取消卸载，再到「设置 → 人格与模型」导出。"));
-        options.Children.Add(scanStatus);
+        options.Children.Add(SectionCard(
+            SectionRow(removeWslEngine,
+                $"一次性注销 {DesktopSettings.WslDistro} 并删除其虚拟磁盘、镜像、容器与 QQ 登录数据，不影响你的其他 WSL 发行版。若只是重装并想保留 QQ 登录状态，取消勾选即可。",
+                wslEngineSize),
+            SectionRow(removeWindowsWsl, "卸载系统级「适用于 Linux 的 Windows 子系统（WSL）」组件。"),
+            windowsWslWarning));
+
+        // Section 2: 其他要移除的项目
+        options.Children.Add(SectionHeading("其他要移除的项目"));
+        var app = new CheckBox { Content = "程序、快捷方式和已注册的登录自启项", IsChecked = true, IsEnabled = false };
+        options.Children.Add(SectionCard(
+            SectionRow(app, "Windows 安装的应用文件。", appSize),
+            SectionRow(removeData, "会话记录、表情库、导入的人格、日志与缓存。", dataSize),
+            SectionRow(removeCredentials, "所有桌面选项、QQ / OneBot 配置、iCloud 与 Home Assistant 登录凭据。", credentialsSize),
+            SectionRow(removeSdk, "一起移除内置的 CodeBuddy Headless CLI 和图像组件。", sdkSize)));
+
+        // Section 3: 安全提示
+        options.Children.Add(SectionHeading("安全提示"));
+        var safetyBottom = new Grid { ColumnSpacing = 12 };
+        safetyBottom.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        safetyBottom.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        scanStatus.VerticalAlignment = VerticalAlignment.Center;
+        Grid.SetColumn(scanStatus, 0);
+        Grid.SetColumn(scan, 1);
+        safetyBottom.Children.Add(scanStatus);
+        safetyBottom.Children.Add(scan);
+        options.Children.Add(SectionCard(
+            MutedText("要备份人格，可取消卸载，再到「设置 → 人格与模型」导出。卸载不会删除你主动导出的 .laodai-persona.json 人格备份。"),
+            safetyBottom));
+
         var scroller = new ScrollViewer { Content = options, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
         Grid.SetRow(scroller, 1);
         page.Children.Add(scroller);
 
-        var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, HorizontalAlignment = HorizontalAlignment.Right };
+        var bottomBar = new Grid();
+        bottomBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        bottomBar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        bottomBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
         var cancel = new Button { Content = "取消", MinWidth = 76 };
         cancel.Click += (_, _) => Close();
         scan.Click += async (_, _) => await ScanAsync();
-        next.Style = (Style)Application.Current.Resources["AccentButtonStyle"];
+        next.Style = Application.Current.Resources["AccentButtonStyle"] as Style;
         next.Click += (_, _) =>
         {
             Environment.ExitCode = InstallerIntegration.SelectedCode + (int)Selection();
             Close();
         };
-        buttons.Children.Add(scan);
-        buttons.Children.Add(cancel);
-        buttons.Children.Add(next);
-        Grid.SetRow(buttons, 2);
-        page.Children.Add(buttons);
+        Grid.SetColumn(cancel, 0);
+        Grid.SetColumn(next, 2);
+        bottomBar.Children.Add(cancel);
+        bottomBar.Children.Add(next);
+        Grid.SetRow(bottomBar, 2);
+        page.Children.Add(bottomBar);
+
         foreach (var item in new[] { removeData, removeCredentials, removeSdk })
         {
             item.Checked += (_, _) => UpdateTotal();
@@ -88,7 +116,7 @@ internal sealed class UninstallWindow : Window
         }
         ConfigureWslChoices(windowsWslWarning);
         page.Loaded += async (_, _) => await ScanAsync();
-        DesktopPageChrome.SetContent(this, page, 650, 760);
+        DesktopPageChrome.SetContent(this, page, 660, 760);
     }
 
     private void ConfigureWslChoices(InfoBar windowsWslWarning)
@@ -180,26 +208,71 @@ internal sealed class UninstallWindow : Window
         if (removeCredentials.IsChecked == true) selected += credentialsBytes;
         if (removeSdk.IsChecked == true) selected += sdkBytes;
         if (removeWslEngine.IsChecked == true) selected += wslEngineBytes;
-        total.Text = "预计释放本地空间 " + FormatBytes(selected);
+        total.Text = $"勾选要删除的组件；预计可释放本地磁盘空间约 {FormatBytes(selected)}。";
     }
 
-    private static StackPanel Section(UIElement choice, string detail, TextBlock? size = null)
+    private static TextBlock SectionHeading(string title) => new()
     {
-        var content = new StackPanel { Spacing = 2 };
-        content.Children.Add(choice);
-        var margin = new Thickness(26, 0, 0, 0);
-        var description = Text(detail);
-        description.Margin = margin;
-        content.Children.Add(description);
+        Text = title,
+        FontSize = 14,
+        FontWeight = FontWeights.SemiBold
+    };
+
+    private static Border SectionCard(params UIElement[] rows)
+    {
+        var stack = new StackPanel { Spacing = 10 };
+        for (int i = 0; i < rows.Length; i++)
+        {
+            if (i > 0 && rows[i] is not InfoBar)
+                stack.Children.Add(new Border { Height = 1, Background = WindowPalette.SurfaceStroke.Brush });
+            stack.Children.Add(rows[i]);
+        }
+        return new Border
+        {
+            Child = stack,
+            CornerRadius = new CornerRadius(9),
+            Padding = new Thickness(14, 12, 14, 12),
+            Background = WindowPalette.Surface.Brush,
+            BorderBrush = WindowPalette.SurfaceStroke.Brush,
+            BorderThickness = new Thickness(1)
+        };
+    }
+
+    private static Grid SectionRow(CheckBox choice, string detail, TextBlock? size = null)
+    {
+        var row = new Grid { ColumnSpacing = 12 };
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var left = new StackPanel { Spacing = 2 };
+        left.Children.Add(choice);
+        var description = MutedText(detail);
+        description.Margin = new Thickness(28, 0, 0, 0);
+        left.Children.Add(description);
+        Grid.SetColumn(left, 0);
+        row.Children.Add(left);
+
         if (size is not null)
         {
-            size.Margin = margin;
-            content.Children.Add(size);
+            size.FontSize = 12;
+            size.Foreground = WindowPalette.Muted.Brush;
+            size.VerticalAlignment = VerticalAlignment.Top;
+            size.HorizontalAlignment = HorizontalAlignment.Right;
+            size.Margin = new Thickness(0, 6, 0, 0);
+            Grid.SetColumn(size, 1);
+            row.Children.Add(size);
         }
-        return content;
+        return row;
     }
 
     private static TextBlock Text(string message) => new() { Text = message, TextWrapping = TextWrapping.Wrap };
+    private static TextBlock MutedText(string message) => new()
+    {
+        Text = message,
+        FontSize = 12,
+        Foreground = WindowPalette.Muted.Brush,
+        TextWrapping = TextWrapping.Wrap
+    };
     private static string FormatBytes(long bytes) => bytes switch
     {
         >= 1_073_741_824 => $"{bytes / 1_073_741_824.0:F1} GB",

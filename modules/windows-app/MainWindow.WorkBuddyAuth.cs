@@ -36,7 +36,7 @@ public sealed partial class MainWindow
     private WorkBuddyAuthSection CreateWorkBuddyAuthSection(bool showHeading, Action<bool>? onBlockingChanged = null)
     {
         var container = new StackPanel { Spacing = 10 };
-        if (showHeading) container.Children.Add(Heading("WorkBuddy 账号"));
+        if (showHeading) container.Children.Add(Heading("WorkBuddy / CodeBuddy 账号"));
 
         var statusBadgeText = new TextBlock
         {
@@ -92,11 +92,11 @@ public sealed partial class MainWindow
         };
         container.Children.Add(sitePicker);
 
-        var inspectButton = new Button { Content = "检测登录状态" };
-        var loginButton = new Button { Content = "登录" };
-        var logoutButton = new Button { Content = "退出登录" };
-        var switchButton = new Button { Content = "切换账号" };
-        container.Children.Add(Row(inspectButton, loginButton, logoutButton, switchButton));
+        var loginButton = new Button { Content = "一键浏览器扫码登录" };
+        var inspectButton = new Button { Content = "刷新探测" };
+        var logoutButton = new Button { Content = "退出登录", Visibility = Visibility.Collapsed };
+        var terminalButton = new Button { Content = "终端手动登录" };
+        container.Children.Add(Row(loginButton, inspectButton, logoutButton, terminalButton));
 
         var cancelLoginButton = new Button { Content = "取消登录", Visibility = Visibility.Collapsed };
         var reopenBrowserButton = new Button { Content = "重新打开网页", Visibility = Visibility.Collapsed };
@@ -142,19 +142,6 @@ public sealed partial class MainWindow
             Visibility = Visibility.Collapsed
         };
         container.Children.Add(logBorder);
-
-        var terminalButton = new Button { Content = "终端手动登录" };
-        var fallbackContent = new StackPanel { Spacing = 8 };
-        fallbackContent.Children.Add(Muted("如果自动扫码授权受环境限制，可打开系统终端手动交互登录；完成后关闭终端并点击上方「检测登录状态」。"));
-        fallbackContent.Children.Add(terminalButton);
-        var fallbackExpander = new Expander
-        {
-            Header = "备选方案：打开系统「终端」手动登录",
-            Content = fallbackContent,
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-            HorizontalContentAlignment = HorizontalAlignment.Stretch
-        };
-        container.Children.Add(fallbackExpander);
 
         var accentStyle = Application.Current.Resources["AccentButtonStyle"] as Style;
         var logBuilder = new StringBuilder();
@@ -261,17 +248,23 @@ public sealed partial class MainWindow
             bool busy = activeTask is not null;
             bool loggingIn = activeTask == "login";
             bool blocking = activeTask is "login" or "logout" or "terminal";
+            bool loggedIn = currentStatus?.LoggedIn == true;
 
             ApplyStatus(currentStatus);
 
             sitePicker.IsEnabled = !busy;
-            inspectButton.IsEnabled = !busy;
             loginButton.IsEnabled = !busy;
-            logoutButton.IsEnabled = !busy;
-            switchButton.IsEnabled = !busy;
-            terminalButton.IsEnabled = !busy;
+            loginButton.Content = loggedIn ? "重新登录 / 切换账号" : "一键浏览器扫码登录";
+            loginButton.Style = accentStyle;
 
-            loginButton.Style = currentStatus?.LoggedIn == true ? null : accentStyle;
+            inspectButton.IsEnabled = !busy;
+            inspectButton.Content = activeTask == "probe" ? "探测中…" : "刷新探测";
+
+            logoutButton.IsEnabled = !busy;
+            logoutButton.Content = activeTask == "logout" ? "退出中…" : "退出登录";
+            logoutButton.Visibility = loggedIn ? Visibility.Visible : Visibility.Collapsed;
+
+            terminalButton.IsEnabled = !busy;
 
             bool hasUrl = capturedUrl is not null;
             cancelLoginButton.Visibility = loggingIn ? Visibility.Visible : Visibility.Collapsed;
@@ -474,12 +467,14 @@ public sealed partial class MainWindow
             await RunTaskAsync("probe", "正在检测 WorkBuddy CLI 与登录状态…", InspectCoreAsync);
 
         loginButton.Click += async (_, _) =>
-            await RunTaskAsync("login", $"正在准备{WorkBuddyAuthHelper.GetDisplayLabel(SelectedSite())}浏览器登录…",
-                (runId, token) => BrowserLoginCoreAsync(runId, token, switchAccount: false));
-
-        switchButton.Click += async (_, _) =>
-            await RunTaskAsync("login", $"正在准备切换至{WorkBuddyAuthHelper.GetDisplayLabel(SelectedSite())}账号…",
-                (runId, token) => BrowserLoginCoreAsync(runId, token, switchAccount: true));
+        {
+            bool switchAccount = currentStatus?.LoggedIn == true;
+            await RunTaskAsync("login",
+                switchAccount
+                    ? $"正在准备切换至{WorkBuddyAuthHelper.GetDisplayLabel(SelectedSite())}账号…"
+                    : $"正在准备{WorkBuddyAuthHelper.GetDisplayLabel(SelectedSite())}浏览器登录…",
+                (runId, token) => BrowserLoginCoreAsync(runId, token, switchAccount));
+        };
 
         logoutButton.Click += async (_, _) =>
             await RunTaskAsync("logout", "正在后台退出当前 WorkBuddy 账号…", LogoutCoreAsync);

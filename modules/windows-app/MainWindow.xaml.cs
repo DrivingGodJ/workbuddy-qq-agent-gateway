@@ -16,13 +16,12 @@ public sealed partial class MainWindow : Window
     private readonly DispatcherTimer monitor = new() { Interval = TimeSpan.FromSeconds(12) };
     private readonly DispatcherTimer qqStartupTimer = new() { Interval = TimeSpan.FromSeconds(1) };
     private TrayIcon? tray;
-    private bool workspaceReady, dialogOpen, starting, checking, stopping, quitting, manuallyStopped;
+    private bool workspaceReady, dialogOpen, starting, checking, quitting, manuallyStopped;
     private string? lastConnectError;
     private bool qqBannerDismissed;
     private DateTimeOffset qqWarningAfter = DateTimeOffset.MaxValue;
     private int missedQqChecks;
     private bool updatingDispatchSwitch, savingDispatch;
-    private bool pauseSnowLuma;
     private int monitorTicks;
     private string activeTab = "conversationsTabButton";
 
@@ -56,6 +55,7 @@ public sealed partial class MainWindow : Window
     private async void InitializeDesktop(object sender, RoutedEventArgs e)
     {
         Root.Loaded -= InitializeDesktop;
+        UpdateConnectionPill();
         try
         {
             bool startInBackground = Environment.GetCommandLineArgs()
@@ -133,9 +133,10 @@ public sealed partial class MainWindow : Window
 
     private async Task ConnectAsync()
     {
-        if (starting || quitting || stopping) return;
+        if (starting || quitting) return;
         starting = true;
         lastConnectError = null;
+        UpdateConnectionPill();
         try
         {
             await runtime.StartAsync();
@@ -148,7 +149,9 @@ public sealed partial class MainWindow : Window
             Welcome.Visibility = Visibility.Collapsed;
             ConversationTab.IsEnabled = QzoneTab.IsEnabled = StickersTab.IsEnabled = true;
             UpdateDispatchSwitch();
-            InspectorButton.IsEnabled = activeTab == "conversationsTabButton";
+            bool onConversations = activeTab == "conversationsTabButton";
+            InspectorButton.Visibility = onConversations ? Visibility.Visible : Visibility.Collapsed;
+            InspectorButton.IsEnabled = onConversations;
             SetupBanner.IsOpen = false;
             StatusBanner.IsOpen = false;
             _ = RefreshIntegrationAvailabilityAsync();
@@ -164,7 +167,11 @@ public sealed partial class MainWindow : Window
                 ShowSetup();
             }
         }
-        finally { starting = false; }
+        finally
+        {
+            starting = false;
+            UpdateConnectionPill();
+        }
     }
 
     private void NavigationClicked(object sender, RoutedEventArgs e)
@@ -173,7 +180,9 @@ public sealed partial class MainWindow : Window
         ConversationTab.IsChecked = activeTab == "conversationsTabButton";
         QzoneTab.IsChecked = activeTab == "qzoneButton";
         StickersTab.IsChecked = activeTab == "stickerGalleryButton";
-        InspectorButton.IsEnabled = ConversationTab.IsChecked == true;
+        bool onConversations = ConversationTab.IsChecked == true;
+        InspectorButton.Visibility = onConversations ? Visibility.Visible : Visibility.Collapsed;
+        InspectorButton.IsEnabled = onConversations && workspaceReady;
         ShowWorkspacePage();
     }
 
@@ -201,7 +210,20 @@ public sealed partial class MainWindow : Window
         }
         finally { updatingDispatchSwitch = false; }
     }
+    private void UpdateConnectionPill()
+    {
+        if (ConnectionPillButton is null || ConnectionPillDot is null || ConnectionPillText is null) return;
+        bool connected = runtime.Running;
+        ConnectionPillText.Text = connected ? "实时已连接" : "离线";
+        ConnectionPillButton.Background = connected ? WindowPalette.Positive.Brush : WindowPalette.Warning.Brush;
+        ConnectionPillButton.BorderBrush = connected ? WindowPalette.PositiveText.Brush : WindowPalette.WarningText.Brush;
+        ConnectionPillText.Foreground = connected ? WindowPalette.PositiveText.Brush : WindowPalette.WarningText.Brush;
+        ConnectionPillDot.Fill = connected ? WindowPalette.StatusGreen.Brush : WindowPalette.StatusOrange.Brush;
+    }
+
     private void InspectorClicked(object sender, RoutedEventArgs e) => ToggleInspector();
+
+    private async void ConnectionPillClicked(object sender, RoutedEventArgs e) => await RunUiActionAsync(() => OpenSettingsAsync(0));
 
     private async void RefreshClicked(object sender, RoutedEventArgs e)
     {
@@ -211,12 +233,18 @@ public sealed partial class MainWindow : Window
 
     private async void PreferencesClicked(object sender, RoutedEventArgs e) => await RunUiActionAsync(() => OpenSettingsAsync(0));
     private async void OnboardingClicked(object sender, RoutedEventArgs e) => await RunUiActionAsync(OpenOnboardingAsync);
+    private void DismissSetupBannerClicked(object sender, RoutedEventArgs e) => SetupBanner.IsOpen = false;
     private async void OpenLoginClicked(object sender, RoutedEventArgs e) => await RunUiActionAsync(() => ShowLocalWebAsync(GatewayRuntime.VncUri, "QQ 登录桌面"));
     private async void ProbeLoginClicked(object sender, RoutedEventArgs e) => await ProbeQqAsync(true);
+    private void DismissLoginBannerClicked(object sender, RoutedEventArgs e)
+    {
+        qqBannerDismissed = true;
+        LoginBanner.IsOpen = false;
+    }
 
     private async Task MonitorAsync()
     {
-        if (checking || starting || stopping || quitting || manuallyStopped || !settings.Configured) return;
+        if (checking || starting || quitting || manuallyStopped || !settings.Configured) return;
         checking = true;
         try
         {
@@ -225,7 +253,7 @@ public sealed partial class MainWindow : Window
                 if (File.Exists(GatewayRuntime.CodeBuddy)) await ConnectAsync();
                 return;
             }
-            if (++monitorTicks % 5 == 1 && !pauseSnowLuma) await runtime.ResumeSnowLumaAsync();
+            if (++monitorTicks % 5 == 1) await runtime.ResumeSnowLumaAsync();
             _ = RefreshIntegrationAvailabilityAsync();
             await ProbeQqAsync();
         }
@@ -233,7 +261,12 @@ public sealed partial class MainWindow : Window
         {
             if (!quitting) ShowStatus("服务检测失败", error.Message, InfoBarSeverity.Warning);
         }
-        finally { checking = false; }
+        finally
+        {
+            checking = false;
+            UpdateConnectionPill();
+            UpdateServiceStatusBar();
+        }
     }
 
     private async Task ProbeQqAsync(bool manual = false)
@@ -269,19 +302,6 @@ public sealed partial class MainWindow : Window
         StatusBanner.Severity = severity;
         StatusBanner.ActionButton = actionButton;
         StatusBanner.IsOpen = true;
-    }
-
-    private async Task StopGatewayAsync()
-    {
-        manuallyStopped = stopping = true;
-        liveEvents?.Cancel();
-        try { await runtime.StopAsync(); }
-        finally { stopping = false; }
-        UpdateDispatchSwitch();
-        ApplyPowerMode();
-        LoginBanner.IsOpen = false;
-        UpdateQqStartupBanner();
-        ClearIntegrationAvailability();
     }
 
     private bool desktopDisposed;

@@ -35,26 +35,45 @@
                 <StackPanel Orientation="Horizontal" Spacing="6" Margin="6,0" VerticalAlignment="Center">
                     <TextBlock Text="Agent 派发" VerticalAlignment="Center" />
                     <ToggleSwitch x:Name="DispatchSwitch" AutomationProperties.Name="Agent 派发总开关"
+                                  ToolTipService.ToolTip="关闭后仅记录 QQ 消息，不触发新的模型请求"
                                   MinWidth="0" OnContent="" OffContent="" IsEnabled="False" Toggled="DispatchToggled" />
                 </StackPanel>
+            </AppBarElementContainer>
+            <AppBarElementContainer VerticalAlignment="Center">
+                <Button x:Name="ConnectionPillButton" Click="ConnectionPillClicked"
+                        ToolTipService.ToolTip="点击查看网关与服务运行状态"
+                        Padding="10,4" CornerRadius="12" Margin="2,0" VerticalAlignment="Center" BorderThickness="1">
+                    <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                        <Ellipse x:Name="ConnectionPillDot" Width="7" Height="7" VerticalAlignment="Center" />
+                        <TextBlock x:Name="ConnectionPillText" Text="离线" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
+                    </StackPanel>
+                </Button>
             </AppBarElementContainer>
             <AppBarButton Icon="Refresh" Label="刷新" Click="RefreshClicked" />
             <AppBarButton x:Name="InspectorButton" Icon="View" Label="收起操作栏" Click="InspectorClicked" IsEnabled="False" />
             <AppBarButton Icon="Setting" Label="设置" Click="PreferencesClicked" />
         </CommandBar>
         </Grid>
-        <InfoBar x:Name="SetupBanner" Grid.Row="1" Margin="14,0,14,0" Title="尚未配置网关">
+        <InfoBar x:Name="SetupBanner" Grid.Row="1" Margin="14,0,14,0" IsClosable="False"
+                 Title="尚未配置网关"
+                 Message="检测到本机尚未配置网关服务，可通过图形化向导一键完成环境准备与登录。">
             <InfoBar.ActionButton>
                 <Button Content="打开安装向导" Click="OnboardingClicked" Style="{StaticResource AccentButtonStyle}" />
             </InfoBar.ActionButton>
+            <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,0,0,8">
+                <Button Content="稍后" Click="DismissSetupBannerClicked" />
+            </StackPanel>
         </InfoBar>
         <StackPanel Grid.Row="2" Margin="14,0,14,0">
             <InfoBar x:Name="QqStartupBanner" IsClosable="False" Title="正在等待 QQ 启动" />
             <InfoBar x:Name="LoginBanner" Severity="Warning" Title="QQ 小号尚未登录">
                 <InfoBar.ActionButton>
-                    <Button Content="打开 QQ 登录桌面" Click="OpenLoginClicked" Style="{StaticResource AccentButtonStyle}" />
+                    <Button Content="打开 QQ 登录桌面 (noVNC)" Click="OpenLoginClicked" Style="{StaticResource AccentButtonStyle}" />
                 </InfoBar.ActionButton>
-                <HyperlinkButton Content="重新检测" Click="ProbeLoginClicked" />
+                <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,0,0,8">
+                    <Button Content="重新检测" Click="ProbeLoginClicked" />
+                    <Button Content="稍后" Click="DismissLoginBannerClicked" />
+                </StackPanel>
             </InfoBar>
         </StackPanel>
         <InfoBar x:Name="StatusBanner" Grid.Row="3" Margin="14,0,14,0" />

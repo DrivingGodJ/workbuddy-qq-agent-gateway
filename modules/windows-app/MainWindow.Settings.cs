@@ -1,7 +1,10 @@
 using System.Diagnostics;
+using System.Net.Http.Headers;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -18,8 +21,6 @@ public sealed partial class MainWindow
     private static readonly Uri GitHubReleasesUri = new($"https://github.com/{GitHubRepository}/releases");
     private static readonly Uri GitHubLatestReleaseUri = new($"https://github.com/{GitHubRepository}/releases/latest");
     private static readonly Uri GitHubReleasesApiUri = new($"https://api.github.com/repos/{GitHubRepository}/releases?per_page=15");
-    private static readonly string[] SettingsPages =
-        ["服务与启动", "账号与登录", "人格与模型", "局域网面板", "智能家居与权限", "存储、日志与卸载"];
     private bool checkingUpdates;
     private Task<ReleaseCandidate?>? activeUpdateCheck;
 
@@ -56,12 +57,18 @@ public sealed partial class MainWindow
         var panel = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch };
         var scroller = Scroll(panel);
         scroller.Padding = new Thickness(18, 8, 10, 0);
-        var pages = NavigationPanel(190, scroller);
-        pages.Width = Math.Clamp(Root.ActualWidth - 90, 440, 790);
-        pages.Height = Math.Clamp(Root.ActualHeight - 180, 340, 510);
-        string[] icons = ["\uE713", "\uE77B", "\uE8D4", "\uE774", "\uE72E", "\uEDA2"];
-        for (int index = 0; index < SettingsPages.Length; index++)
-            pages.MenuItems.Add(NavigationItem(SettingsPages[index], index, icons[index]));
+        var pages = NavigationPanel(195, scroller);
+        pages.Width = Math.Clamp(Root.ActualWidth - 90, 460, 820);
+        pages.Height = Math.Clamp(Root.ActualHeight - 180, 360, 540);
+        pages.MenuItems.Add(new NavigationViewItemHeader { Content = "基础运行" });
+        pages.MenuItems.Add(NavigationItem("服务与启动", 0, "\uE713"));
+        pages.MenuItems.Add(NavigationItem("账号与登录", 1, "\uE77B"));
+        pages.MenuItems.Add(new NavigationViewItemHeader { Content = "智能与联动" });
+        pages.MenuItems.Add(NavigationItem("人格与模型", 2, "\uE8D4"));
+        pages.MenuItems.Add(NavigationItem("局域网面板", 3, "\uE774"));
+        pages.MenuItems.Add(NavigationItem("智能家居与权限", 4, "\uE72E"));
+        pages.MenuItems.Add(new NavigationViewItemHeader { Content = "存储与维护" });
+        pages.MenuItems.Add(NavigationItem("存储、日志与卸载", 5, "\uEDA2"));
         var dialog = CreateDialog("设置", pages);
         WorkBuddyAuthSection? activeAuthSection = null;
         pages.SelectionChanged += (_, args) =>
@@ -80,7 +87,8 @@ public sealed partial class MainWindow
                 _ => NativeMaintenancePage()
             };
         };
-        pages.SelectedItem = pages.MenuItems[selected];
+        pages.SelectedItem = pages.MenuItems.OfType<NavigationViewItem>()
+            .FirstOrDefault(item => item.Tag is int idx && idx == selected);
         try { await ShowDialogSafelyAsync(dialog); }
         finally { activeAuthSection?.Dispose(); }
     }
@@ -88,41 +96,73 @@ public sealed partial class MainWindow
     private StackPanel GeneralPage(ContentDialog dialog)
     {
         var page = Page("服务与启动");
-        var line = Body(runtime.Running ? "网关正在运行" : "网关未启动");
-        page.Children.Add(line);
-        page.Children.Add(Row(
-            ActionButton("启动", line, async () => { manuallyStopped = false; await ConnectAsync(); return runtime.Running ? "网关已启动" : (lastConnectError ?? "网关启动失败，请查看主窗口提示。"); }),
-            ActionButton("停止", line, async () => { await StopGatewayAsync(); return "网关已停止。"; }),
-            ActionButton("重启", line, async () => { await StopGatewayAsync(); manuallyStopped = false; await ConnectAsync(); return runtime.Running ? "网关已重新启动" : (lastConnectError ?? "网关启动失败。"); }),
-            Button("安装向导", async () => { dialog.Hide(); await NextDialogAsync(OpenOnboardingAsync); })));
-        var options = new[]
+        var accentStyle = Application.Current.Resources["AccentButtonStyle"] as Style;
+
+        page.Children.Add(Heading("启动与常驻"));
+        var startAtLoginToggle = SettingToggle("登录 Windows 后自启", settings.StartAtLogin);
+        var runInTrayToggle = SettingToggle("关闭主窗口时继续在托盘运行", settings.RunInTray);
+        var checkUpdatesToggle = SettingToggle("启动时检查更新", settings.CheckUpdates);
+        var keepAwakeToggle = SettingToggle("防止系统空闲休眠", settings.KeepAwake);
+        var keepWslToggle = SettingToggle("退出后保留 WSL 轻量引擎运行", settings.KeepWslEngineRunningAfterExit);
+        var generalStatus = Muted("");
+        bool updatingToggles = false;
+
+        startAtLoginToggle.Toggled += (_, _) =>
         {
-            SettingToggle("登录 Windows 后自启", settings.StartAtLogin),
-            SettingToggle("关闭主窗口时继续在托盘运行", settings.RunInTray),
-            SettingToggle("启动时检查更新", settings.CheckUpdates),
-            SettingToggle("防止系统空闲休眠", settings.KeepAwake),
-            SettingToggle("退出后保留 WSL 轻量引擎运行", settings.KeepWslEngineRunningAfterExit)
+            if (updatingToggles) return;
+            try
+            {
+                SetStartAtLogin(startAtLoginToggle.IsOn);
+                generalStatus.Text = startAtLoginToggle.IsOn ? "已开启登录 Windows 后自启。" : "已关闭登录 Windows 后自启。";
+            }
+            catch (Exception error)
+            {
+                updatingToggles = true;
+                try { startAtLoginToggle.IsOn = !startAtLoginToggle.IsOn; }
+                finally { updatingToggles = false; }
+                generalStatus.Text = error.Message;
+            }
         };
-        foreach (var item in options) page.Children.Add(item);
-        page.Children.Add(Muted($"退出网关时总会停止 SnowLuma。关闭引擎时仅停止本应用专用的 {DesktopSettings.WslDistro} 实例，不会影响你的其他 WSL 发行版。"));
-        page.Children.Add(ActionButton("保存启动设置", line, () =>
+        runInTrayToggle.Toggled += (_, _) =>
         {
-            settings.RunInTray = options[1].IsOn;
-            settings.CheckUpdates = options[2].IsOn;
-            settings.KeepAwake = options[3].IsOn;
-            settings.KeepWslEngineRunningAfterExit = options[4].IsOn;
-            SetStartAtLogin(options[0].IsOn);
+            if (updatingToggles) return;
+            settings.RunInTray = runInTrayToggle.IsOn;
+            settings.Save();
+        };
+        checkUpdatesToggle.Toggled += (_, _) =>
+        {
+            if (updatingToggles) return;
+            settings.CheckUpdates = checkUpdatesToggle.IsOn;
+            settings.Save();
+        };
+        keepAwakeToggle.Toggled += (_, _) =>
+        {
+            if (updatingToggles) return;
+            settings.KeepAwake = keepAwakeToggle.IsOn;
+            settings.Save();
             ApplyPowerMode();
-            return Task.FromResult("已保存启动设置。");
-        }));
+        };
+        keepWslToggle.Toggled += (_, _) =>
+        {
+            if (updatingToggles) return;
+            settings.KeepWslEngineRunningAfterExit = keepWslToggle.IsOn;
+            settings.Save();
+        };
+
+        foreach (var item in new[] { startAtLoginToggle, runInTrayToggle, checkUpdatesToggle, keepAwakeToggle, keepWslToggle })
+            page.Children.Add(item);
+        page.Children.Add(Muted("打开应用时会自动拉起网关与容器服务；关闭主窗口后可常驻系统托盘。\n退出软件时总会停止 SnowLuma 容器；默认同时关闭专用 WSL 轻量引擎，开启上方选项后仅保留轻量引擎运行。"));
+        page.Children.Add(generalStatus);
+
         page.Children.Add(Heading("软件更新"));
-        page.Children.Add(Muted($"当前版本 v{CurrentVersionText}"));
+        var versionLabel = Body($"当前版本 v{CurrentVersionText}");
+        versionLabel.VerticalAlignment = VerticalAlignment.Center;
         var updateStatus = Body("");
         Uri? latestReleaseUri = null;
         var downloadButton = new Button
         {
             Content = "前往下载",
-            Style = Application.Current.Resources["AccentButtonStyle"] as Style,
+            Style = accentStyle,
             Visibility = Visibility.Collapsed
         };
         downloadButton.Click += (_, _) =>
@@ -139,31 +179,36 @@ public sealed partial class MainWindow
                 downloadButton: downloadButton,
                 onReleaseFound: uri => latestReleaseUri = uri);
         };
-        page.Children.Add(Row(checkUpdatesButton, downloadButton));
+        var updateButtons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        updateButtons.Children.Add(checkUpdatesButton);
+        updateButtons.Children.Add(downloadButton);
+        var updateRow = new Grid { ColumnSpacing = 12 };
+        updateRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        updateRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(versionLabel, 0);
+        Grid.SetColumn(updateButtons, 1);
+        updateRow.Children.Add(versionLabel);
+        updateRow.Children.Add(updateButtons);
+        page.Children.Add(updateRow);
         page.Children.Add(updateStatus);
-        page.Children.Add(Heading("SnowLuma 容器"));
-        var containerStatus = Muted("");
-        page.Children.Add(InlineActions(
-            ActionButton("启动 / 恢复", containerStatus, async () =>
-            {
-                pauseSnowLuma = false;
-                await runtime.ManageSnowLumaAsync("start");
-                return "SnowLuma 已启动。";
-            }),
-            ActionButton("重启容器", containerStatus, async () =>
-            {
-                pauseSnowLuma = false;
-                await runtime.ManageSnowLumaAsync("restart");
-                return "SnowLuma 已重启。";
-            }),
-            ActionButton("停止容器", containerStatus, async () =>
-            {
-                pauseSnowLuma = true;
-                try { await runtime.ManageSnowLumaAsync("stop"); }
-                catch { pauseSnowLuma = false; throw; }
-                return "SnowLuma 已停止。";
-            })));
-        page.Children.Add(containerStatus);
+
+        page.Children.Add(Heading("安装与引导"));
+        var onboardingHint = Muted("如需重新体检环境、调整账号或初始化新机器配置，可随时打开安装向导。");
+        onboardingHint.VerticalAlignment = VerticalAlignment.Center;
+        var reopenOnboardingButton = Button("重新打开安装向导", async () =>
+        {
+            dialog.Hide();
+            await NextDialogAsync(OpenOnboardingAsync);
+        });
+        reopenOnboardingButton.VerticalAlignment = VerticalAlignment.Center;
+        var onboardingRow = new Grid { ColumnSpacing = 12 };
+        onboardingRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        onboardingRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(onboardingHint, 0);
+        Grid.SetColumn(reopenOnboardingButton, 1);
+        onboardingRow.Children.Add(onboardingHint);
+        onboardingRow.Children.Add(reopenOnboardingButton);
+        page.Children.Add(onboardingRow);
         return page;
     }
 
@@ -174,34 +219,101 @@ public sealed partial class MainWindow
         page.Children.Add(authSection.Root);
         var section = authSection;
         page.Loaded += (_, _) => section.StartAutoProbe();
-        page.Children.Add(Heading("QQ 小号与 SnowLuma"));
-        var qq = Body(settings.Configured ? $"管理员 {settings.OwnerQq} · 机器人 {settings.BotQq}" : "请先完成安装向导。");
+        page.Children.Add(Heading("QQ 小号 & SnowLuma 容器"));
+        var qq = Body(settings.Configured
+            ? $"OneBot {(qqOnline ? "已连通" : "未连接")} · 管理员 {settings.OwnerQq} · 机器人 {settings.BotQq}"
+            : "请先完成安装向导。");
         page.Children.Add(qq);
         page.Children.Add(Row(
             Button("打开 QQ 扫码桌面 (noVNC)", () => ShowLocalWebAsync(GatewayRuntime.VncUri, "QQ 登录桌面")),
-            Button("打开 SnowLuma 管理页", () => ShowLocalWebAsync(GatewayRuntime.AdminUri, "SnowLuma 管理页"))));
-        page.Children.Add(ActionButton("重新检测 QQ", qq, QqStatusAsync));
+            Button("打开 SnowLuma 管理页", () => ShowLocalWebAsync(GatewayRuntime.AdminUri, "SnowLuma 管理页")),
+            ActionButton("重新检测 QQ", qq, QqStatusAsync)));
         return page;
     }
 
     private StackPanel LanPage()
     {
         var page = Page("局域网面板");
-        var enabled = SettingToggle("启用局域网面板", false);
-        var port = Field("端口", "3790");
-        var password = new PasswordBox { Header = "面板密码", PlaceholderText = "6–128 位，留空保留已保存的密码" };
+        var accentStyle = Application.Current.Resources["AccentButtonStyle"] as Style;
         var state = Body("");
-        var address = new StackPanel { Spacing = 4 };
+        var enabled = SettingToggle("向同一 Wi-Fi / 局域网设备开放网页面板", false);
+        var port = Field("监听端口", "3790");
+
+        page.Children.Add(Heading("局域网广播控制面板"));
+        page.Children.Add(enabled);
+        page.Children.Add(port);
+        page.Children.Add(Muted("支持在手机、平板或其他电脑浏览器中输入独立密码登录，调整模型、人格、开关与查看今日空间；OneBot 回调和本页开关仅限本机操作。"));
+
+        page.Children.Add(Heading("访问密码"));
+        var password = new PasswordBox
+        {
+            Header = "访问密码（留空则沿用已保存密码）",
+            PlaceholderText = "输入 6–128 位局域网访问密码"
+        };
+        var generatedRow = new Grid { ColumnSpacing = 8, Visibility = Visibility.Collapsed };
+        generatedRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        generatedRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var generatedLabel = new TextBlock
+        {
+            FontFamily = new Microsoft.UI.Xaml.Media.FontFamily("Consolas"),
+            FontSize = 12,
+            IsTextSelectionEnabled = true,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var copyGeneratedButton = Button("复制密码", () =>
+        {
+            if (password.Password.Length > 0) TryCopy(password.Password, state, "已复制新密码到剪贴板。");
+            return Task.CompletedTask;
+        });
+        Grid.SetColumn(generatedLabel, 0);
+        Grid.SetColumn(copyGeneratedButton, 1);
+        generatedRow.Children.Add(generatedLabel);
+        generatedRow.Children.Add(copyGeneratedButton);
+
+        var generatePasswordButton = Button("一键生成强密码", () =>
+        {
+            const string alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+            var chars = new char[12];
+            for (int i = 0; i < chars.Length; i++)
+                chars[i] = alphabet[RandomNumberGenerator.GetInt32(alphabet.Length)];
+            var generated = new string(chars);
+            password.Password = generated;
+            generatedLabel.Text = $"新生成密码：{generated}";
+            generatedRow.Visibility = Visibility.Visible;
+            return Task.CompletedTask;
+        });
+        generatePasswordButton.VerticalAlignment = VerticalAlignment.Bottom;
+        var passwordRow = new Grid { ColumnSpacing = 8 };
+        passwordRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        passwordRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(password, 0);
+        Grid.SetColumn(generatePasswordButton, 1);
+        passwordRow.Children.Add(password);
+        passwordRow.Children.Add(generatePasswordButton);
+        page.Children.Add(passwordRow);
+        page.Children.Add(generatedRow);
+
+        var addressHeading = Heading("可访问的局域网网址");
+        addressHeading.Visibility = Visibility.Collapsed;
+        var address = new StackPanel { Spacing = 6 };
         Button? save = null;
+        Button? revokeButton = null;
         void Show(JsonElement info)
         {
             enabled.IsOn = info.GetProperty("enabled").GetBoolean();
             port.Text = info.GetProperty("port").ToString();
+            int activeSessions = info.TryGetProperty("activeSessions", out var sessionsProp) && sessionsProp.TryGetInt32(out var s) ? s : 0;
             var lastError = info.TryGetProperty("lastError", out var errProp) && errProp.ValueKind == JsonValueKind.String
                 ? errProp.GetString() : null;
-            state.Text = info.GetProperty("running").GetBoolean()
-                ? $"局域网面板运行中 · {info.GetProperty("activeSessions")} 个设备已登录"
-                : (enabled.IsOn && !string.IsNullOrWhiteSpace(lastError) ? "局域网面板启动失败 · " + lastError : "局域网面板未启用");
+            bool running = info.GetProperty("running").GetBoolean();
+            state.Text = running
+                ? $"广播运行中 · 当前已登录设备数：{activeSessions}"
+                : (enabled.IsOn && !string.IsNullOrWhiteSpace(lastError) ? "局域网面板启动失败 · " + lastError : "已关闭");
+            if (revokeButton is not null)
+            {
+                revokeButton.Content = $"踢出所有已登录设备 ({activeSessions})";
+                revokeButton.Visibility = activeSessions > 0 ? Visibility.Visible : Visibility.Collapsed;
+            }
             address.Children.Clear();
             foreach (var item in info.GetProperty("urls").EnumerateArray())
             {
@@ -212,42 +324,67 @@ public sealed partial class MainWindow
                     _ => null
                 };
                 if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https")) continue;
-                address.Children.Add(Row(Button(uri.AbsoluteUri, () => { TryOpenExternal(uri, state); return Task.CompletedTask; }),
-                    Button("复制", () => { TryCopy(uri.AbsoluteUri, state, "已复制面板地址。"); return Task.CompletedTask; })));
+                var urlText = new TextBlock
+                {
+                    Text = uri.AbsoluteUri,
+                    FontFamily = new Microsoft.UI.Xaml.Media.FontFamily("Consolas"),
+                    FontSize = 12,
+                    IsTextSelectionEnabled = true,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                var copyBtn = Button("复制", () => { TryCopy(uri.AbsoluteUri, state, $"已复制地址：{uri.AbsoluteUri}"); return Task.CompletedTask; });
+                var openBtn = Button("打开", () => { TryOpenExternal(uri, state); return Task.CompletedTask; });
+                var urlRow = new Grid { ColumnSpacing = 8 };
+                urlRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                urlRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                urlRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                Grid.SetColumn(urlText, 0);
+                Grid.SetColumn(copyBtn, 1);
+                Grid.SetColumn(openBtn, 2);
+                urlRow.Children.Add(urlText);
+                urlRow.Children.Add(copyBtn);
+                urlRow.Children.Add(openBtn);
+                address.Children.Add(urlRow);
             }
+            addressHeading.Visibility = running || address.Children.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
             if (save is not null) save.IsEnabled = true;
         }
-        page.Children.Add(enabled);
-        page.Children.Add(port);
-        page.Children.Add(password);
+
+        var readButton = ActionButton("读取当前设置", state, async () =>
+        {
+            Show(await runtime.ApiAsync("/api/lan-panel/status"));
+            return state.Text;
+        });
+        revokeButton = ActionButton("踢出所有已登录设备", state, async () =>
+        {
+            Show(await runtime.ApiAsync("/api/lan-panel/config", new { revokeSessions = true }));
+            return state.Text;
+        });
+        revokeButton.Visibility = Visibility.Collapsed;
         save = ActionButton("保存并应用", state, async () =>
-            {
-                if (!int.TryParse(port.Text, out int number) || number is < 1024 or > 65535 || number == GatewayRuntime.CallbackPort)
-                    throw new ArgumentException("请填写 1024–65535 的可用端口。");
-                Show(await runtime.ApiAsync("/api/lan-panel/config", new { enabled = enabled.IsOn, port = number, password = password.Password }));
-                password.Password = "";
-                return state.Text;
-            });
-        page.Children.Add(InlineActions(save,
-            ActionButton("读取当前设置", state, async () => { Show(await runtime.ApiAsync("/api/lan-panel/status")); return state.Text; }),
-            Button("生成强密码", () =>
-            {
-                password.Password = Convert.ToHexString(RandomNumberGenerator.GetBytes(10)).ToLowerInvariant();
-                return Task.CompletedTask;
-            }),
-            Button("复制密码", () =>
-            {
-                if (password.Password.Length > 0) TryCopy(password.Password, state, "已复制输入框中的密码。");
-                return Task.CompletedTask;
-            }),
-            ActionButton("踢出已登录设备", state, async () =>
-            {
-                Show(await runtime.ApiAsync("/api/lan-panel/config", new { revokeSessions = true }));
-                return state.Text;
-            })));
-        page.Children.Add(state);
-        page.Children.Add(address);
+        {
+            if (!int.TryParse(port.Text, out int number) || number is < 1024 or > 65535 || number == GatewayRuntime.CallbackPort)
+                throw new ArgumentException("请填写 1024–65535 的可用端口。");
+            Show(await runtime.ApiAsync("/api/lan-panel/config", new { enabled = enabled.IsOn, port = number, password = password.Password }));
+            password.Password = "";
+            generatedRow.Visibility = Visibility.Collapsed;
+            return state.Text;
+        });
+        save.Style = accentStyle;
         save.IsEnabled = false;
+
+        var leftLanActions = InlineActions(readButton, revokeButton);
+        var lanActionRow = new Grid { ColumnSpacing = 8 };
+        lanActionRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        lanActionRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(leftLanActions, 0);
+        Grid.SetColumn(save, 1);
+        lanActionRow.Children.Add(leftLanActions);
+        lanActionRow.Children.Add(save);
+        page.Children.Add(lanActionRow);
+        page.Children.Add(state);
+        page.Children.Add(addressHeading);
+        page.Children.Add(address);
         page.Loaded += async (_, _) =>
         {
             try { Show(await runtime.ApiAsync("/api/lan-panel/status")); }
@@ -259,30 +396,37 @@ public sealed partial class MainWindow
     private StackPanel PermissionsPage()
     {
         var page = Page("智能家居与权限");
+        var accentStyle = Application.Current.Resources["AccentButtonStyle"] as Style;
         AddCalendarSettings(page);
-        page.Children.Add(Heading("Home Assistant 与小爱音箱"));
-        var ha = Field("Home Assistant 地址", settings.HomeAssistantUrl, "http://192.168.x.x:8123");
-        var username = Field("Home Assistant 账号", settings.HomeAssistantUsername);
-        var password = new PasswordBox { Header = "Home Assistant 密码" };
-        var code = new PasswordBox { Header = "二步验证码", Visibility = Visibility.Collapsed };
-        var speaker = Picker("小爱音箱", [], "");
+
+        page.Children.Add(Heading("Home Assistant"));
+        page.Children.Add(Muted("绑定后，拥有家居权限的会话可以使用网关支持的设备，包括红外、按钮和小爱音箱。"));
+        var ha = Field("HA 地址 / IP（例如 192.168.1.10:8123）", settings.HomeAssistantUrl, "http://192.168.x.x:8123");
+        var username = Field("HA 账号", settings.HomeAssistantUsername);
+        var password = new PasswordBox { Header = "HA 密码（仅用于向本机 HA 换取长效令牌，绝不落盘）" };
+        var code = new PasswordBox { Header = "二步验证码（MFA / TOTP）", Visibility = Visibility.Collapsed };
+        var speaker = Picker("定时播报音箱", [], "");
         speaker.IsEnabled = false;
-        var weather = Field("问候天气地点", settings.SpeakerLocation);
-        var state = Body(homeAssistantAvailable ? "已连接 Home Assistant。" : "尚未连接或正在检查。");
+        var weather = Field("天气城市", settings.SpeakerLocation, "手动输入城市名，例如江阴");
+        var state = Body(homeAssistantAvailable
+            ? (speakerAvailable ? "小爱可用 · Home Assistant 已连接。" : "Home Assistant 已连接。")
+            : "尚未连接或正在检查。");
         var deviceState = Muted("");
         string? mfaFlow = null;
         bool applying = false;
         Button? disconnect = null;
         foreach (var control in new Control[] { ha, username, password, code }) page.Children.Add(control);
+
         void SetSpeakerOptions(IEnumerable<Choice> devices, string selected)
         {
-            var choices = new List<Choice> { new("", "自动选择") };
+            var choices = new List<Choice> { new("", "自动选择可用音箱") };
             choices.AddRange(devices);
             if (selected.Length != 0 && !choices.Any(device => device.Value == selected))
                 choices.Add(new Choice(selected, selected + "（不可用）"));
             SetChoices(speaker, choices, selected);
         }
         SetSpeakerOptions([], settings.HomeAssistantSpeaker);
+
         async Task LoadSpeakersAsync()
         {
             speaker.IsEnabled = false;
@@ -298,7 +442,7 @@ public sealed partial class MainWindow
                 if (token != settings.HomeAssistantToken || url != settings.HomeAssistantUrl) return;
                 SetSpeakerOptions(devices, Selected(speaker));
                 speaker.IsEnabled = true;
-                deviceState.Text = devices.Length == 0 ? "未找到小爱音箱。" : "";
+                deviceState.Text = devices.Length == 0 ? "未找到小爱音箱。" : $"共发现 {devices.Length} 个可用的小爱音箱。";
             }
             catch (Exception)
             {
@@ -306,6 +450,7 @@ public sealed partial class MainWindow
                     deviceState.Text = "无法读取音箱列表。";
             }
         }
+
         async Task SaveSpeakerSettingsAsync(string baseUrl, string token, string speakerId, string location)
         {
             var status = await runtime.ApiAsync("/api/desktop/home-assistant", new { baseUrl, token, speaker = speakerId, weather = location });
@@ -316,6 +461,7 @@ public sealed partial class MainWindow
             integrationRevision++;
             SetIntegrationAvailability(calendarAvailable, IsTrue(status, "ready"), IsTrue(status, "speakerReady"));
         }
+
         void ResetMfa()
         {
             mfaFlow = null;
@@ -324,7 +470,15 @@ public sealed partial class MainWindow
             password.Password = code.Password = "";
             if (disconnect is not null) disconnect.Content = "断开";
         }
-        var connect = ActionButton("登录并保存", state, async () =>
+
+        var refreshDevicesButton = ActionButton("刷新设备列表", deviceState, async () =>
+        {
+            if (!runtime.Running) return "请先等待网关启动。";
+            if (settings.HomeAssistantToken.Length == 0) return "请先登录 Home Assistant。";
+            await LoadSpeakersAsync();
+            return deviceState.Text.Length > 0 ? deviceState.Text : "设备列表已刷新。";
+        });
+        var connect = ActionButton("登录 HA 并获取设备", state, async () =>
         {
             if (applying) return "正在连接 Home Assistant。";
             if (!runtime.Running) throw new InvalidOperationException("请先启动网关。");
@@ -346,7 +500,7 @@ public sealed partial class MainWindow
                 {
                     password.Password = "";
                     if (disconnect is not null) disconnect.Content = "取消二步验证";
-                    return "请输入二步验证码，再点「登录并保存」。";
+                    return "请输入二步验证码，再点「登录 HA 并获取设备」。";
                 }
 
                 var token = login.Token ?? throw new IOException("Home Assistant 未返回登录凭证。");
@@ -357,10 +511,12 @@ public sealed partial class MainWindow
                 ResetMfa();
                 SetSpeakerOptions([], speakerId);
                 await LoadSpeakersAsync();
-                return "已连接 Home Assistant。";
+                return "已连接 Home Assistant 并获取设备。";
             }
             finally { applying = false; }
         });
+        connect.Style = accentStyle;
+
         disconnect = ActionButton("断开", state, async () =>
         {
             if (applying) return "正在连接 Home Assistant。";
@@ -385,23 +541,80 @@ public sealed partial class MainWindow
             }
             finally { applying = false; }
         });
-        page.Children.Add(Row(connect, disconnect));
-        page.Children.Add(state);
+
+        var rightHaActions = InlineActions(refreshDevicesButton, connect);
+        var haActionRow = new Grid { ColumnSpacing = 8 };
+        haActionRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        haActionRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(disconnect, 0);
+        Grid.SetColumn(rightHaActions, 1);
+        haActionRow.Children.Add(disconnect);
+        haActionRow.Children.Add(rightHaActions);
+        page.Children.Add(haActionRow);
+
+        page.Children.Add(Heading("小爱定时播报"));
         page.Children.Add(speaker);
-        page.Children.Add(weather);
-        page.Children.Add(ActionButton("保存小爱设置", deviceState, async () =>
+        page.Children.Add(Muted("这里仅设置定时播报用的音箱。聊天时可以指定任意受支持的小爱音箱。"));
+        var testSpeakButton = ActionButton("试播", deviceState, async () =>
         {
-            if (applying || !speaker.IsEnabled) return "请先连接 Home Assistant。";
+            if (settings.HomeAssistantToken.Length == 0 || settings.HomeAssistantUrl.Length == 0)
+                return "请先登录 Home Assistant。";
+            var selectedId = Selected(speaker);
+            if (string.IsNullOrWhiteSpace(selectedId))
+            {
+                var available = (speaker.ItemsSource as IEnumerable<Choice>)?
+                    .FirstOrDefault(c => !string.IsNullOrWhiteSpace(c.Value));
+                selectedId = available?.Value ?? "";
+            }
+            if (!Regex.IsMatch(selectedId, @"^notify\.xiaomi_[a-z0-9_]+_play_text_a_[0-9]+_[0-9]+$"))
+                return "尚未发现可用的小米小爱播放文本实体。";
+            var baseUri = HomeAssistantLogin.BaseUri(settings.HomeAssistantUrl);
+            using var handler = new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false };
+            using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(10) };
+            using var req = new HttpRequestMessage(HttpMethod.Post, new Uri(baseUri, "api/services/notify/send_message"));
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", settings.HomeAssistantToken);
+            req.Content = new StringContent(
+                JsonSerializer.Serialize(new { entity_id = selectedId, message = $"你好，{AgentName}已成功连接小爱音箱" }),
+                Encoding.UTF8,
+                "application/json");
+            using var resp = await http.SendAsync(req);
+            if (!resp.IsSuccessStatusCode)
+                return $"试播请求失败：HTTP {(int)resp.StatusCode}，请检查音箱实体是否在线。";
+            return "已发送试播文本，请听音箱是否播报。";
+        });
+        page.Children.Add(testSpeakButton);
+        page.Children.Add(deviceState);
+
+        page.Children.Add(Heading("播报天气（可选）"));
+        page.Children.Add(weather);
+        page.Children.Add(Muted("请手动输入城市名。保存时匹配天气位置，留空则不播报天气。"));
+
+        page.Children.Add(Heading("连接状态与保存"));
+        page.Children.Add(state);
+        var saveAllButton = ActionButton("保存并应用", state, async () =>
+        {
+            if (applying) return "正在保存…";
+            if (!runtime.Running) throw new InvalidOperationException("请先启动网关。");
+            if (settings.HomeAssistantToken.Length == 0) return "请先登录 Home Assistant。";
             applying = true;
             try
             {
-                await SaveSpeakerSettingsAsync(settings.HomeAssistantUrl, settings.HomeAssistantToken, Selected(speaker), weather.Text.Trim());
+                var uri = HomeAssistantLogin.BaseUri(ha.Text.Length > 0 ? ha.Text : settings.HomeAssistantUrl);
+                var baseUrl = uri.AbsoluteUri.TrimEnd('/');
+                await SaveSpeakerSettingsAsync(baseUrl, settings.HomeAssistantToken, Selected(speaker), weather.Text.Trim());
+                settings.HomeAssistantUsername = username.Text.Trim();
                 settings.Save();
-                return "已保存。";
+                return speakerAvailable ? "已保存并应用。Home Assistant 与小爱播报可用。" : "已保存并应用。";
             }
             finally { applying = false; }
-        }));
-        page.Children.Add(deviceState);
+        });
+        saveAllButton.Style = accentStyle;
+        var saveRow = new Grid();
+        saveRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        saveRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(saveAllButton, 1);
+        saveRow.Children.Add(saveAllButton);
+        page.Children.Add(saveRow);
         page.Loaded += async (_, _) => await LoadSpeakersAsync();
         return page;
     }

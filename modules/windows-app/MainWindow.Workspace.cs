@@ -44,7 +44,9 @@ public sealed partial class MainWindow
     private TextBlock contextLinkPillText = null!, conversationErrorText = null!;
     private Button conversationRetryButton = null!;
     private ScrollViewer messageScroll = null!;
-    private TextBlock centerTitle = null!, centerSubtitle = null!, activity = null!, services = null!, inspectorTitle = null!;
+    private TextBlock centerTitle = null!, centerSubtitle = null!, activity = null!, inspectorTitle = null!;
+    private Microsoft.UI.Xaml.Shapes.Ellipse hubStatusDot = null!, qqStatusDot = null!, workBuddyStatusDot = null!;
+    private Button hubStatusButton = null!, qqStatusButton = null!, workBuddyStatusButton = null!;
     private TextBox search = null!, composer = null!;
     private Button send = null!, jumpLatest = null!, showSidebar = null!;
     private ContentControl inspectorPanel = null!;
@@ -212,7 +214,9 @@ public sealed partial class MainWindow
                 : narrow || i == 1 ? new GridLength(1, GridUnitType.Star) : new GridLength(i == 0 ? 244 : 350);
         }
         showSidebar.Visibility = narrow ? Visibility.Visible : Visibility.Collapsed;
+        InspectorButton.Visibility = Visibility.Visible;
         InspectorButton.Label = narrow ? "详情" : inspectorOpen ? "收起操作栏" : "展开操作栏";
+        ToolTipService.SetToolTip(InspectorButton, inspectorOpen ? "隐藏右侧会话操作栏" : "固定显示右侧会话操作栏");
     }
 
     private void ToggleInspector()
@@ -338,11 +342,13 @@ public sealed partial class MainWindow
         DispatcherQueue.TryEnqueue(() =>
         {
             renderQueued = false;
+            UpdateConnectionPill();
             UpdateDispatchSwitch();
             NotifyModelCatalogChanged();
             var stickers = gatewayState.Get("qq").Get("stickers");
             var count = stickers.Get("items").Items().Count() + stickers.Get("candidates").Items().Count();
-            StickersTab.Content = count > 0 ? $"表情包 ({count})" : "表情包";
+            StickersTab.Content = gatewayState is not null ? $"表情包 ({count})" : "表情包";
+            UpdateServiceStatusBar();
             switch (activeTab)
             {
                 case "qzoneButton": RenderQzone(); break;
@@ -383,11 +389,97 @@ public sealed partial class MainWindow
         At(panel, search, 1);
         navigation = new StackPanel { Spacing = 4 };
         At(panel, Scroll(navigation), 2);
-        services = Muted("Hub · 检查中");
-        At(panel, services, 3);
+        At(panel, BuildBottomServiceBar(), 3);
         sidebarTitle.Children[1].Visibility = Visibility.Collapsed;
         panel.SizeChanged += (_, _) => sidebarTitle.Children[1].Visibility = narrow && CurrentTarget is not null ? Visibility.Visible : Visibility.Collapsed;
         return panel;
+    }
+
+    private Grid BuildBottomServiceBar()
+    {
+        var bar = new Grid { ColumnSpacing = 6 };
+        bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        (Button Button, Microsoft.UI.Xaml.Shapes.Ellipse Dot) CreateIndicator(string title, int tabIndex)
+        {
+            var dot = new Microsoft.UI.Xaml.Shapes.Ellipse
+            {
+                Width = 7,
+                Height = 7,
+                Fill = WindowPalette.Muted.Brush,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            var text = new TextBlock
+            {
+                Text = title,
+                FontSize = 11.5,
+                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            var content = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 5,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            content.Children.Add(dot);
+            content.Children.Add(text);
+            var button = new Button
+            {
+                Content = content,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                HorizontalContentAlignment = HorizontalAlignment.Center,
+                Padding = new Thickness(6, 5, 6, 5),
+                CornerRadius = new CornerRadius(6),
+                Background = WindowPalette.Surface.Brush,
+                BorderBrush = WindowPalette.SurfaceStroke.Brush,
+                BorderThickness = new Thickness(1)
+            };
+            button.Click += async (_, _) => await RunUiActionAsync(() => OpenSettingsAsync(tabIndex));
+            return (button, dot);
+        }
+
+        (hubStatusButton, hubStatusDot) = CreateIndicator("Hub", 0);
+        (qqStatusButton, qqStatusDot) = CreateIndicator("QQ", 1);
+        (workBuddyStatusButton, workBuddyStatusDot) = CreateIndicator("WorkBuddy", 1);
+
+        Grid.SetColumn(hubStatusButton, 0);
+        Grid.SetColumn(qqStatusButton, 1);
+        Grid.SetColumn(workBuddyStatusButton, 2);
+        bar.Children.Add(hubStatusButton);
+        bar.Children.Add(qqStatusButton);
+        bar.Children.Add(workBuddyStatusButton);
+        UpdateServiceStatusBar(0);
+        return bar;
+    }
+
+    private void UpdateServiceStatusBar(int? activeWorkers = null)
+    {
+        if (hubStatusDot is null || qqStatusDot is null || workBuddyStatusDot is null) return;
+        int workers = activeWorkers ?? Targets().Count(x => !x.Source && x.Busy);
+
+        hubStatusDot.Fill = runtime.Running
+            ? WindowPalette.StatusGreen.Brush
+            : (starting ? WindowPalette.StatusOrange.Brush : WindowPalette.StatusRed.Brush);
+        ToolTipService.SetToolTip(hubStatusButton,
+            $"Hub · {(runtime.Running ? "运行中" : starting ? "连接中…" : "离线")}（点击打开服务与启动设置）");
+
+        qqStatusDot.Fill = !runtime.Running
+            ? WindowPalette.Muted.Brush
+            : (qqOnline ? WindowPalette.StatusGreen.Brush : WindowPalette.StatusRed.Brush);
+        ToolTipService.SetToolTip(qqStatusButton,
+            $"QQ / OneBot · {(qqOnline ? "已连接" : "离线")}（点击打开账号与登录）");
+
+        workBuddyStatusDot.Fill = !runtime.Running
+            ? WindowPalette.Muted.Brush
+            : (lastWorkBuddyAuthStatus is { LoggedIn: false }
+                ? WindowPalette.StatusOrange.Brush
+                : (workers > 0 ? WindowPalette.StatusBlue.Brush : WindowPalette.StatusGreen.Brush));
+        ToolTipService.SetToolTip(workBuddyStatusButton,
+            $"WorkBuddy · {(workers > 0 ? $"{workers} 个会话处理中" : "空闲")}（点击打开账号与登录）");
     }
 
     private Grid BuildConversation()

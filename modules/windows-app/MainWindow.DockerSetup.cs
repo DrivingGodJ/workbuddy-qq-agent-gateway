@@ -22,7 +22,12 @@ public sealed partial class MainWindow
         Action<SetupProgress> progress, TextBlock message)
     {
         var panel = new StackPanel { Spacing = 6 };
-        panel.Children.Add(Heading("WSL 2（必须先安装最新版）"));
+        panel.Children.Add(new TextBlock
+        {
+            Text = "WSL 2（必须先安装最新版）",
+            FontSize = 15,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold
+        });
         var state = Body("正在检测 WSL 2 版本…");
         var statusGeneration = 0;
         panel.Children.Add(state);
@@ -66,7 +71,12 @@ public sealed partial class MainWindow
         Action<SetupProgress> progress, TextBlock message)
     {
         var panel = new StackPanel { Spacing = 6 };
-        panel.Children.Add(Heading($"WSL 轻量容器引擎（{DesktopSettings.WslDistro}）"));
+        panel.Children.Add(new TextBlock
+        {
+            Text = $"WSL 轻量容器引擎（{DesktopSettings.WslDistro}）",
+            FontSize = 15,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold
+        });
         panel.Children.Add(Muted($"免 Docker Desktop，仅创建独立的极简 WSL 2 容器引擎 {DesktopSettings.WslDistro}（低内存、无常驻界面、独立隔离、自动启停）。"));
 
         var state = Body(WslEngineSetup.IsDistroRegistered()

@@ -102,7 +102,7 @@ public sealed partial class MainWindow
             x.Data.Count("subscriptionCount"), x.Data.Count("failedSubscriberCount"), x.Data.Count("pendingSubscriberCount"))))
             + "|" + selectedTarget + "|" + query;
         var workers = targets.Count(x => !x.Source && x.Busy);
-        services.Text = $"Hub                    {(runtime.Running ? "运行中" : "离线")}\nQQ / OneBot      {(qqOnline ? "已连接" : "离线")}\nWorkBuddy       {(workers > 0 ? $"{workers} 个会话处理中" : "空闲")}";
+        UpdateServiceStatusBar(workers);
         if (signature == lastNavigation) return;
         lastNavigation = signature;
         navigation.Children.Clear();

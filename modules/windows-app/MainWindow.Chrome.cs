@@ -25,11 +25,22 @@ internal sealed class WindowPalette(Color light, Color dark)
     internal static readonly WindowPalette SelectedStroke = Pair(0x9DB9CB, 0x36687F);
     internal static readonly WindowPalette Positive = Pair(0xE1F3E9, 0x183831);
     internal static readonly WindowPalette PositiveText = Pair(0x136044, 0xA0DAB8);
+    internal static readonly WindowPalette Warning = Pair(0xFEF3C7, 0x3A2910);
+    internal static readonly WindowPalette WarningText = Pair(0xB45309, 0xFBBF24);
     internal static readonly WindowPalette Danger = Pair(0xA82838, 0xFFA8A8);
+    internal static readonly WindowPalette StatusGreen = Pair(0x16A34A, 0x4ADE80);
+    internal static readonly WindowPalette StatusOrange = Pair(0xD97706, 0xFBBF24);
+    internal static readonly WindowPalette StatusRed = Pair(0xDC2626, 0xF87171);
+    internal static readonly WindowPalette StatusBlue = Pair(0x2563EB, 0x60A5FA);
 
     internal static void Apply(bool darkTheme)
     {
-        foreach (var palette in new[] { Muted, Surface, SurfaceStroke, Selected, SelectedStroke, Positive, PositiveText, Danger })
+        foreach (var palette in new[]
+        {
+            Muted, Surface, SurfaceStroke, Selected, SelectedStroke,
+            Positive, PositiveText, Warning, WarningText, Danger,
+            StatusGreen, StatusOrange, StatusRed, StatusBlue
+        })
             palette.Update(darkTheme);
     }
 }
