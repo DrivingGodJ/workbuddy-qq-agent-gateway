@@ -43,15 +43,6 @@ internal sealed partial class GatewayRuntime(DesktopSettings settings) : IDispos
     public static string? Node => FindExecutable("node.exe",
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "nodejs", "node.exe"),
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "nodejs", "node.exe"));
-    private static string[] DockerRoots =>
-    [
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Docker", "Docker"),
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "DockerDesktop")
-    ];
-
-    public static string? DockerDesktop => DockerRoots.Select(root => Path.Combine(root, "Docker Desktop.exe")).FirstOrDefault(File.Exists);
-    public static string? Docker => DockerRoots.Select(root => Path.Combine(root, "resources", "bin", "docker.exe")).FirstOrDefault(File.Exists)
-        ?? FindExecutable("docker.exe", Path.Combine(DockerRoots[0], "resources", "bin", "docker.exe"));
 
     public async Task StartAsync()
     {
@@ -89,9 +80,9 @@ internal sealed partial class GatewayRuntime(DesktopSettings settings) : IDispos
             Set(start, "WORKBUDDY_QQ_WB_PYTHON", Python);
             Set(start, "WB_AGENT_CLI", CodeBuddy);
             Set(start, "WB_AGENT_SESSION_MAP_PATH", Path.Combine(RuntimeDirectory, "workbuddy-sessions.json"));
-            Set(start, "WORKBUDDY_QQ_DOCKER_CONTEXT", DesktopSettings.DockerContext);
+            Set(start, "WORKBUDDY_QQ_DOCKER_CONTEXT", DesktopSettings.WslDockerContext);
             Set(start, "WORKBUDDY_QQ_SNOWLUMA_CONTAINER", DesktopSettings.Container);
-            Set(start, "WORKBUDDY_QQ_DOCKER_PATH", Docker ?? "docker.exe");
+            Set(start, "WORKBUDDY_QQ_DOCKER_PATH", WslEngineSetup.WslExecutable);
             Set(start, "WORKBUDDY_QQ_ICLOUD_ID", settings.AppleId);
             Set(start, "WORKBUDDY_QQ_ICLOUD_PASSWORD", settings.ApplePassword);
             Set(start, "WORKBUDDY_QQ_HA_ENABLED", string.IsNullOrEmpty(settings.HomeAssistantToken) ? "0" : "1");
@@ -295,11 +286,12 @@ internal sealed partial class GatewayRuntime(DesktopSettings settings) : IDispos
 
     private async Task<string> PrepareSnowLumaCoreAsync(string image, Action<SetupProgress> progress, CancellationToken cancellation)
     {
-        progress(new("正在检查 Docker 的 Linux 引擎…"));
+        progress(new("正在启动并检查 WSL 轻量引擎（WorkBuddySnowLuma）…"));
+        await WslEngineSetup.EnsureRunningAsync(progress, cancellation);
         var docker = RequireDocker();
         var engine = await DockerAsync(docker, ["info", "--format", "{{.OSType}}"], cancellation: cancellation);
         if (!engine.Trim().Equals("linux", StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException("请将 Docker Desktop 切换到 Linux 容器。");
+            throw new InvalidOperationException("WSL 轻量引擎（WorkBuddySnowLuma）未返回 Linux 容器模式，请在安装向导重新检测。");
         var inspected = await TryDockerAsync(docker, ["inspect", "--format", "{{index .Config.Labels \"org.workbuddy.qq-gateway\"}}",
             DesktopSettings.Container], cancellation: cancellation);
         if (inspected is not null && inspected.Trim() != "windows")
@@ -321,17 +313,19 @@ internal sealed partial class GatewayRuntime(DesktopSettings settings) : IDispos
                 var message = candidate == MirrorSnowLumaImage ? "正在从南京大学镜像下载 SnowLuma" : "正在下载 SnowLuma 镜像";
                 progress(new(message + "…"));
                 if (await TryDockerAsync(docker, ["pull", candidate], minutes: 5,
-                        onOutputLine: SetupProgressOutput.ForDockerPull(message, progress), cancellation: cancellation) is null) continue;
+                        onOutputLine: SetupProgressOutput.ForDockerPull(message, progress),
+                        cancellation: cancellation) is null) continue;
                 selected = candidate;
                 break;
             }
-            if (selected is null) throw new IOException("SnowLuma 镜像拉取失败，请检查 Docker 网络或填写可用的本地镜像。");
+            if (selected is null) throw new IOException("SnowLuma 镜像拉取失败，请检查网络或填写可用的本地镜像。");
             progress(new("正在创建 SnowLuma 容器…"));
             foreach (var (name, _) in UninstallCleanup.Volumes)
             {
                 if (await TryDockerAsync(docker, ["volume", "inspect", name], cancellation: cancellation) is null)
                     await DockerAsync(docker, ["volume", "create", "--label",
-                        UninstallCleanup.OwnerLabel + "=" + UninstallCleanup.OwnerValue, name], cancellation: cancellation);
+                        UninstallCleanup.OwnerLabel + "=" + UninstallCleanup.OwnerValue, name],
+                        cancellation: cancellation);
             }
             var id = await CreateSnowLumaContainerAsync(docker, selected, cancellation);
             await WaitForSnowLumaAsync(docker, id.Trim(), cancellation);
@@ -347,6 +341,8 @@ internal sealed partial class GatewayRuntime(DesktopSettings settings) : IDispos
 
     public Task ManageSnowLumaAsync(string operation) => WithSnowLumaAsync(async cancellation =>
     {
+        if (operation is "start" or "restart")
+            await WslEngineSetup.EnsureRunningAsync(cancellation: cancellation);
         var docker = RequireDocker();
         var container = await FindOwnedSnowLumaAsync(docker, cancellation)
             ?? throw new InvalidOperationException("请在安装向导中准备 SnowLuma 容器。");
@@ -355,6 +351,8 @@ internal sealed partial class GatewayRuntime(DesktopSettings settings) : IDispos
 
     public Task ConfigureSnowLumaAsync(Action<SetupProgress> progress) => WithSnowLumaAsync(async cancellation =>
     {
+        progress(new("正在检查 WSL 轻量引擎（WorkBuddySnowLuma）…"));
+        await WslEngineSetup.EnsureRunningAsync(progress, cancellation);
         var docker = RequireDocker();
         if (string.IsNullOrEmpty(settings.Image)) throw new InvalidOperationException("请先在运行环境步骤准备 SnowLuma。");
         var owned = await FindOwnedSnowLumaAsync(docker, cancellation)
@@ -409,12 +407,42 @@ internal sealed partial class GatewayRuntime(DesktopSettings settings) : IDispos
         foreach (var change in changes) item[change.Key] = change.Value?.DeepClone();
     }
 
-    private static string RequireDocker() => Docker ?? throw new InvalidOperationException("请安装并启动 Docker Desktop 的 Linux 容器引擎。");
+    internal static string? ResolveDockerCommand() =>
+        File.Exists(WslEngineSetup.WslExecutable) ? WslEngineSetup.WslExecutable : null;
+
+    private static string RequireDocker() =>
+        ResolveDockerCommand() ?? throw new InvalidOperationException("未找到 wsl.exe。请先在安装向导中安装 WSL 2 与 WSL 轻量引擎（WorkBuddySnowLuma）。");
+
     internal static Task<string> DockerAsync(string docker, string[] args, int minutes = 1, string? stdin = null,
         Dictionary<string, string>? environment = null, Action<string>? onOutputLine = null,
-        CancellationToken cancellation = default, TimeSpan? timeout = null) =>
-        RunAsync(docker, ["--context", DesktopSettings.DockerContext, ..args], minutes, stdin, environment,
-            onOutputLine, cancellation, timeout);
+        CancellationToken cancellation = default, TimeSpan? timeout = null)
+    {
+        var wslEnvironment = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["WSL_UTF8"] = "1"
+        };
+        if (environment is { Count: > 0 })
+        {
+            var forwardedKeys = new List<string>();
+            foreach (var (key, value) in environment)
+            {
+                wslEnvironment[key] = value;
+                if (!string.Equals(key, "WSL_UTF8", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(key, "WSLENV", StringComparison.OrdinalIgnoreCase))
+                    forwardedKeys.Add(key);
+            }
+            if (forwardedKeys.Count > 0)
+            {
+                var existingWslEnv = Environment.GetEnvironmentVariable("WSLENV");
+                var existingParts = string.IsNullOrWhiteSpace(existingWslEnv)
+                    ? []
+                    : existingWslEnv.Split(':', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                wslEnvironment["WSLENV"] = string.Join(':', existingParts.Concat(forwardedKeys).Distinct(StringComparer.OrdinalIgnoreCase));
+            }
+        }
+        return RunAsync(docker, ["-d", DesktopSettings.WslDistro, "-u", "root", "--", "docker", ..args], minutes, stdin,
+            wslEnvironment, onOutputLine, cancellation, timeout);
+    }
 
     private static async Task<string?> TryDockerAsync(string docker, string[] args, int minutes = 1, Action<string>? onOutputLine = null,
         CancellationToken cancellation = default, TimeSpan? timeout = null)
@@ -481,7 +509,8 @@ internal sealed partial class GatewayRuntime(DesktopSettings settings) : IDispos
     {
         var start = new ProcessStartInfo(executable)
         {
-            WorkingDirectory = Gateway, UseShellExecute = false, CreateNoWindow = true,
+            WorkingDirectory = Directory.Exists(Gateway) ? Gateway : AppContext.BaseDirectory,
+            UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardOutput = true, RedirectStandardError = true,
             StandardOutputEncoding = System.Text.Encoding.UTF8, StandardErrorEncoding = System.Text.Encoding.UTF8
         };

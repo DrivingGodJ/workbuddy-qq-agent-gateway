@@ -9,14 +9,28 @@ internal sealed partial class GatewayRuntime
     private static readonly TimeSpan EngineProbeTimeout = TimeSpan.FromSeconds(4);
     private static readonly TimeSpan ContainerCommandTimeout = TimeSpan.FromSeconds(22);
 
-    public Task ResumeSnowLumaAsync(bool startDockerDesktop = false) => WithSnowLumaAsync(async cancellation =>
+    public Task ResumeSnowLumaAsync(bool startEngine = false) => WithSnowLumaAsync(async cancellation =>
     {
-        if (Docker is not { } docker) return false;
-        if (startDockerDesktop) await WaitForLinuxEngineAsync(docker, cancellation);
-        else if (string.IsNullOrEmpty(settings.Image)) return false;
+        if (ResolveDockerCommand() is not { } docker) return false;
+        if (!WslEngineSetup.IsDistroRegistered())
+        {
+            if (!startEngine || string.IsNullOrEmpty(settings.Image)) return false;
+        }
+
+        if (startEngine)
+        {
+            await WaitForLinuxEngineAsync(cancellation);
+        }
+        else
+        {
+            if (string.IsNullOrEmpty(settings.Image)) return false;
+            var probe = await TryDockerAsync(docker, ["info", "--format", "{{.OSType}}"],
+                cancellation: cancellation, timeout: EngineProbeTimeout);
+            if (!string.Equals(probe?.Trim(), "linux", StringComparison.OrdinalIgnoreCase)) return false;
+        }
 
         var container = await FindOwnedSnowLumaAsync(docker, cancellation);
-        if (startDockerDesktop && container is { State: "running" } running)
+        if (startEngine && container is { State: "running" } running)
             await EnsureQqStorageAsync(docker, running.Id, cancellation);
         if (container is null || container.Value.State is not ("created" or "exited")) return false;
         await ChangeContainerStateAsync(docker, ["start", container.Value.Id], cancellation);
@@ -24,55 +38,20 @@ internal sealed partial class GatewayRuntime
         return true;
     });
 
-    internal static async Task<bool> WaitForLinuxEngineAsync(string docker, CancellationToken cancellation = default)
-    {
-        async Task<bool> EngineReadyAsync(CancellationToken token)
-        {
-            var engine = await TryDockerAsync(docker, ["info", "--format", "{{.OSType}}"],
-                cancellation: token, timeout: EngineProbeTimeout);
-            if (engine is null) return false;
-            if (engine.Trim().Equals("linux", StringComparison.OrdinalIgnoreCase)) return true;
-            throw new InvalidOperationException("请将 Docker Desktop 切换到 Linux 容器。");
-        }
+    internal static Task<bool> WaitForLinuxEngineAsync(CancellationToken cancellation = default) =>
+        WslEngineSetup.EnsureRunningAsync(cancellation: cancellation);
 
-        if (await EngineReadyAsync(cancellation)) return false;
-        if (DockerDesktop is not { } executable)
-            throw new InvalidOperationException("未找到 Docker Desktop。请在安装向导中准备运行依赖。");
-        cancellation.ThrowIfCancellationRequested();
-        bool launched = !DockerDesktopSetup.IsRunning();
-        if (launched)
-        {
-            using var launcher = Process.Start(new ProcessStartInfo(executable)
-            {
-                UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden
-            }) ?? throw new IOException("无法启动 Docker Desktop。");
-        }
-
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
-        deadline.CancelAfter(TimeSpan.FromMinutes(2));
-        try
-        {
-            while (!await EngineReadyAsync(deadline.Token))
-                await Task.Delay(TimeSpan.FromSeconds(2), deadline.Token);
-            return launched;
-        }
-        catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
-        {
-            throw new IOException("Docker Desktop 的 Linux 引擎未在两分钟内就绪。请检查 Docker Desktop 的首次设置。");
-        }
-    }
-
-    public async Task ShutdownAsync(bool stopDockerDesktop = false, Action<string>? progress = null)
+    public async Task ShutdownAsync(bool stopEngine = false, Action<string>? progress = null)
     {
         shutdown.Cancel();
         progress?.Invoke("正在停止 SnowLuma 容器…");
         try { await Task.WhenAll(StopAsync(), StopOwnedSnowLumaAsync()); }
         finally
         {
-            if (stopDockerDesktop)
+            if (stopEngine)
             {
-                progress?.Invoke("正在关闭 Docker Desktop…");
-                await DockerDesktopSetup.StopAsync();
+                progress?.Invoke("正在停止 WSL 轻量引擎（WorkBuddySnowLuma）…");
+                await WslEngineSetup.StopAsync();
             }
         }
     }
@@ -82,9 +61,9 @@ internal sealed partial class GatewayRuntime
         await snowLumaGate.WaitAsync();
         try
         {
-            if (Docker is not { } docker) return;
+            if (ResolveDockerCommand() is not { } docker || !WslEngineSetup.IsDistroRegistered()) return;
             var engine = await TryDockerAsync(docker, ["info", "--format", "{{.OSType}}"], timeout: EngineProbeTimeout);
-            if (engine?.Trim() != "linux") return;
+            if (!string.Equals(engine?.Trim(), "linux", StringComparison.OrdinalIgnoreCase)) return;
             var container = await FindOwnedSnowLumaAsync(docker, CancellationToken.None);
             if (container is not { } owned || owned.State is not ("running" or "paused" or "restarting")) return;
             await ChangeContainerStateAsync(docker, ["stop", "--time", "8", owned.Id], CancellationToken.None);

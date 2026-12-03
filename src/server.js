@@ -16,6 +16,7 @@ import { TriggerManager } from "./groups/trigger-manager.js";
 import { QqFileManager } from "./qq/file-manager.js";
 import { QqMediaManager } from "./qq/media-manager.js";
 import { QqFaceAssetResolver } from "./qq/qq-face-assets.js";
+import { parseWslDockerContext } from "./qq/docker-command.js";
 import { QqStickerStore } from "./qq/sticker-store.js";
 import { EphemeralStickerLabeler } from "./qq/sticker-labeler.js";
 import { AgentTaskGate } from "./qq/agent-task-gate.js";
@@ -229,10 +230,15 @@ const privateMetadata = Object.fromEntries(privateStore.listGroups().map((item) 
   }];
 }));
 const mentionNameCache = new Map();
+const dockerContext = process.env.WORKBUDDY_QQ_DOCKER_CONTEXT || (isWindows ? "wsl:WorkBuddySnowLuma" : "colima-snowluma");
+const dockerPath = process.env.WORKBUDDY_QQ_DOCKER_PATH
+  || (parseWslDockerContext(dockerContext)
+    ? (isWindows ? "wsl.exe" : "wsl")
+    : (isWindows ? "docker.exe" : "/opt/homebrew/bin/docker"));
 const fileManager = new QqFileManager({
   oneBot,
-  dockerPath: process.env.WORKBUDDY_QQ_DOCKER_PATH || (isWindows ? "docker.exe" : "/opt/homebrew/bin/docker"),
-  dockerContext: process.env.WORKBUDDY_QQ_DOCKER_CONTEXT || (isWindows ? "desktop-linux" : "colima-snowluma"),
+  dockerPath,
+  dockerContext,
   container: process.env.WORKBUDDY_QQ_SNOWLUMA_CONTAINER || "snowluma",
   stagingRoot: process.env.WORKBUDDY_QQ_FILE_STAGING_ROOT || "/tmp/workbuddy-qq-files",
   maxFileBytes: Number(process.env.WORKBUDDY_QQ_FILE_MAX_BYTES || settings.qq?.files?.maxFileBytes || 1024 * 1024 * 1024),
@@ -251,8 +257,8 @@ const defaultMediaTtlMs = settings.qq?.media?.orphanTtlDays != null
   : Number(process.env.WORKBUDDY_QQ_MEDIA_TTL_HOURS || 24) * 60 * 60 * 1000;
 const faceAssetResolver = new QqFaceAssetResolver({
   cacheDir: join(dataDir, "qq-face-cache"),
-  dockerPath: process.env.WORKBUDDY_QQ_DOCKER_PATH || (isWindows ? "docker.exe" : "/opt/homebrew/bin/docker"),
-  dockerContext: process.env.WORKBUDDY_QQ_DOCKER_CONTEXT || (isWindows ? "desktop-linux" : "colima-snowluma"),
+  dockerPath,
+  dockerContext,
   container: process.env.WORKBUDDY_QQ_SNOWLUMA_CONTAINER || "snowluma"
 });
 await faceAssetResolver.init();

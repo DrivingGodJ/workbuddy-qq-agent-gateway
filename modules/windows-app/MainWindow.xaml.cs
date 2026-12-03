@@ -90,7 +90,7 @@ public sealed partial class MainWindow : Window
         UpdateQqStartupBanner();
         try
         {
-            await runtime.ResumeSnowLumaAsync(startDockerDesktop: true);
+            await runtime.ResumeSnowLumaAsync(startEngine: true);
             qqWarningAfter = DateTimeOffset.UtcNow.AddSeconds(25);
             UpdateQqStartupBanner();
             if (QqStartupBanner.IsOpen) qqStartupTimer.Start();
@@ -108,11 +108,11 @@ public sealed partial class MainWindow : Window
 
     private void UpdateQqStartupBanner()
     {
-        bool startingDocker = qqWarningAfter == DateTimeOffset.MaxValue;
-        var seconds = startingDocker ? 0 : Math.Max(0, (int)Math.Ceiling((qqWarningAfter - DateTimeOffset.UtcNow).TotalSeconds));
+        bool startingEngine = qqWarningAfter == DateTimeOffset.MaxValue;
+        var seconds = startingEngine ? 0 : Math.Max(0, (int)Math.Ceiling((qqWarningAfter - DateTimeOffset.UtcNow).TotalSeconds));
         QqStartupBanner.IsOpen = !quitting && !manuallyStopped && !qqOnline && settings.Configured
-            && !string.IsNullOrWhiteSpace(settings.Image) && (startingDocker || seconds > 0);
-        QqStartupBanner.Message = startingDocker ? "正在启动容器…" : $"剩余约 {seconds} 秒";
+            && !string.IsNullOrWhiteSpace(settings.Image) && (startingEngine || seconds > 0);
+        QqStartupBanner.Message = startingEngine ? "正在启动容器…" : $"剩余约 {seconds} 秒";
         if (!QqStartupBanner.IsOpen) qqStartupTimer.Stop();
     }
 
@@ -286,9 +286,9 @@ public sealed partial class MainWindow : Window
 
     private bool desktopDisposed;
 
-    internal void ExitForMaintenance() => _ = QuitAsync(stopDockerDesktop: false, showProgress: false);
+    internal void ExitForMaintenance() => _ = QuitAsync(stopEngine: false, showProgress: false);
 
-    private async Task QuitAsync(bool stopDockerDesktop, bool showProgress = true)
+    private async Task QuitAsync(bool stopEngine, bool showProgress = true)
     {
         if (quitting) return;
         quitting = true;
@@ -305,7 +305,7 @@ public sealed partial class MainWindow : Window
                 exitWindow = new Window { Title = "正在退出 WorkBuddy QQ Gateway" };
                 var content = new StackPanel { Padding = new Thickness(20), Spacing = 14 };
                 content.Children.Add(Heading("正在退出"));
-                progressText = Body("正在停止 SnowLuma 容器…");
+                progressText = Body("正在关闭 WSL 轻量引擎…");
                 content.Children.Add(progressText);
                 content.Children.Add(new ProgressBar { IsIndeterminate = true });
                 DesktopPageChrome.SetContent(exitWindow, content, 385, 178);
@@ -318,7 +318,7 @@ public sealed partial class MainWindow : Window
         }
         try
         {
-            var shutdownTask = runtime.ShutdownAsync(stopDockerDesktop, stage =>
+            var shutdownTask = runtime.ShutdownAsync(stopEngine, stage =>
             {
                 if (progressText is not null) progressText.Text = stage;
             });
@@ -365,7 +365,7 @@ public sealed partial class MainWindow : Window
         runtime.Dispose();
     }
 
-    private void Quit() => _ = QuitAsync(stopDockerDesktop: !settings.KeepDockerDesktopRunningAfterExit);
+    private void Quit() => _ = QuitAsync(stopEngine: !settings.KeepWslEngineRunningAfterExit);
 
     private async Task RunUiActionAsync(Func<Task> action)
     {

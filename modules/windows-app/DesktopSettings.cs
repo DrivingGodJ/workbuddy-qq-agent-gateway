@@ -21,13 +21,14 @@ internal sealed class DesktopSettings
     public string SpeakerLocation { get; set; } = "";
     public bool StartAtLogin { get; set; }
     public bool RunInTray { get; set; } = true;
-    public bool KeepDockerDesktopRunningAfterExit { get; set; }
+    public bool KeepWslEngineRunningAfterExit { get; set; }
     public bool CheckUpdates { get; set; } = true;
     public bool KeepAwake { get; set; }
 
     public bool Configured => OwnerQq.Length > 0 && BotQq.Length > 0;
     public const string Container = "workbuddy-qq-snowluma";
-    public const string DockerContext = "desktop-linux";
+    public const string WslDistro = "WorkBuddySnowLuma";
+    public const string WslDockerContext = "wsl:WorkBuddySnowLuma";
     public static string DataDirectory { get; } = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WorkBuddy QQ Gateway");
     private static string SettingsFile => Path.Combine(DataDirectory, "desktop.dpapi");

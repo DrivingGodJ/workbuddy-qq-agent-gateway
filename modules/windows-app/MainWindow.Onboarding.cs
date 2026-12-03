@@ -142,7 +142,10 @@ public sealed partial class MainWindow
                         break;
                     case 1:
                         page.Children.Add(BuildNodeSetupControls(RunStepAsync, RunSetupAsync, ReportProgress, message));
-                        page.Children.Add(BuildDockerSetupControls(RunStepAsync, RunSetupAsync, ReportProgress, message));
+                        page.Children.Add(BuildWslSetupControls(RunStepAsync, RunSetupAsync, ReportProgress, message));
+                        page.Children.Add(BuildWslEngineSetupControls(RunSetupAsync, ReportProgress, message));
+                        page.Children.Add(Heading("WorkBuddy SDK 与 CLI"));
+                        page.Children.Add(Body("为当前用户准备 Python、WorkBuddy SDK 与图像处理组件。"));
                         page.Children.Add(Button("安装 WorkBuddy SDK 与 CLI", () => RunSetupAsync(async () =>
                         {
                             await GatewayRuntime.PreparePythonAsync(ReportProgress);
@@ -166,7 +169,7 @@ public sealed partial class MainWindow
                         page.Loaded += (_, _) => auth.StartAutoProbe();
                         break;
                     case 3:
-                        page.Children.Add(Body("Docker Desktop 需使用 Linux 容器。"));
+                        page.Children.Add(Body($"SnowLuma 将在独立的 WSL 轻量容器引擎（{DesktopSettings.WslDistro}）中运行。"));
                         var mirror = Field("镜像来源", settings.Image, "留空时先用官方源，失败后切换南京大学镜像");
                         page.Children.Add(mirror);
                         page.Children.Add(Row(
@@ -177,10 +180,10 @@ public sealed partial class MainWindow
                                 mirror.Text = settings.Image;
                                 message.Text = "SnowLuma 容器已准备。";
                             })),
-                            Button("打开 Docker Desktop", () => RunStepAsync(() =>
+                            Button("启动轻量引擎", () => RunSetupAsync(async () =>
                             {
-                                message.Text = DockerDesktopSetup.Launch();
-                                return Task.CompletedTask;
+                                await WslEngineSetup.EnsureRunningAsync(ReportProgress);
+                                message.Text = await WslEngineSetup.DetectAsync();
                             }))));
                         break;
                     case 4:
@@ -266,11 +269,5 @@ public sealed partial class MainWindow
         else key.DeleteValue(name, throwOnMissingValue: false);
         settings.StartAtLogin = enabled;
         settings.Save();
-    }
-
-    private static Task LaunchUrlAsync(string address)
-    {
-        OpenExternal(new Uri(address));
-        return Task.CompletedTask;
     }
 }

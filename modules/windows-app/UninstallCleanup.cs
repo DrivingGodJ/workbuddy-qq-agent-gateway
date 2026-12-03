@@ -9,10 +9,8 @@ internal enum UninstallComponents
     RuntimeData = 1,
     DesktopCredentials = 2,
     PrivateSdk = 4,
-    SnowLumaContainer = 8,
-    SnowLumaVolumes = 16,
-    SnowLumaImage = 32,
-    DockerDesktop = 64
+    WslEngine = 8,
+    WindowsWsl = 16
 }
 
 internal static class UninstallCleanup
@@ -29,19 +27,12 @@ internal static class UninstallCleanup
     internal static readonly string RuntimeData = "runtime";
     internal static readonly string Python = "python";
     internal static readonly string Credentials = "desktop.dpapi";
-    private const UninstallComponents SnowLumaComponents = UninstallComponents.SnowLumaContainer |
-        UninstallComponents.SnowLumaVolumes | UninstallComponents.SnowLumaImage;
 
-    internal static UninstallComponents IncludeDependencies(UninstallComponents selection)
-    {
-        if (selection.HasFlag(UninstallComponents.DockerDesktop)) return selection | SnowLumaComponents;
-        if ((selection & (UninstallComponents.SnowLumaImage | UninstallComponents.SnowLumaVolumes)) != 0)
-            return selection | UninstallComponents.SnowLumaContainer;
-        return selection;
-    }
+    internal static UninstallComponents IncludeDependencies(UninstallComponents selection) =>
+        selection.HasFlag(UninstallComponents.WindowsWsl) ? selection | UninstallComponents.WslEngine : selection;
 
     public static bool IsValid(UninstallComponents selection) =>
-        (int)selection is >= 0 and <= 127 && IncludeDependencies(selection) == selection;
+        (int)selection is >= 0 and <= 31 && IncludeDependencies(selection) == selection;
 
     public static async Task ApplyAsync(UninstallComponents selected)
     {
@@ -60,11 +51,11 @@ internal static class UninstallCleanup
         string root = DesktopSettings.DataDirectory;
         // Validate every local selection before deleting any selected resource.
         var files = choices.Select(item => (Target: ValidateDataChild(root, item.Name, item.Directory), item.Directory)).ToArray();
-        if (selected.HasFlag(UninstallComponents.DockerDesktop))
-            await DockerDesktopSetup.UninstallAsync();
-        else if ((selected & SnowLumaComponents) != UninstallComponents.None)
-            await RemoveSnowLumaAsync(selected.HasFlag(UninstallComponents.SnowLumaContainer),
-                selected.HasFlag(UninstallComponents.SnowLumaVolumes), selected.HasFlag(UninstallComponents.SnowLumaImage));
+
+        if (selected.HasFlag(UninstallComponents.WindowsWsl))
+            await WslEngineSetup.UninstallSystemWslAsync();
+        else if (selected.HasFlag(UninstallComponents.WslEngine))
+            await WslEngineSetup.UninstallAsync();
 
         foreach (var (target, directory) in files)
         {
@@ -136,103 +127,6 @@ internal static class UninstallCleanup
         });
     }
 
-    private static async Task RemoveSnowLumaAsync(bool deleteContainer, bool deleteVolumes, bool deleteImage)
-    {
-        var docker = GatewayRuntime.Docker;
-        bool hasSetupRecord = HasSnowLumaSetupRecord();
-        bool onlyDefaultCleanup = !deleteVolumes && !deleteImage;
-        if (docker is null)
-        {
-            if (onlyDefaultCleanup && !hasSetupRecord) return;
-            throw new InvalidOperationException("请启动 Docker Desktop，或在卸载向导中选择保留 SnowLuma。");
-        }
-        bool launched;
-        try { launched = await GatewayRuntime.WaitForLinuxEngineAsync(docker); }
-        catch (Exception error) when (error is IOException or InvalidOperationException)
-        {
-            if (onlyDefaultCleanup && !hasSetupRecord && GatewayRuntime.DockerDesktop is null) return;
-            throw new IOException("无法连接 Docker。请启动 Docker Desktop 后重试，或在向导中保留 SnowLuma。", error);
-        }
-        try { await RemoveOwnedSnowLumaAsync(docker, deleteContainer, deleteVolumes, deleteImage); }
-        finally
-        {
-            if (launched)
-            {
-                try { await DockerDesktopSetup.StopAsync(); }
-                catch (IOException error)
-                {
-                    WindowsDependencySetup.Log(Path.Combine(GatewayRuntime.LogsDirectory, "docker-lifecycle.log"), error.Message);
-                }
-            }
-        }
-    }
-
-    private static async Task RemoveOwnedSnowLumaAsync(string docker, bool deleteContainer, bool deleteVolumes, bool deleteImage)
-    {
-        Task<string> Run(params string[] arguments) => GatewayRuntime.DockerAsync(docker, arguments, minutes: 2);
-        // Listing distinguishes a missing container from an inaccessible Docker engine.
-        var containers = await Run("container", "ls", "--all", "--filter", "name=" + DesktopSettings.Container, "--format", "{{.Names}}");
-        bool exists = Lines(containers).Contains(DesktopSettings.Container, StringComparer.Ordinal);
-        string? containerId = null, containerImageId = null, imageReference = null;
-        var attachedVolumes = new HashSet<string>(StringComparer.Ordinal);
-        if (exists)
-        {
-            using var document = JsonDocument.Parse(await Run("container", "inspect", DesktopSettings.Container));
-            var container = document.RootElement[0];
-            var labels = container.GetProperty("Config").GetProperty("Labels");
-            if (!Owned(labels)) throw new InvalidOperationException("同名容器不是此网关创建的 SnowLuma，已保留该容器和卷。");
-            containerId = container.GetProperty("Id").GetString();
-            if (deleteImage)
-            {
-                containerImageId = container.GetProperty("Image").GetString();
-                imageReference = container.GetProperty("Config").GetProperty("Image").GetString();
-            }
-            foreach (var mount in container.GetProperty("Mounts").EnumerateArray())
-            {
-                if (mount.GetProperty("Type").GetString() != "volume") continue;
-                string name = mount.GetProperty("Name").GetString() ?? "";
-                string destination = mount.GetProperty("Destination").GetString() ?? "";
-                if (Volumes.Contains((name, destination))) attachedVolumes.Add(name);
-            }
-        }
-        var ownedVolumes = new List<string>();
-        if (deleteVolumes)
-        {
-            var available = Lines(await Run("volume", "ls", "--format", "{{.Name}}")).ToHashSet(StringComparer.Ordinal);
-            foreach (var (name, _) in Volumes)
-            {
-                if (!available.Contains(name)) continue;
-                using var document = JsonDocument.Parse(await Run("volume", "inspect", name));
-                if (!Owned(document.RootElement[0].GetProperty("Labels")) && !attachedVolumes.Contains(name))
-                    throw new InvalidOperationException($"暂时无法验证 Docker 卷「{name}」归属。请在向导中选择保留卷。");
-                var users = await Run("container", "ls", "--all", "--no-trunc", "--filter", "volume=" + name, "--format", "{{.ID}}");
-                if (Lines(users).Any(id => !deleteContainer || id != containerId))
-                    throw new InvalidOperationException($"数据卷「{name}」仍被容器使用。请同时选中要删除的 SnowLuma 容器，或保留该卷。");
-                ownedVolumes.Add(name);
-            }
-        }
-        string? imageId = null;
-        if (deleteImage)
-        {
-            imageReference ??= TryLoadSavedImage();
-            imageId = await InspectImageAsync(Run, imageReference);
-            if (imageId is not null)
-            {
-                if (containerImageId is not null && imageId != containerImageId)
-                    throw new InvalidOperationException("SnowLuma 镜像标签已指向另一个镜像。请取消勾选删除镜像。");
-                await EnsureImageIsUnusedAsync(Run, imageId, deleteContainer ? containerId : null);
-            }
-        }
-        if (deleteContainer && !string.IsNullOrEmpty(containerId)) await Run("container", "rm", "--force", containerId);
-        foreach (var volume in ownedVolumes) await Run("volume", "rm", volume);
-        if (imageId is not null && imageReference is not null && await InspectImageAsync(Run, imageReference) is { } currentImageId)
-        {
-            if (currentImageId != imageId) throw new InvalidOperationException("SnowLuma 镜像标签已变化，已保留镜像。");
-            await EnsureImageIsUnusedAsync(Run, imageId, null);
-            await Run("image", "rm", "--no-prune", "--", imageReference);
-        }
-    }
-
     private static void DeleteDirectoryClearingReadOnly(string target)
     {
         var remaining = new Stack<DirectoryInfo>();
@@ -251,51 +145,4 @@ internal static class UninstallCleanup
             rootInfo.Attributes &= ~FileAttributes.ReadOnly;
         Directory.Delete(target, recursive: true);
     }
-
-    private static string? TryLoadSavedImage()
-    {
-        try { return DesktopSettings.Load().Image; }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException
-            or System.Security.Cryptography.CryptographicException or JsonException)
-        {
-            return null;
-        }
-    }
-
-    private static bool HasSnowLumaSetupRecord()
-    {
-        try { return !string.IsNullOrWhiteSpace(DesktopSettings.Load().Image); }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException
-            or System.Security.Cryptography.CryptographicException or JsonException)
-        {
-            // An unreadable settings file cannot establish that SnowLuma was never configured.
-            return true;
-        }
-    }
-
-    private static async Task<string?> InspectImageAsync(Func<string[], Task<string>> run, string? reference)
-    {
-        if (string.IsNullOrWhiteSpace(reference)) return null;
-        try
-        {
-            using var data = JsonDocument.Parse(await run(["image", "inspect", "--", reference]));
-            return data.RootElement[0].GetProperty("Id").GetString();
-        }
-        catch (IOException error) when (error.Message.Contains("No such image", StringComparison.OrdinalIgnoreCase))
-        {
-            return null;
-        }
-    }
-
-    private static async Task EnsureImageIsUnusedAsync(Func<string[], Task<string>> run, string image, string? allowedContainer)
-    {
-        var users = await run(["container", "ls", "--all", "--no-trunc", "--filter", "ancestor=" + image, "--format", "{{.ID}}"]);
-        if (Lines(users).Any(id => id != allowedContainer))
-            throw new InvalidOperationException("SnowLuma 镜像仍被容器使用。请同时选中要删除的 SnowLuma 容器，或保留镜像。");
-    }
-
-    private static bool Owned(JsonElement labels) => labels.ValueKind == JsonValueKind.Object
-        && labels.TryGetProperty(OwnerLabel, out var entry) && entry.GetString() == OwnerValue;
-
-    private static string[] Lines(string text) => text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 }

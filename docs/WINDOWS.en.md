@@ -8,16 +8,19 @@ The Agent Dispatch switch in the title bar controls dispatch globally. Allow Rep
 
 ## Launch
 
-- Use Windows 10 version 2004 or later on x64. A live setup requires Node.js 22 or later, Docker Desktop running Linux containers, and two separate QQ accounts.
+- Use Windows 10 version 2004 or later on x64. A live setup requires Node.js 22 or later, the latest WSL 2 (used by the built-in lightweight container engine `WorkBuddySnowLuma`, with no Docker Desktop required), and two separate QQ accounts.
 - Run `WorkBuddyQQGateway-0.3.11-win-x64-setup.exe` and open the app from Start. For the portable build, extract the full directory and run `WorkBuddyQQGateway.exe`.
-- Under Runtime Dependencies, install and detect Node.js LTS, install Docker Desktop and detect its Linux engine, or prepare Python, the WorkBuddy SDK, and the image tools for the current user. The wizard opens the Microsoft Store if the Docker Desktop installer download fails. SDK setup details are recorded in `sdk-setup.log`.
+- Under Runtime Dependencies in the onboarding wizard, complete these steps in order:
+  1. **Node.js**: Install and detect Node.js 22 or later.
+  2. **WSL 2 (install/update latest first)**: The wizard detects your WSL and kernel versions automatically; if modern WSL is missing, click Install / Update Latest WSL.
+  3. **WSL lightweight container engine (`WorkBuddySnowLuma`)**: Click One-Click Install Lightweight Engine to provision the dedicated minimal WSL 2 engine `WorkBuddySnowLuma` (Alpine + `dockerd`, no Docker Desktop required, low memory footprint, no resident GUI, automatic start/stop, isolated from your other WSL distributions).
+  4. **WorkBuddy SDK & CLI**: Choose Install WorkBuddy SDK and CLI to prepare Python, the SDK, and image tools for the current user. SDK setup details are recorded in `sdk-setup.log`.
 - Downloads start with the official source. Node.js can fall back to npmmirror, Python to Huawei Cloud, and the WorkBuddy SDK and its dependencies to Tsinghua University or Huawei Cloud. SnowLuma defaults to GitHub Container Registry with Nanjing University as a fallback. You can also enter a custom image address.
-- The wizard shows the current download or installation stage. Where a download size is available, it shows the current file’s percentage. Docker reports completed layers while pulling SnowLuma.
+- The wizard shows the current download or installation stage. Where a download size is available, it shows the current file’s percentage. SnowLuma pulls report completed image layers.
 - Opening the WorkBuddy sign-in terminal for the first time downloads the interactive CLI. The download falls back to Tencent Cloud’s Guangzhou endpoint if needed. Follow the prompts to sign in.
-- SnowLuma’s noVNC desktop and admin page open in a separate browser. QQ data persists in dedicated Docker volumes.
-- Under Runtime Dependencies, choose Install WorkBuddy SDK and CLI to prepare Python, the SDK, and the CLI used to process messages.
-- On launch, the gateway starts Docker Desktop if needed and starts its existing SnowLuma container when the Linux engine is ready. Closing the window to the tray keeps SnowLuma running. Choose Exit from the tray to stop SnowLuma and then shut down Docker Desktop. Turn on Keep Docker Desktop running after exit under Settings → Service and startup if other containers should keep running.
-- The gateway binds to `127.0.0.1:3789` by default. The Docker Desktop callback on port `3791` accepts only authenticated OneBot POST requests. When the LAN panel is enabled, use the local address and separate password shown in Settings.
+- SnowLuma’s noVNC desktop and admin page open in a separate browser. QQ data persists in dedicated container volumes.
+- On launch, the gateway starts the `WorkBuddySnowLuma` lightweight engine and starts its existing SnowLuma container once the engine is ready. Closing the window to the tray keeps SnowLuma running. Choose Exit from the tray to stop SnowLuma and then shut down `WorkBuddySnowLuma`. Turn on Keep WSL lightweight engine running after exit under Settings → Service and startup to leave the engine running; shutting down the engine stops only `WorkBuddySnowLuma` and leaves other WSL distributions untouched.
+- The gateway binds to `127.0.0.1:3789` by default. Container callbacks on port `3791` accept only authenticated OneBot POST requests. When the LAN panel is enabled, use the local address and separate password shown in Settings.
 
 ## Connect iCloud Calendar
 
@@ -31,9 +34,11 @@ Open Settings → Smart home and permissions and enter the Home Assistant base a
 
 ## Uninstall
 
-Open the uninstall wizard from Settings → Storage, Logs and Uninstall, or from Windows Installed Apps. By default it removes the SnowLuma container and keeps Docker Desktop, the image, and the volumes. Selecting the SnowLuma image or volumes also selects the container. Deleting volumes clears the bot’s QQ login.
+Open the uninstall wizard from Settings → Storage, Logs and Uninstall, or from Windows Installed Apps:
 
-Choosing Uninstall Docker Desktop runs Docker’s official uninstaller and clears local Docker Desktop containers, images, and volumes, including other projects. Runtime data, saved credentials, and the gateway’s private SDK and CLI are separate options. Silent uninstallation retains optional data.
+- **Delete dedicated virtual system (`WorkBuddySnowLuma`)** (checked by default): Unregisters `WorkBuddySnowLuma` and removes its virtual disk, image, container, and QQ login data in one step without touching your other WSL distributions. Uncheck it if you are only reinstalling and want to keep your QQ login state.
+- **Uninstall Windows WSL component itself** (unchecked by default): Uninstalls the system-wide Windows Subsystem for Linux (WSL) component and also removes `WorkBuddySnowLuma`. Do not check this if you have other WSL distributions (such as Ubuntu) or dev tools that depend on WSL.
+- Runtime data, saved credentials, and the gateway’s private SDK and CLI are separate options. Silent uninstallation retains optional data.
 
 ## Build from source
 

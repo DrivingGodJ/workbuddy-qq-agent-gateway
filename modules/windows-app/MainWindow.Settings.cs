@@ -101,16 +101,16 @@ public sealed partial class MainWindow
             SettingToggle("关闭主窗口时继续在托盘运行", settings.RunInTray),
             SettingToggle("启动时检查更新", settings.CheckUpdates),
             SettingToggle("防止系统空闲休眠", settings.KeepAwake),
-            SettingToggle("退出后保留 Docker Desktop 运行", settings.KeepDockerDesktopRunningAfterExit)
+            SettingToggle("退出后保留 WSL 轻量引擎运行", settings.KeepWslEngineRunningAfterExit)
         };
         foreach (var item in options) page.Children.Add(item);
-        page.Children.Add(Muted("退出网关时总会停止 SnowLuma。关闭 Docker Desktop 也会停止其中运行的其他容器。"));
+        page.Children.Add(Muted($"退出网关时总会停止 SnowLuma。关闭引擎时仅停止本应用专用的 {DesktopSettings.WslDistro} 实例，不会影响你的其他 WSL 发行版。"));
         page.Children.Add(ActionButton("保存启动设置", line, () =>
         {
             settings.RunInTray = options[1].IsOn;
             settings.CheckUpdates = options[2].IsOn;
             settings.KeepAwake = options[3].IsOn;
-            settings.KeepDockerDesktopRunningAfterExit = options[4].IsOn;
+            settings.KeepWslEngineRunningAfterExit = options[4].IsOn;
             SetStartAtLogin(options[0].IsOn);
             ApplyPowerMode();
             return Task.FromResult("已保存启动设置。");

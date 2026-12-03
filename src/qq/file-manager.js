@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { basename, extname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
+import { buildDockerExecInvocation } from "./docker-command.js";
 
 const defaultExecFile = promisify(execFileCallback);
 const windowsImageScript = fileURLToPath(new URL("../../scripts/windows-image.py", import.meta.url));
@@ -21,7 +22,7 @@ const IMAGE_MIME_TYPES = Object.freeze({
 export class QqFileManager {
   constructor({
     oneBot,
-    dockerPath = "/opt/homebrew/bin/docker",
+    dockerPath,
     dockerContext = "colima-snowluma",
     container = "snowluma",
     stagingRoot = DEFAULT_STAGING_ROOT,
@@ -33,8 +34,8 @@ export class QqFileManager {
     statImpl = stat
   } = {}) {
     this.oneBot = oneBot;
-    this.dockerPath = dockerPath;
     this.dockerContext = dockerContext;
+    this.dockerPath = dockerPath ?? (String(dockerContext || "").startsWith("wsl:") ? "wsl.exe" : "/opt/homebrew/bin/docker");
     this.container = container;
     this.stagingRoot = validateStagingRoot(stagingRoot);
     this.maxFileBytes = Math.max(1, Number(maxFileBytes));
@@ -255,7 +256,12 @@ export class QqFileManager {
   }
 
   async execDocker(...args) {
-    return this.execFileImpl(this.dockerPath, ["--context", this.dockerContext, ...args]);
+    const invocation = buildDockerExecInvocation({
+      dockerPath: this.dockerPath,
+      dockerContext: this.dockerContext,
+      args
+    });
+    return this.execFileImpl(invocation.command, invocation.args, invocation.options);
   }
 
   async dockerExec(...command) {

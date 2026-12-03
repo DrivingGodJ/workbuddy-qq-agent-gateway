@@ -4,6 +4,7 @@ import { mkdir, readdir, readFile, rename, stat, writeFile } from "node:fs/promi
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
+import { buildDockerExecInvocation, parseWslDockerContext } from "./docker-command.js";
 import { GifFrameExtractor, inspectAnimatedImageBuffer, prepareGifStoryboard } from "./gif-frames.js";
 
 const defaultExecFile = promisify(execFileCallback);
@@ -31,7 +32,7 @@ exit 1
 export class QqFaceAssetResolver {
   constructor({
     cacheDir,
-    dockerPath = "/opt/homebrew/bin/docker",
+    dockerPath,
     dockerContext = "colima-snowluma",
     container = "snowluma",
     macosQqBaseDir = join(homedir(), "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ"),
@@ -40,8 +41,8 @@ export class QqFaceAssetResolver {
     negativeTtlMs = 5 * 60 * 1000
   } = {}) {
     this.cacheDir = resolve(String(cacheDir));
-    this.dockerPath = dockerPath;
     this.dockerContext = dockerContext;
+    this.dockerPath = dockerPath ?? (String(dockerContext || "").startsWith("wsl:") ? "wsl.exe" : "/opt/homebrew/bin/docker");
     this.container = container;
     this.macosQqBaseDir = macosQqBaseDir;
     this.gifExtractor = gifExtractor;
@@ -56,8 +57,26 @@ export class QqFaceAssetResolver {
   }
 
   resolveDockerBin() {
-    if (this.execFileImpl !== defaultExecFile) return this.dockerPath || "docker";
-    for (const candidate of [this.dockerPath, "/opt/homebrew/bin/docker", "/usr/local/bin/docker"]) {
+    let isWsl = false;
+    try {
+      isWsl = Boolean(parseWslDockerContext(this.dockerContext));
+    } catch {
+      isWsl = String(this.dockerContext || "").startsWith("wsl:");
+    }
+    const fallback = isWsl ? "wsl.exe" : (process.platform === "win32" ? "docker.exe" : "docker");
+    if (this.execFileImpl !== defaultExecFile) return this.dockerPath || fallback;
+    if (this.dockerPath && !/[\\/]/.test(this.dockerPath)) return this.dockerPath;
+    const candidates = isWsl
+      ? [
+          this.dockerPath,
+          process.platform === "win32" ? join(process.env.SystemRoot || "C:\\Windows", "System32", "wsl.exe") : null
+        ]
+      : [
+          this.dockerPath,
+          "/opt/homebrew/bin/docker",
+          "/usr/local/bin/docker"
+        ];
+    for (const candidate of candidates) {
       if (!candidate) continue;
       try {
         accessSync(candidate, fsConstants.X_OK);
@@ -66,7 +85,7 @@ export class QqFaceAssetResolver {
         // Try next candidate.
       }
     }
-    return "docker";
+    return fallback;
   }
 
   async resolveFaceAsset(faceId) {
@@ -153,10 +172,15 @@ export class QqFaceAssetResolver {
   async readFromDocker(id) {
     try {
       const dockerBin = this.resolveDockerBin();
+      const invocation = buildDockerExecInvocation({
+        dockerPath: dockerBin,
+        dockerContext: this.dockerContext,
+        args: ["exec", this.container, "sh", "-c", CONTAINER_FACE_READ_SCRIPT, "--", id]
+      });
       const { stdout } = await this.execFileImpl(
-        dockerBin,
-        ["--context", this.dockerContext, "exec", this.container, "sh", "-c", CONTAINER_FACE_READ_SCRIPT, "--", id],
-        { encoding: "buffer", maxBuffer: 10 * 1024 * 1024, timeout: 6000 }
+        invocation.command,
+        invocation.args,
+        { ...invocation.options, encoding: "buffer", maxBuffer: 10 * 1024 * 1024, timeout: 6000 }
       );
       return isValidPngBuffer(stdout) ? stdout : null;
     } catch {

@@ -1,5 +1,5 @@
 ﻿#ifndef AppVersion
-  #define AppVersion "0.3.11"
+  #define AppVersion "0.3.12"
 #endif
 #ifndef ProductId
   #define ProductId "WorkBuddyQQGateway"
@@ -55,7 +55,7 @@ zh_cn.DialogFontSize=9
 zh_cn.SetupAppTitle=安装向导
 zh_cn.SetupWindowTitle=%1 安装向导
 zh_cn.WelcomeLabel1=欢迎使用 [name] 安装向导
-zh_cn.WelcomeLabel2=应用将为当前 Windows 账户安装。真实接入 QQ 需要 Node.js 和 Docker Desktop，安装后可在应用内运行配置向导。
+zh_cn.WelcomeLabel2=应用将为当前 Windows 账户安装。真实接入 QQ 需要 Node.js 和 WSL 2 轻量容器引擎，安装后可在应用内运行配置向导。
 zh_cn.SelectDirLabel3=安装程序将把 [name] 安装到以下文件夹。
 zh_cn.SelectDirBrowseLabel=点击「下一步」继续。点击「浏览」选择其他位置。
 zh_cn.ButtonBack=< 上一步

@@ -42,7 +42,8 @@ internal sealed partial class GatewayRuntime
             : [];
         return ChangeContainerStateAsync(docker, ["run", "-d", "--name", DesktopSettings.Container,
             "--label", UninstallCleanup.OwnerLabel + "=" + UninstallCleanup.OwnerValue,
-            "--security-opt", "seccomp=unconfined", ..compatibility, "-e", "VNC_PASSWD",
+            "--security-opt", "seccomp=unconfined", "--add-host=host.docker.internal:host-gateway",
+            ..compatibility, "-e", "VNC_PASSWD",
             ..UninstallCleanup.Volumes.SelectMany(volume => new[] { "-v", volume.Name + ":" + volume.Destination }),
             "-p", "127.0.0.1:3000:3000", "-p", "127.0.0.1:3001:3001", "-p", "127.0.0.1:5099:5099",
             "-p", "127.0.0.1:6081:6081", image],
@@ -73,7 +74,8 @@ internal sealed partial class GatewayRuntime
         if (properties is not ["4", AffectedSnowLumaImageId, OfficialSnowLumaImage or MirrorSnowLumaImage]) return null;
 
         // A replacement is safe only for the three named mounts made by this wizard.
-        var mountsJson = await DockerAsync(docker, ["inspect", "--format", "{{json .Mounts}}", id], cancellation: cancellation);
+        var mountsJson = await DockerAsync(docker, ["inspect", "--format", "{{json .Mounts}}", id],
+            cancellation: cancellation);
         using var mounts = JsonDocument.Parse(mountsJson);
         var bound = mounts.RootElement.EnumerateArray().ToArray();
         var expected = UninstallCleanup.Volumes.All(volume => bound.Any(mount =>
@@ -125,7 +127,7 @@ internal sealed partial class GatewayRuntime
             if (state is ["running", _]) continue;
             var reason = state is [_, "4"]
                 ? "当前镜像的用户组可能冲突。请在「虚拟机与容器」重新准备 SnowLuma。"
-                : "请在 Docker Desktop 查看该容器的启动日志。";
+                : "请在安装向导检测 WSL 轻量引擎（WorkBuddySnowLuma）状态，或重新准备 SnowLuma。";
             throw new IOException($"SnowLuma 启动后退出（{string.Join(" ", state)}）。{reason}");
         }
         await EnsureQqStorageAsync(docker, id, cancellation);
@@ -133,7 +135,8 @@ internal sealed partial class GatewayRuntime
 
     private static async Task EnsureQqStorageAsync(string docker, string id, CancellationToken cancellation)
     {
-        var image = await DockerAsync(docker, ["inspect", "--format", "{{.Config.Image}}", id], cancellation: cancellation);
+        var image = await DockerAsync(docker, ["inspect", "--format", "{{.Config.Image}}", id],
+            cancellation: cancellation);
         if (image.Trim() is not (OfficialSnowLumaImage or MirrorSnowLumaImage)) return;
         var script = PrepareQqDirectories.Replace("\r\n", "\n") + "\n";
         await DockerAsync(docker, ["exec", "-i", "--user", "0", id, "sh", "-eu", "-s"],
