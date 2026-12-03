@@ -71,7 +71,7 @@ function normalizeModel(model, catalog) {
 // Unknown tools are deliberately not replay-safe, including Bash and subagents.
 const REPLAY_SAFE_TOOLS = new Set([
   "Read", "ViewImage", "Glob", "Grep", "WebFetch", "WebSearch", "ToolSearch",
-  ...["read_messages", "read_context_messages", "read_source_messages", "read_forward_messages", "read_link", "read_gif_frames",
+  ...["read_messages", "read_context_messages", "read_source_messages", "read_forward_messages", "read_link", "read_gif_frames", "read_attachment",
     "list_reactions", "read_qzone_feeds", "get_group_management", "read_home_devices",
     "wait_for_messages", "end_conversation"].map((name) => `mcp__qq_gateway__${name}`)
 ]);
@@ -215,7 +215,7 @@ export class WorkBuddyClient {
           const run = () => active.qqToolContext.liveTool(input.name, input.arguments || {}, active);
           active.mcpChain = active.mcpChain.then(run, run);
           result = await active.mcpChain;
-        } else if (["read_forward_messages", "read_link", "read_gif_frames"].includes(input.name) && active.qqToolContext?.messageReader) {
+        } else if (["read_forward_messages", "read_link", "read_gif_frames", "read_attachment"].includes(input.name) && active.qqToolContext?.messageReader) {
           this.reportProgress(active, "tool", input.name);
           result = active.qqToolContext.sourceReadCalled
             ? await active.qqToolContext.messageReader.callTool(input.name, input.arguments || {}, {

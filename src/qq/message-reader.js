@@ -1,9 +1,10 @@
+import { readCapturedAttachment } from "./received-attachment.mjs";
 import { normalizeOneBotGroupMessage, normalizeOneBotPrivateMessage } from "./message-normalizer.js";
 import { extractUrls, PublicLinkReader } from "./link-reader.js";
 import { GifFrameExtractor } from "./gif-frames.js";
 import { AGENT_QQ_ID } from "../security/policy.js";
 
-export const MESSAGE_READER_TOOLS = new Set(["read_forward_messages", "read_link", "read_gif_frames"]);
+export const MESSAGE_READER_TOOLS = new Set(["read_forward_messages", "read_link", "read_gif_frames", "read_attachment"]);
 
 const reply = (value, isError = false) => ({ isError, content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) }] });
 const MAX_GIF_CACHE_ENTRIES = 24;
@@ -35,6 +36,11 @@ export class QqMessageReader {
   async callTool(name, args = {}, { shouldStop = () => false } = {}) {
     try {
       if (shouldStop()) return reply("本轮已停止，不能继续读取。", true);
+      if (name === "read_attachment") {
+        const result = await readCapturedAttachment(this.messages, args);
+        if (shouldStop()) return reply("本轮已停止，附件结果未提交。", true);
+        return reply(result);
+      }
       if (name === "read_link") {
         const url = new URL(String(args.url || "")).href;
         if (!this.urls.has(url)) return reply("只能打开本轮已读取消息、转发或网页中明确出现的链接，不能猜测其他地址。", true);
