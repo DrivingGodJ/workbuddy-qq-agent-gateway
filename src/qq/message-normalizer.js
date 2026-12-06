@@ -44,7 +44,13 @@ export function normalizeOneBotGroupPoke(payload, { now = () => new Date() } = {
 }
 
 function normalizeOneBotMessage(payload, { now, messageType }) {
-  const segments = Array.isArray(payload?.message) ? payload.message : [];
+  const segments = Array.isArray(payload?.message)
+    ? payload.message
+    : typeof payload?.message === "string" && payload.message.includes("[CQ:")
+      ? parseCqCodeSegments(payload.message)
+      : typeof payload?.raw_message === "string" && payload.raw_message.includes("[CQ:")
+        ? parseCqCodeSegments(payload.raw_message)
+        : [];
   const selfId = asId(payload?.self_id);
   const senderId = asId(payload?.user_id);
   const groupId = messageType === "private" ? senderId : asId(payload?.group_id);
@@ -150,9 +156,9 @@ export function extractImageRefs(segments) {
       const emojiId = String(segment.data?.emoji_id || "");
       refs.push({
         index: refs.length,
-        file: String(segment.data?.file || segment.data?.file_id || segment.data?.path || ""),
-        fileId: String(segment.data?.file_id || segment.data?.id || ""),
-        url: String(segment.data?.url || segment.data?.src || ""),
+        file: String(segment.data?.file || segment.data?.file_id || segment.data?.fileId || segment.data?.path || segment.file || ""),
+        fileId: String(segment.data?.file_id || segment.data?.fileId || segment.data?.id || ""),
+        url: decodeCqEntities(segment.data?.url || segment.data?.src || segment.data?.imageUrl || segment.data?.image_url || segment.url || ""),
         summary: String(segment.data?.summary || ""),
         subType,
         emojiId,
@@ -329,6 +335,46 @@ function stripCqCodes(value) {
     .replace(/\[CQ:[^\]]+\]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+export function decodeCqEntities(value) {
+  return String(value || "")
+    .replace(/&amp;/gi, "&")
+    .replace(/&#91;/g, "[")
+    .replace(/&#93;/g, "]")
+    .replace(/&#44;/g, ",")
+    .trim();
+}
+
+export function parseCqCodeSegments(raw) {
+  const input = String(raw || "");
+  if (!input) return [];
+  const segments = [];
+  const pattern = /\[CQ:([a-z0-9_]+)(?:,([^\]]*))?\]/gi;
+  let lastIndex = 0;
+  let match;
+  while ((match = pattern.exec(input)) !== null) {
+    if (match.index > lastIndex) {
+      segments.push({ type: "text", data: { text: decodeCqEntities(input.slice(lastIndex, match.index)) } });
+    }
+    const data = {};
+    const params = match[2] || "";
+    if (params) {
+      for (const pair of params.split(",")) {
+        const eq = pair.indexOf("=");
+        if (eq <= 0) continue;
+        const key = pair.slice(0, eq).trim();
+        const val = decodeCqEntities(pair.slice(eq + 1));
+        if (key) data[key] = val;
+      }
+    }
+    segments.push({ type: match[1].toLowerCase(), data });
+    lastIndex = pattern.lastIndex;
+  }
+  if (lastIndex < input.length) {
+    segments.push({ type: "text", data: { text: decodeCqEntities(input.slice(lastIndex)) } });
+  }
+  return segments;
 }
 
 function asId(value) {

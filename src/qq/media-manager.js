@@ -91,10 +91,15 @@ export class QqMediaManager {
         try {
           cached = await this.cacheOne(ref, resolvedRef, messageDir, index + 1);
         } catch (firstError) {
-          if (!resolveImageRef || (!ref.url && !resolvedRef?.url)) throw firstError;
+          if (!resolveImageRef) throw firstError;
           const refreshedRef = await resolveImageRef(ref, { forceRefresh: true }).catch(() => null);
-          if (!refreshedRef?.url && !refreshedRef?.file) throw firstError;
-          cached = await this.cacheOne({ ...ref, url: "" }, refreshedRef, messageDir, index + 1);
+          if (!refreshedRef?.url && !refreshedRef?.file && !refreshedRef?.base64) throw firstError;
+          const nextRef = {
+            ...ref,
+            url: "",
+            ...(refreshedRef?.url || refreshedRef?.base64 ? { file: "" } : {})
+          };
+          cached = await this.cacheOne(nextRef, refreshedRef, messageDir, index + 1);
         }
         images.push({
           ...cached,
@@ -151,10 +156,15 @@ export class QqMediaManager {
         try {
           cached = await this.cacheOne(attachment, resolvedRef, messageDir, index + 1, { filePrefix: "attachment-image" });
         } catch (firstError) {
-          if (!resolveAttachmentRef || (!attachment.url && !resolvedRef?.url)) throw firstError;
+          if (!resolveAttachmentRef) throw firstError;
           const refreshedRef = await resolveAttachmentRef(attachment, { forceRefresh: true }).catch(() => null);
-          if (!refreshedRef?.url && !refreshedRef?.file) throw firstError;
-          cached = await this.cacheOne({ ...attachment, url: "" }, refreshedRef, messageDir, index + 1, { filePrefix: "attachment-image" });
+          if (!refreshedRef?.url && !refreshedRef?.file && !refreshedRef?.base64) throw firstError;
+          const nextRef = {
+            ...attachment,
+            url: "",
+            ...(refreshedRef?.url || refreshedRef?.base64 ? { file: "" } : {})
+          };
+          cached = await this.cacheOne(nextRef, refreshedRef, messageDir, index + 1, { filePrefix: "attachment-image" });
         }
         nextAttachments.push({ ...attachment, ...cached });
       } catch (error) {
@@ -260,6 +270,30 @@ export class QqMediaManager {
     const source = chooseSource(ref, resolvedRef);
     if (!source) throw new Error("OneBot image did not include a downloadable URL or accessible file");
 
+    if (source.kind === "base64") {
+      const cleaned = source.data.replace(/^data:[^;]+;base64,/i, "").replace(/\s+/g, "");
+      const bytes = Buffer.from(cleaned, "base64");
+      if (!bytes.length) throw new Error("OneBot base64 image was empty");
+      if (bytes.length > this.maxImageBytes) throw new Error(`Image exceeds ${this.maxImageBytes} bytes`);
+      const gif = inspectGifBuffer(bytes);
+      const mimeType = gif.isGif ? "image/gif" : detectImageMimeFromBytes(bytes);
+      const extension = EXT_BY_MIME.get(mimeType)
+        || safeImageExtension(extname(String(ref?.name || ref?.file || "")))
+        || (gif.isGif ? ".gif" : ".img");
+      const localPath = join(messageDir, `${filePrefix}-${imageNumber}${extension}`);
+      const partialPath = `${localPath}.partial`;
+      await writeFile(partialPath, bytes);
+      await rename(partialPath, localPath);
+      const gifMeta = await this.buildGifMeta(gif, localPath, messageDir, imageNumber, { filePrefix });
+      return {
+        localPath,
+        mimeType: mimeType || mimeFromExtension(extension),
+        originalUrl: ref.url || null,
+        size: bytes.length,
+        ...(gifMeta ? { gif: gifMeta } : {})
+      };
+    }
+
     if (source.kind === "file") {
       const info = await stat(source.path);
       if (!info.isFile()) throw new Error("OneBot image path is not a file");
@@ -296,7 +330,7 @@ export class QqMediaManager {
     if (bytes.length > this.maxImageBytes) throw new Error(`Image exceeds ${this.maxImageBytes} bytes`);
     const gif = inspectGifBuffer(bytes);
     const detectedMime = normalizeMime(response.headers.get("content-type"));
-    const mimeType = gif.isGif ? "image/gif" : detectedMime;
+    const mimeType = gif.isGif ? "image/gif" : (detectedMime && detectedMime !== "application/octet-stream" ? detectedMime : detectImageMimeFromBytes(bytes)) || detectedMime;
     const extension = EXT_BY_MIME.get(mimeType)
       || safeImageExtension(extname(new URL(source.url).pathname))
       || safeImageExtension(extname(String(ref?.name || ref?.file || "")))
@@ -433,10 +467,37 @@ async function measureDirectoryBytes(dir) {
   return total;
 }
 
+function decodeHtmlAmp(value) {
+  return String(value || "").replace(/&amp;/gi, "&").trim();
+}
+
+function detectImageMimeFromBytes(bytes) {
+  if (!Buffer.isBuffer(bytes) || bytes.length < 4) return "";
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
+  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return "image/png";
+  if (bytes.length >= 6 && (bytes.subarray(0, 6).toString("ascii") === "GIF87a" || bytes.subarray(0, 6).toString("ascii") === "GIF89a")) return "image/gif";
+  if (bytes.length >= 12 && bytes.subarray(0, 4).toString("ascii") === "RIFF" && bytes.subarray(8, 12).toString("ascii") === "WEBP") return "image/webp";
+  if (bytes[0] === 0x42 && bytes[1] === 0x4d) return "image/bmp";
+  return "";
+}
+
 function chooseSource(ref, resolvedRef) {
-  const candidates = [ref?.url, resolvedRef?.url, resolvedRef?.file, ref?.file].filter(Boolean).map(String);
+  const candidates = [ref?.url, resolvedRef?.url, resolvedRef?.file, ref?.file]
+    .filter(Boolean)
+    .map((value) => decodeHtmlAmp(value))
+    .filter(Boolean);
   for (const candidate of candidates) {
     if (/^https?:\/\//i.test(candidate)) return { kind: "url", url: candidate };
+  }
+  const base64Candidates = [resolvedRef?.base64, ref?.base64].filter(Boolean).map(String);
+  for (const candidate of candidates) {
+    if (/^base64:\/\//i.test(candidate)) base64Candidates.push(candidate.slice("base64://".length));
+  }
+  for (const rawBase64 of base64Candidates) {
+    const cleaned = rawBase64.trim();
+    if (cleaned) return { kind: "base64", data: cleaned };
+  }
+  for (const candidate of candidates) {
     if (candidate.startsWith("file://")) return { kind: "file", path: fileURLToPath(candidate) };
     if (isAbsolute(candidate)) return { kind: "file", path: candidate };
   }

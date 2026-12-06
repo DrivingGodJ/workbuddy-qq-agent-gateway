@@ -294,12 +294,19 @@ export function buildPrivateTurnPrompt(messages, contexts, {
     lines.push(...messageResourceHints(message));
     const reference = replyReference(message, activeMessages, clean);
     if (reference) lines.push(reference);
-    for (const image of message.images || []) {
-      if (!image.stickerId) continue;
-      lines.push(`  - QQ 原生表情包（收藏ID ${image.stickerId}；当前场景标签：${clean(image.stickerLabel) || "待标注"}；${image.localPath ? "已作为真实图像输入附加；收藏标注仍由独立流程负责" : "下载失败"}）`);
-      if (image.stickerNeedsReview) {
-        lines.push("    该表情正由网关的独立临时识别会话处理；不要在当前长期会话中生成标注元数据，也不要把它当作已收藏表情发送。");
+    for (const [imgIndex, image] of (message.images || []).entries()) {
+      if (image.stickerId) {
+        lines.push(`  - QQ 原生表情包（收藏ID ${image.stickerId}；当前场景标签：${clean(image.stickerLabel) || "待标注"}；${image.localPath ? "已作为真实图像输入附加；收藏标注仍由独立流程负责" : "下载失败"}）`);
+        if (image.stickerNeedsReview) {
+          lines.push("    该表情正由网关的独立临时识别会话处理；不要在当前长期会话中生成标注元数据，也不要把它当作已收藏表情发送。");
+        }
+      } else {
+        const state = image.localPath ? "已作为真实图像输入附加" : `下载失败：${clean(image.error) || "未知"}`;
+        lines.push(`  - 图片 ${imgIndex + 1}（${clean(image.mimeType) || "未知类型"}，${Number(image.size || 0)} bytes，${state}）`);
       }
+    }
+    for (const attachment of (message.attachments || []).filter(isImageAttachment)) {
+      lines.push(`  - 图片附件（${clean(attachment.name || attachment.file || "图片")}，已作为真实图像输入附加）`);
     }
   }
   appendStickerCatalog(lines, stickerCatalog);

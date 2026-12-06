@@ -10,7 +10,7 @@ import {
   uniqueImagePaths
 } from "../src/security/subscription-input.js";
 import { QqMediaManager } from "../src/qq/media-manager.js";
-import { normalizeOneBotGroupMessage } from "../src/qq/message-normalizer.js";
+import { normalizeOneBotGroupMessage, normalizeOneBotPrivateMessage } from "../src/qq/message-normalizer.js";
 import { compactMessageContext } from "../src/security/message-context.js";
 import { messageResourceHints } from "../src/qq/resource-hints.js";
 import { OneBotClient } from "../src/qq/onebot-client.js";
@@ -218,6 +218,136 @@ test("cacheMessageImages retries with forceRefresh when inline image URL fails",
     assert.ok(message.images[0].localPath);
     assert.equal(message.images[0].error, undefined);
     assert.ok(requests.some((req) => req.url.endsWith("/get_image") && req.body?.file === "stale.png"));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("private text + pasted image message (array & CQ string formats) preserves text and vision image", async () => {
+  const root = await mkdtemp(join(tmpdir(), "wb-private-text-img-"));
+  try {
+    const fetchedUrls = [];
+    const media = new QqMediaManager({
+      rootDir: root,
+      fetchImpl: async (url) => {
+        fetchedUrls.push(String(url));
+        return new Response(PNG_1X1, { status: 200, headers: { "content-type": "image/png" } });
+      }
+    });
+    const arrayMsg = normalizeOneBotPrivateMessage({
+      post_type: "message",
+      message_type: "private",
+      user_id: 20002,
+      message_id: "priv-arr-1",
+      self_id: 99999,
+      message: [
+        { type: "text", data: { text: "帮我看看这张图" } },
+        { type: "image", data: { file: "paste.png", url: "https://img.example/paste.png?a=1&amp;rkey=2" } }
+      ]
+    });
+    arrayMsg.images = await media.cacheMessageImages(arrayMsg);
+
+    const cqMsg = normalizeOneBotPrivateMessage({
+      post_type: "message",
+      message_type: "private",
+      user_id: 20002,
+      message_id: "priv-cq-2",
+      self_id: 99999,
+      message: "再看这一张[CQ:image,file=cq.png,url=https://img.example/cq.png?x=1&amp;rkey=9]"
+    });
+    cqMsg.images = await media.cacheMessageImages(cqMsg);
+
+    assert.equal(arrayMsg.text, "帮我看看这张图");
+    assert.equal(cqMsg.text, "再看这一张");
+    assert.equal(fetchedUrls[0], "https://img.example/paste.png?a=1&rkey=2");
+    assert.equal(fetchedUrls[1], "https://img.example/cq.png?x=1&rkey=9");
+    assert.ok(arrayMsg.images[0].localPath);
+    assert.ok(cqMsg.images[0].localPath);
+
+    const imagePaths = uniqueImagePaths([arrayMsg, cqMsg]);
+    assert.equal(imagePaths.length, 2);
+    const contextText = compactMessageContext([arrayMsg, cqMsg], [arrayMsg, cqMsg], imagePaths).join("\n");
+    assert.match(contextText, /帮我看看这张图/);
+    assert.match(contextText, /图1 视觉输入（image_index=1）/);
+    assert.match(contextText, /再看这一张/);
+    assert.match(contextText, /图2 视觉输入（image_index=1）/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("resolveImageRef falls back to /get_msg when /get_image returns container-only path, and supports base64", async () => {
+  const root = await mkdtemp(join(tmpdir(), "wb-img-fallback-"));
+  try {
+    const oneBot = new OneBotClient({
+      baseUrl: "http://127.0.0.1:3000",
+      fetchImpl: async (url, init) => {
+        const body = init?.body ? JSON.parse(init.body) : {};
+        if (String(url).endsWith("/get_image")) {
+          if (body.file === "container-only.png") {
+            return new Response(JSON.stringify({ status: "ok", retcode: 0, data: { file: "/app/.config/QQ/container-only.png" } }), { status: 200 });
+          }
+          return new Response(JSON.stringify({ status: "ok", retcode: 0, data: { base64: PNG_1X1.toString("base64") } }), { status: 200 });
+        }
+        if (String(url).endsWith("/get_msg")) {
+          return new Response(JSON.stringify({
+            status: "ok",
+            retcode: 0,
+            data: {
+              message: [
+                { type: "text", data: { text: "图文混排" } },
+                { type: "image", data: { file: "container-only.png", url: "https://fresh.example/recovered.png" } }
+              ]
+            }
+          }), { status: 200 });
+        }
+        return new Response("not found", { status: 404 });
+      }
+    });
+    const media = new QqMediaManager({
+      rootDir: root,
+      fetchImpl: async (url) => {
+        if (String(url) === "https://fresh.example/recovered.png") {
+          return new Response(PNG_1X1, { status: 200, headers: { "content-type": "image/png" } });
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      }
+    });
+
+    const msgContainer = normalizeOneBotPrivateMessage({
+      post_type: "message",
+      message_type: "private",
+      user_id: 20002,
+      message_id: "1001",
+      self_id: 99999,
+      message: [
+        { type: "text", data: { text: "图文混排" } },
+        { type: "image", data: { file: "container-only.png" } }
+      ]
+    });
+    msgContainer.images = await media.cacheMessageImages(msgContainer, {
+      resolveImageRef: (ref, opts) => oneBot.resolveImageRef(ref, { ...opts, messageId: msgContainer.messageId })
+    });
+    assert.ok(msgContainer.images[0].localPath);
+    assert.equal(msgContainer.images[0].error, undefined);
+
+    const msgBase64 = normalizeOneBotPrivateMessage({
+      post_type: "message",
+      message_type: "private",
+      user_id: 20002,
+      message_id: "1002",
+      self_id: 99999,
+      message: [
+        { type: "text", data: { text: "base64图片" } },
+        { type: "image", data: { file: "inline-b64.png" } }
+      ]
+    });
+    msgBase64.images = await media.cacheMessageImages(msgBase64, {
+      resolveImageRef: (ref, opts) => oneBot.resolveImageRef(ref, { ...opts, messageId: msgBase64.messageId })
+    });
+    assert.ok(msgBase64.images[0].localPath);
+    assert.equal(msgBase64.images[0].mimeType, "image/png");
+    assert.equal(msgBase64.images[0].error, undefined);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

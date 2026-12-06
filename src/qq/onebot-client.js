@@ -1,5 +1,6 @@
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
+import { decodeCqEntities, parseCqCodeSegments } from "./message-normalizer.js";
 
 const DEFAULT_FILE_UPLOAD_TIMEOUT_MS = 6 * 60 * 60 * 1000;
 const MAX_ONEBOT_RESPONSE_BYTES = 4 * 1024 * 1024;
@@ -111,13 +112,21 @@ export class OneBotClient {
   }
 
   async resolveImageRef(ref, { forceRefresh = false, messageId = null } = {}) {
-    if (!forceRefresh && ref?.url) return { url: ref.url };
+    const cleanUrl = ref?.url ? decodeCqEntities(ref.url) : "";
+    if (!forceRefresh && cleanUrl) return { url: cleanUrl };
     const fileRef = ref?.file || ref?.fileId || "";
     let lastError = null;
+    let fromGetImage = null;
     if (fileRef) {
       try {
         const result = await this.request("/get_image", { file: String(fileRef) });
-        if (result?.data?.url || result?.data?.file) return result.data;
+        if (result?.data?.url || result?.data?.file || result?.data?.base64) {
+          fromGetImage = result.data;
+          const gotUrl = decodeCqEntities(fromGetImage.url || (/^https?:\/\//i.test(String(fromGetImage.file || "")) ? fromGetImage.file : ""));
+          if (gotUrl || fromGetImage.base64) {
+            return { ...fromGetImage, ...(gotUrl ? { url: gotUrl } : {}) };
+          }
+        }
       } catch (error) {
         lastError = classifyOneBotMediaError(error);
       }
@@ -127,10 +136,15 @@ export class OneBotClient {
         lastError ||= classifyOneBotMediaError(error);
         return null;
       });
-      if (fromMessage) return fromMessage;
+      if (fromMessage) {
+        const merged = { ...(fromGetImage || {}), ...fromMessage };
+        if (merged.url) merged.url = decodeCqEntities(merged.url);
+        return merged;
+      }
     }
+    if (fromGetImage) return fromGetImage;
     if (lastError?.code === "EXPIRED_OR_DELETED") throw lastError;
-    if (!forceRefresh && ref?.url) return { url: ref.url };
+    if (!forceRefresh && cleanUrl) return { url: cleanUrl };
     if (lastError) throw lastError;
     return null;
   }
@@ -244,19 +258,29 @@ export class OneBotClient {
 
   async resolveMediaFromMessage(messageId, ref, effectiveKind) {
     const message = await this.getMessage(messageId);
-    const segments = Array.isArray(message?.message) ? message.message : [];
+    const segments = Array.isArray(message?.message)
+      ? message.message
+      : typeof message?.message === "string" && message.message.includes("[CQ:")
+        ? parseCqCodeSegments(message.message)
+        : typeof message?.raw_message === "string" && message.raw_message.includes("[CQ:")
+          ? parseCqCodeSegments(message.raw_message)
+          : [];
     if (segments.length === 0) return null;
 
     if (effectiveKind === "image") {
       const imageSegments = segments.filter((seg) => seg?.type === "image" || seg?.type === "mface");
       const matched = imageSegments.find((seg) =>
         (ref.file && seg.data?.file === ref.file)
+        || (ref.fileId && (seg.data?.file_id === ref.fileId || seg.data?.fileId === ref.fileId || seg.data?.file === ref.fileId))
         || (ref.emojiId && seg.data?.emoji_id === ref.emojiId)
       ) || (Number.isInteger(ref.index) ? imageSegments[ref.index] : null)
         || (imageSegments.length === 1 ? imageSegments[0] : null);
-      const url = matched?.data?.url || matched?.data?.src || "";
-      const file = matched?.data?.file || "";
-      return url || file ? { ...(url ? { url } : {}), ...(file ? { file } : {}) } : null;
+      const url = decodeCqEntities(matched?.data?.url || matched?.data?.src || matched?.data?.imageUrl || matched?.data?.image_url || "");
+      const file = String(matched?.data?.file || matched?.data?.file_id || "");
+      const base64 = matched?.data?.base64 || "";
+      return url || file || base64
+        ? { ...(url ? { url } : {}), ...(file ? { file } : {}), ...(base64 ? { base64 } : {}) }
+        : null;
     }
 
     const allowedTypes = effectiveKind === "record" || effectiveKind === "audio"
