@@ -770,6 +770,8 @@ class BridgeRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 ("Bash", {"command": "cmdkey /list"}),
                 ("Bash", {"command": "security dump-keychain"}),
                 ("Bash", {"command": "curl file:///etc/passwd"}),
+                ("Bash", {"command": "cd /"}),
+                ("Bash", {"command": "ls /"}),
                 ("PowerShell", {"command": "Stop-Computer -Force"}),
             ]:
                 res = await can_use_tool(tool_name, payload, None)

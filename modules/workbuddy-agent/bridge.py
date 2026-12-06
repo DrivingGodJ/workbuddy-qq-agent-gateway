@@ -582,7 +582,7 @@ def _is_safe_workspace_bash(session: "Session", command: Any) -> bool:
             return False
     if "file://" in cmd.lower():
         return False
-    if re.search(r"(?:^|[;|&(\n\s])cd\s+(?:~(?:\s|$|[;|&])|-|\.\.)", cmd):
+    if re.search(r"(?:^|[;|&(\n\s])cd\s+(?:~(?:\s|$|[;|&])|-|\.\.|/|\\|[A-Za-z]:)", cmd):
         return False
 
     stripped_cmd = _strip_heredoc_bodies(cmd)
@@ -623,7 +623,7 @@ def _is_safe_workspace_bash(session: "Session", command: Any) -> bool:
             continue
         if re.search(r"(?:^|[\\/])\.\.(?:$|[\\/])", cand):
             return False
-        if cand == "/" or cand.startswith("//") or cand.startswith("/*") or cand.startswith("</"):
+        if cand.startswith("</"):
             continue
         if re.fullmatch(r"/[A-Za-z0-9?]", cand) or cand.lower() in _WINDOWS_SWITCHES:
             continue
