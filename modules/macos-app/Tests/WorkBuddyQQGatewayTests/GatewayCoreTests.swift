@@ -979,4 +979,35 @@ struct GatewayCoreTests {
         #expect(ConversationConfigDraft.hasContextLinkChanges(draftGroupId: "888888", target: privateTarget))
         #expect(!ConversationConfigDraft.hasContextLinkChanges(draftGroupId: "888888", target: groupTarget))
     }
+
+    @Test("AppState persists mandatory onboarding progress and allows free exit on rerun")
+    @MainActor
+    func mandatoryOnboardingPersistenceAndResume() async throws {
+        let suiteName = "WorkBuddyQQGatewayTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state1 = AppState(userDefaults: defaults)
+        state1.beginMandatoryOnboarding()
+        #expect(state1.requiresMandatoryOnboarding)
+        #expect(!state1.hasCompletedInitialOnboarding)
+
+        state1.recordOnboardingStep(.vmAndContainer)
+        #expect(state1.onboardingResumeStepRaw == OnboardingStep.vmAndContainer.rawValue)
+
+        // Simulate restart / reboot mid-onboarding
+        let state2 = AppState(userDefaults: defaults)
+        #expect(state2.requiresMandatoryOnboarding)
+        #expect(state2.onboardingResumeStepRaw == OnboardingStep.vmAndContainer.rawValue)
+        state2.prepareOnboardingForDisplay(isManualRerun: false)
+        #expect(state2.onboarding.currentStep == .vmAndContainer)
+
+        // Completing onboarding clears mandatory gate
+        state2.markOnboardingCompleted()
+        let state3 = AppState(userDefaults: defaults)
+        #expect(!state3.requiresMandatoryOnboarding)
+        #expect(state3.hasCompletedInitialOnboarding)
+        state3.prepareOnboardingForDisplay(isManualRerun: true)
+        #expect(state3.onboarding.currentStep == .detectMode)
+    }
 }

@@ -230,6 +230,39 @@ public final class OnboardingOrchestrator {
         }
     }
 
+    public func canAdvanceConsideringPriorSteps(from step: OnboardingStep, isQQOnline: Bool) -> Bool {
+        OnboardingStep.allCases
+            .filter { $0.rawValue <= step.rawValue }
+            .allSatisfy { canAdvance(from: $0, isQQOnline: isQQOnline) }
+    }
+
+    public func stepVerificationHintConsideringPriorSteps(for step: OnboardingStep, isQQOnline: Bool) -> String? {
+        for prior in OnboardingStep.allCases where prior.rawValue < step.rawValue {
+            if !canAdvance(from: prior, isQQOnline: isQQOnline) {
+                return "前置步骤「\(prior.title)」尚未完成或通过检测，请返回该步确认。"
+            }
+        }
+        return stepVerificationHint(for: step, isQQOnline: isQQOnline)
+    }
+
+    public func probeStatusForResume(upTo target: OnboardingStep) async {
+        if target.rawValue >= OnboardingStep.workbuddyLogin.rawValue && !workbuddyLoggedIn {
+            await refreshWorkBuddyLoginStatus()
+        }
+        if target.rawValue >= OnboardingStep.vmAndContainer.rawValue && !(colimaRunning && (containerReady || containerVerified)) {
+            await probeVMAndContainerStatus()
+        }
+        if target.rawValue >= OnboardingStep.qqScanAndOneBot.rawValue {
+            if !credentialsGenerated,
+               keychain.read(account: .hubApiToken) != nil,
+               keychain.read(account: .oneBotApiToken) != nil,
+               !ownerQQ.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               !botQQ.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                credentialsGenerated = true
+            }
+        }
+    }
+
     public func stepVerificationHint(for step: OnboardingStep, isQQOnline: Bool) -> String? {
         switch step {
         case .detectMode:

@@ -54,6 +54,7 @@ struct GeneralServiceTab: View {
                         .foregroundStyle(.secondary)
                     Spacer()
                     Button("重新打开安装向导") {
+                        appState.prepareOnboardingForDisplay(isManualRerun: !appState.requiresMandatoryOnboarding)
                         openWindow(id: "onboarding")
                     }
                 }

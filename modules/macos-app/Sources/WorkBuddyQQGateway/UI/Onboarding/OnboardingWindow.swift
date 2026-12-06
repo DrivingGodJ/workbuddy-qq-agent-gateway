@@ -126,6 +126,16 @@ struct OnboardingWindow: View {
             Divider()
 
             HStack {
+                if appState.requiresMandatoryOnboarding {
+                    Button("退出应用") {
+                        NSApp.terminate(nil)
+                    }
+                } else {
+                    Button("退出向导") {
+                        dismiss()
+                    }
+                    .disabled(wizard.isBusy)
+                }
                 if wizard.currentStep.rawValue > 1 {
                     Button("上一步") {
                         if let prev = OnboardingStep(rawValue: wizard.currentStep.rawValue - 1) {
@@ -136,7 +146,7 @@ struct OnboardingWindow: View {
                 }
                 Spacer()
                 if wizard.currentStep != .permissionsAndLaunch,
-                   let hint = wizard.stepVerificationHint(for: wizard.currentStep, isQQOnline: appState.isQQOneBotOnline) {
+                   let hint = wizard.stepVerificationHintConsideringPriorSteps(for: wizard.currentStep, isQQOnline: appState.isQQOneBotOnline) {
                     HStack(spacing: 4) {
                         Image(systemName: "exclamationmark.circle")
                             .foregroundStyle(.orange)
@@ -153,7 +163,7 @@ struct OnboardingWindow: View {
                             Task {
                                 let ok = await wizard.finishOnboarding(supervisor: appState.supervisor, appState: appState)
                                 if ok {
-                                    appState.shouldPromptOnboarding = false
+                                    appState.markOnboardingCompleted()
                                     dismiss()
                                 }
                             }
@@ -168,16 +178,25 @@ struct OnboardingWindow: View {
                         }
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(wizard.isBusy || !wizard.canAdvance(from: wizard.currentStep, isQQOnline: appState.isQQOneBotOnline))
+                    .disabled(wizard.isBusy || !wizard.canAdvanceConsideringPriorSteps(from: wizard.currentStep, isQQOnline: appState.isQQOneBotOnline))
                 }
             }
             .padding(14)
         }
+        .background(OnboardingWindowCloseGuard(isMandatory: appState.requiresMandatoryOnboarding))
         .task {
             await wizard.runStep1Detection()
             await wizard.refreshLocalDockerImages()
+            if appState.requiresMandatoryOnboarding {
+                let target = OnboardingStep(rawValue: appState.onboardingResumeStepRaw) ?? .detectMode
+                if target.rawValue > OnboardingStep.detectMode.rawValue {
+                    await wizard.probeStatusForResume(upTo: target)
+                    wizard.currentStep = target
+                }
+            }
         }
         .onChange(of: wizard.currentStep) { _, newStep in
+            appState.recordOnboardingStep(newStep)
             if newStep == .workbuddyLogin && !wizard.isBusy && !wizard.workbuddyLoggedIn {
                 Task { await wizard.refreshWorkBuddyLoginStatus() }
             } else if newStep == .vmAndContainer && !wizard.isBusy && !(wizard.colimaRunning && wizard.containerReady) {
@@ -252,7 +271,7 @@ struct OnboardingWindow: View {
                 HStack(spacing: 12) {
                     Button("无损接管并进入主界面") {
                         wizard.chooseTakeover()
-                        appState.shouldPromptOnboarding = false
+                        appState.markOnboardingCompleted()
                         dismiss()
                     }
                     .buttonStyle(.borderedProminent)
@@ -1037,5 +1056,34 @@ struct OnboardingWindow: View {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(value, forType: .string)
         copiedHint = "已复制「\(label)」到剪贴板。"
+    }
+}
+
+private struct OnboardingWindowCloseGuard: NSViewRepresentable {
+    let isMandatory: Bool
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async {
+            updateWindow(view.window)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async {
+            updateWindow(nsView.window)
+        }
+    }
+
+    private func updateWindow(_ window: NSWindow?) {
+        guard let window else { return }
+        if isMandatory {
+            window.styleMask.remove(.closable)
+            window.standardWindowButton(.closeButton)?.isEnabled = false
+        } else {
+            window.styleMask.insert(.closable)
+            window.standardWindowButton(.closeButton)?.isEnabled = true
+        }
     }
 }

@@ -108,6 +108,8 @@ public enum OverallHealthLevel: Sendable {
 @Observable
 public final class AppState {
     public static let keepColimaRunningOnQuitKey = "keepColimaRunningOnQuit"
+    public static let onboardingCompletedKey = "onboardingCompleted"
+    public static let onboardingResumeStepKey = "onboardingResumeStep"
 
     // Public reactive state
     public var gatewayState: GatewayState?
@@ -152,6 +154,10 @@ public final class AppState {
     public var retryingSubscriptionIds: Set<String> = []
     public var isRefreshingModels: Bool = false
     public var shouldPromptOnboarding: Bool = false
+    public var hasCompletedInitialOnboarding: Bool = false
+    public var requiresMandatoryOnboarding: Bool = false
+    public var onboardingResumeStepRaw: Int = OnboardingStep.detectMode.rawValue
+    public var hasBootstrapped: Bool = false
     public var qqLoginPromptMode: QQLoginPromptMode?
     public var qqLoginPromptDismissed: Bool = false
     public var isWaitingForQQAutoLogin: Bool = false
@@ -185,6 +191,13 @@ public final class AppState {
     ) {
         self.userDefaults = userDefaults
         self.keepColimaRunningOnQuit = userDefaults.bool(forKey: Self.keepColimaRunningOnQuitKey)
+        let storedOnboardingCompleted = userDefaults.object(forKey: Self.onboardingCompletedKey) as? Bool
+        self.hasCompletedInitialOnboarding = storedOnboardingCompleted == true
+        self.requiresMandatoryOnboarding = storedOnboardingCompleted == false
+        let storedResumeStep = userDefaults.integer(forKey: Self.onboardingResumeStepKey)
+        self.onboardingResumeStepRaw = (1...OnboardingStep.allCases.count).contains(storedResumeStep)
+            ? storedResumeStep
+            : OnboardingStep.detectMode.rawValue
         self.supervisor = supervisor ?? RuntimeSupervisor(
             detector: detector,
             launchAgents: launchAgents,
@@ -207,6 +220,36 @@ public final class AppState {
 
     public var agentName: String {
         gatewayState?.persona?.name ?? "小伴"
+    }
+
+    public func recordOnboardingStep(_ step: OnboardingStep) {
+        guard requiresMandatoryOnboarding else { return }
+        onboardingResumeStepRaw = step.rawValue
+        userDefaults.set(step.rawValue, forKey: Self.onboardingResumeStepKey)
+    }
+
+    public func beginMandatoryOnboarding() {
+        hasCompletedInitialOnboarding = false
+        requiresMandatoryOnboarding = true
+        shouldPromptOnboarding = true
+        userDefaults.set(false, forKey: Self.onboardingCompletedKey)
+    }
+
+    public func markOnboardingCompleted() {
+        hasCompletedInitialOnboarding = true
+        requiresMandatoryOnboarding = false
+        shouldPromptOnboarding = false
+        onboardingResumeStepRaw = OnboardingStep.detectMode.rawValue
+        userDefaults.set(true, forKey: Self.onboardingCompletedKey)
+        userDefaults.set(OnboardingStep.detectMode.rawValue, forKey: Self.onboardingResumeStepKey)
+    }
+
+    public func prepareOnboardingForDisplay(isManualRerun: Bool) {
+        if !isManualRerun && requiresMandatoryOnboarding {
+            onboarding.currentStep = OnboardingStep(rawValue: onboardingResumeStepRaw) ?? .detectMode
+        } else {
+            onboarding.currentStep = .detectMode
+        }
     }
 
     public var isQQOneBotOnline: Bool {
@@ -288,12 +331,21 @@ public final class AppState {
         startQQStatusPolling()
 
         let health = await supervisor.checkHubHealth()
-        if health?.ok == true {
+        let storedCompleted = userDefaults.object(forKey: Self.onboardingCompletedKey) as? Bool
+        if storedCompleted == false {
+            beginMandatoryOnboarding()
+            if health?.ok == true {
+                await connectStreamsAndRefresh()
+            } else if case .existingTakeover(let existing) = deploymentMode,
+                      existing.envFileURL != nil || existing.hasHubLaunchAgent {
+                await connectStreamsAndRefresh()
+            }
+        } else if health?.ok == true {
+            markOnboardingCompleted()
             await connectStreamsAndRefresh()
-            shouldPromptOnboarding = false
         } else if case .existingTakeover(let existing) = deploymentMode,
                   existing.envFileURL != nil || existing.hasHubLaunchAgent {
-            shouldPromptOnboarding = false
+            markOnboardingCompleted()
             if autoStartServicesOnLaunch {
                 statusBanner = "正在启动本地网关服务…"
                 do {
@@ -305,8 +357,9 @@ public final class AppState {
             }
             await connectStreamsAndRefresh()
         } else {
-            shouldPromptOnboarding = true
+            beginMandatoryOnboarding()
         }
+        hasBootstrapped = true
 
         if autoStartServicesOnLaunch,
            case .existingTakeover(let existing) = deploymentMode,

@@ -24,8 +24,16 @@ internal sealed class DesktopSettings
     public bool KeepWslEngineRunningAfterExit { get; set; }
     public bool CheckUpdates { get; set; } = true;
     public bool KeepAwake { get; set; }
+    public bool? OnboardingCompleted { get; set; }
+    public int OnboardingStep { get; set; }
 
     public bool Configured => OwnerQq.Length > 0 && BotQq.Length > 0;
+    public bool NeedsOnboarding => OnboardingCompleted switch
+    {
+        true => false,
+        false => true,
+        null => !Configured
+    };
     public const string Container = "workbuddy-qq-snowluma";
     public const string WslDistro = "WorkBuddySnowLuma";
     public const string WslDockerContext = "wsl:WorkBuddySnowLuma";

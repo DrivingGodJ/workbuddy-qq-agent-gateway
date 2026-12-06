@@ -14,17 +14,22 @@ struct MainSplitView: View {
                 HStack {
                     Image(systemName: "wand.and.stars")
                         .foregroundStyle(.blue)
-                    Text("检测到本机尚未配置网关服务，可通过图形化向导一键完成环境准备与登录。")
+                    Text(appState.requiresMandatoryOnboarding
+                         ? "首次启动安装向导尚未完成；请按步骤完成环境准备与登录后再进入主界面。"
+                         : "检测到本机尚未配置网关服务，可通过图形化向导一键完成环境准备与登录。")
                         .font(.callout)
                     Spacer()
-                    Button("打开安装向导") {
+                    Button(appState.requiresMandatoryOnboarding ? "继续安装向导" : "打开安装向导") {
+                        appState.prepareOnboardingForDisplay(isManualRerun: !appState.requiresMandatoryOnboarding)
                         openWindow(id: "onboarding")
                     }
                     .buttonStyle(.borderedProminent)
-                    Button("稍后") {
-                        appState.shouldPromptOnboarding = false
+                    if !appState.requiresMandatoryOnboarding {
+                        Button("稍后") {
+                            appState.shouldPromptOnboarding = false
+                        }
+                        .buttonStyle(.borderless)
                     }
-                    .buttonStyle(.borderless)
                 }
                 .padding(10)
                 .background(Color.blue.opacity(0.10))
@@ -79,8 +84,39 @@ struct MainSplitView: View {
                 .padding(.top, 8)
             }
 
-            rootContent
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            ZStack {
+                rootContent
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .disabled(appState.requiresMandatoryOnboarding)
+
+                if appState.requiresMandatoryOnboarding {
+                    VStack(spacing: 14) {
+                        Image(systemName: "wand.and.stars")
+                            .font(.system(size: 36))
+                            .foregroundStyle(.blue)
+                        Text("首次安装向导尚未完成")
+                            .font(.title3.weight(.semibold))
+                        Text("为了确保节点、容器引擎、WorkBuddy 与 QQ 登录均已就绪，首次安装完成前无法跳过向导；如因重启电脑中断，将从上次所在步骤自动继续。")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: 440)
+                        HStack(spacing: 12) {
+                            Button("继续安装向导") {
+                                appState.prepareOnboardingForDisplay(isManualRerun: false)
+                                openWindow(id: "onboarding")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            Button("退出应用") {
+                                NSApp.terminate(nil)
+                            }
+                        }
+                    }
+                    .padding(28)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(.regularMaterial)
+                }
+            }
         }
         .toolbar {
             ToolbarItem(placement: .principal) {
@@ -207,7 +243,20 @@ struct MainSplitView: View {
                 openWindow(id: "main")
                 NSApp.activate(ignoringOtherApps: true)
             }
+            triggerMandatoryOnboardingIfNeeded()
         }
+        .onChange(of: appState.hasBootstrapped) { _, _ in
+            triggerMandatoryOnboardingIfNeeded()
+        }
+        .onChange(of: appState.requiresMandatoryOnboarding) { _, _ in
+            triggerMandatoryOnboardingIfNeeded()
+        }
+    }
+
+    private func triggerMandatoryOnboardingIfNeeded() {
+        guard appState.hasBootstrapped, appState.requiresMandatoryOnboarding else { return }
+        appState.prepareOnboardingForDisplay(isManualRerun: false)
+        openWindow(id: "onboarding")
     }
 
     private var connectionColor: Color {

@@ -97,14 +97,22 @@ public sealed partial class MainWindow
     private async Task OpenOnboardingAsync()
     {
         if (dialogOpen || quitting || Root.XamlRoot is null) return;
-        var stepIndex = 0;
+        bool mandatory = settings.NeedsOnboarding;
+        bool completedThisSession = false;
+        int initialStep = mandatory ? Math.Clamp(settings.OnboardingStep, 0, Steps.Length - 1) : 0;
+        if (mandatory && settings.OnboardingCompleted != false)
+        {
+            settings.OnboardingCompleted = false;
+            try { settings.Save(); } catch { }
+        }
+        var stepIndex = initialStep;
         var busy = false;
         var workBuddyBlocking = false;
         var closed = false;
         WorkBuddyAuthSection? workBuddyAuth = null;
 
         bool[] stepVerified = new bool[Steps.Length];
-        bool step1Detected = false;
+        bool step1Detected = initialStep > 0;
         bool depNodeOk = false;
         bool depWslOk = false;
         bool depEngineOk = false;
@@ -135,19 +143,37 @@ public sealed partial class MainWindow
             return max;
         }
 
-        string? GetStepVerificationHint() => stepIndex switch
+        bool CanAdvanceFrom(int index)
         {
-            0 when !stepVerified[0] => "正在检测当前配置状态，请稍候…",
-            1 when !stepVerified[1] => $"请先完成并验证全部依赖（{(depNodeOk ? 1 : 0) + (depWslOk ? 1 : 0) + (depEngineOk ? 1 : 0) + (depSdkOk ? 1 : 0)}/4 已通过）",
-            2 when !stepVerified[2] => "请先完成 WorkBuddy / CodeBuddy 账号登录",
-            3 when !stepVerified[3] => !step4ImageValid
-                ? "请输入有效的 SnowLuma 镜像地址（不能包含空格或以 - 开头）"
-                : "请先完成 SnowLuma 容器准备并确认容器处于运行状态",
-            4 when !stepVerified[4] => !step5OneBotSynced
-                ? "请先在第 1 步保存 QQ 号并同步 OneBot 配置"
-                : "请先扫码登录机器人 QQ 小号并确认检测为已上线",
-            _ => null
-        };
+            int limit = Math.Min(index, Steps.Length - 2);
+            for (int i = 0; i <= limit; i++)
+            {
+                if (!stepVerified[i]) return false;
+            }
+            return true;
+        }
+
+        string? GetStepVerificationHint()
+        {
+            for (int i = 0; i < stepIndex && i < Steps.Length - 1; i++)
+            {
+                if (!stepVerified[i])
+                    return $"前置步骤「{Steps[i]}」尚未通过校验，请稍候完成自动检测或返回该步完成。";
+            }
+            return stepIndex switch
+            {
+                0 when !stepVerified[0] => "正在检测当前配置状态，请稍候…",
+                1 when !stepVerified[1] => $"请先完成并验证全部依赖（{(depNodeOk ? 1 : 0) + (depWslOk ? 1 : 0) + (depEngineOk ? 1 : 0) + (depSdkOk ? 1 : 0)}/4 已通过）",
+                2 when !stepVerified[2] => "请先完成 WorkBuddy / CodeBuddy 账号登录",
+                3 when !stepVerified[3] => !step4ImageValid
+                    ? "请输入有效的 SnowLuma 镜像地址（不能包含空格或以 - 开头）"
+                    : "请先完成 SnowLuma 容器准备并确认容器处于运行状态",
+                4 when !stepVerified[4] => !step5OneBotSynced
+                    ? "请先在第 1 步保存 QQ 号并同步 OneBot 配置"
+                    : "请先扫码登录机器人 QQ 小号并确认检测为已上线",
+                _ => null
+            };
+        }
 
         var accentStyle = Application.Current.Resources["AccentButtonStyle"] as Style;
         var accentBrush = Application.Current.Resources.TryGetValue("AccentFillColorDefaultBrush", out var accentResource) && accentResource is Brush ab
@@ -269,6 +295,14 @@ public sealed partial class MainWindow
         var footerLeft = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         footerLeft.Children.Add(previous);
         footerLeft.Children.Add(openLogs);
+        if (mandatory)
+        {
+            footerLeft.Children.Add(Button("退出应用", () =>
+            {
+                Quit();
+                return Task.CompletedTask;
+            }));
+        }
         var footerHintText = new TextBlock
         {
             FontSize = 12,
@@ -289,6 +323,7 @@ public sealed partial class MainWindow
 
         var dialog = CreateDialog("安装向导", shell);
         dialog.Title = null;
+        if (mandatory) dialog.CloseButtonText = "";
 
         void UpdateHeaderPills()
         {
@@ -326,7 +361,9 @@ public sealed partial class MainWindow
                 stepButtons[i].IsEnabled = canInteract && i <= maxAllowed;
             previous.Visibility = stepIndex > 0 ? Visibility.Visible : Visibility.Collapsed;
             previous.IsEnabled = canInteract && stepIndex > 0;
-            bool canAdvance = stepIndex == Steps.Length - 1 || stepVerified[stepIndex];
+            bool canAdvance = stepIndex == Steps.Length - 1
+                ? (settings.Configured && CanAdvanceFrom(Steps.Length - 2))
+                : CanAdvanceFrom(stepIndex);
             next.IsEnabled = canInteract && canAdvance;
             next.Content = stepIndex < Steps.Length - 1 ? "下一步" : "启动网关并进入主界面";
             var hint = GetStepVerificationHint();
@@ -456,7 +493,7 @@ public sealed partial class MainWindow
             RecomputeStepVerification();
             if (stepIndex < Steps.Length - 1)
             {
-                if (stepVerified[stepIndex]) Navigate(stepIndex + 1);
+                if (CanAdvanceFrom(stepIndex)) Navigate(stepIndex + 1);
                 return;
             }
             if (!settings.Configured) { message.Text = "请返回上一步，先保存 QQ 配置。"; return; }
@@ -465,12 +502,22 @@ public sealed partial class MainWindow
             {
                 await ConnectAsync();
                 if (!runtime.Running) throw new InvalidOperationException(lastConnectError ?? "网关启动失败，请检查运行依赖。");
+                settings.OnboardingCompleted = true;
+                settings.OnboardingStep = 0;
+                settings.Save();
+                completedThisSession = true;
                 dialog.Hide();
             });
         };
 
         dialog.Closing += (_, args) =>
         {
+            if (mandatory && !completedThisSession && !quitting)
+            {
+                args.Cancel = true;
+                message.Text = "首次安装向导尚未完成，不能跳过；如需重启电脑，直接重启或点击「退出应用」，下次打开会自动从当前步骤继续。";
+                return;
+            }
             if (busy && stepIndex != Steps.Length - 1)
             {
                 args.Cancel = true;
@@ -513,10 +560,13 @@ public sealed partial class MainWindow
                             Navigate(1);
                             return Task.CompletedTask;
                         });
+                        var guidance = mandatory
+                            ? $"检测到本机已有部分网关配置（管理员 QQ {settings.OwnerQq} · 机器人 {settings.BotQq}），但首次安装向导尚未完成，请点击下方按钮继续逐项校验。"
+                            : $"检测到本机已有网关配置（管理员 QQ {settings.OwnerQq} · 机器人 {settings.BotQq}）。可点击下方按钮逐项复查环境，或直接关闭向导进入主界面。";
                         page.Children.Add(OnboardingCardWithBadge("1", "已检测到现有网关配置",
                             $"管理员 QQ {settings.OwnerQq} · 机器人 {settings.BotQq}",
                             step1Badge.Root,
-                            Body($"检测到本机已有网关配置（管理员 QQ {settings.OwnerQq} · 机器人 {settings.BotQq}）。可点击下方按钮逐项复查环境，或直接关闭向导进入主界面。"),
+                            Body(guidance),
                             Row(reviewButton)));
                     }
                     else
@@ -1000,12 +1050,107 @@ public sealed partial class MainWindow
             }
             content.Content = page;
             stepIndex = target;
+            if (mandatory && settings.OnboardingStep != target)
+            {
+                settings.OnboardingStep = target;
+                try { settings.Save(); } catch { }
+            }
             RefreshWizardState();
             message.Text = "";
             scroll.ChangeView(null, 0, null, disableAnimation: true);
         }
 
-        Render(0);
+        async Task ProbePriorStepsAsync(int resumeStep)
+        {
+            step1Detected = true;
+            RefreshWizardState();
+            if (resumeStep > 1)
+            {
+                try
+                {
+                    var nodeText = await NodeSetup.DetectAsync();
+                    if (!closed) depNodeOk = nodeText.Contains("已就绪", StringComparison.Ordinal);
+                }
+                catch { }
+                try
+                {
+                    var wslStatus = await WslEngineSetup.InspectWslAsync();
+                    if (!closed) depWslOk = wslStatus.IsModernWsl;
+                }
+                catch { }
+                try
+                {
+                    if (WslEngineSetup.IsDistroRegistered())
+                    {
+                        var engineText = await WslEngineSetup.DetectAsync();
+                        if (!closed) depEngineOk = engineText.Contains("已就绪", StringComparison.Ordinal);
+                        if (!depEngineOk && resumeStep >= 3)
+                        {
+                            if (await WslEngineSetup.EnsureRunningAsync(ReportProgress) && !closed)
+                                depEngineOk = (await WslEngineSetup.DetectAsync()).Contains("已就绪", StringComparison.Ordinal);
+                        }
+                    }
+                }
+                catch { }
+                try
+                {
+                    if (File.Exists(GatewayRuntime.Python) && File.Exists(GatewayRuntime.CodeBuddy))
+                    {
+                        var sdkOut = await GatewayRuntime.RunAsync(GatewayRuntime.Python,
+                            ["-I", "-c", "import codebuddy_agent_sdk, PIL; print('ok')"]);
+                        if (!closed) depSdkOk = !string.IsNullOrWhiteSpace(sdkOut);
+                    }
+                }
+                catch { }
+                if (!closed) RefreshWizardState();
+            }
+            if (resumeStep > 2 && !closed)
+            {
+                try
+                {
+                    var authStatus = await WorkBuddyAuthHelper.Shared.InspectAsync();
+                    if (!closed)
+                    {
+                        lastWorkBuddyAuthStatus = authStatus;
+                        workBuddyLoggedIn = authStatus.LoggedIn;
+                    }
+                }
+                catch { }
+                if (!closed) RefreshWizardState();
+            }
+            if (resumeStep > 3 && !closed)
+            {
+                try
+                {
+                    if (!string.IsNullOrWhiteSpace(settings.Image))
+                        await runtime.ResumeSnowLumaAsync(startEngine: true);
+                    var (engOk, contOk, _) = await GatewayRuntime.ProbeSnowLumaStateAsync();
+                    if (!closed) step4ContainerReady = engOk && contOk;
+                }
+                catch { }
+                if (!closed) RefreshWizardState();
+            }
+            if (resumeStep >= 4 && settings.Configured && !closed)
+            {
+                step5OneBotSynced = true;
+                try
+                {
+                    if (!runtime.Running && depNodeOk && depSdkOk && step4ContainerReady)
+                        await runtime.StartAsync();
+                    if (runtime.Running && !closed)
+                    {
+                        var login = await runtime.ApiAsync("/api/qq/login-status");
+                        if (!closed && login.TryGetProperty("ok", out var okProp) && okProp.ValueKind == JsonValueKind.True)
+                            step5QqOnline = true;
+                    }
+                }
+                catch { }
+                if (!closed) RefreshWizardState();
+            }
+        }
+
+        Render(initialStep);
+        if (initialStep > 0) _ = ProbePriorStepsAsync(initialStep);
         poll.Start();
         try { await ShowDialogSafelyAsync(dialog); }
         finally { closed = true; poll.Stop(); workBuddyAuth?.Dispose(); }

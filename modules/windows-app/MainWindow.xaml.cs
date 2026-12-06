@@ -62,6 +62,21 @@ public sealed partial class MainWindow : Window
                 .Any(arg => string.Equals(arg, "--background", StringComparison.OrdinalIgnoreCase));
             try { tray = new TrayIcon(this, RestoreAndActivate, () => _ = RunUiActionAsync(() => OpenSettingsAsync(0)), Quit); }
             catch (Exception error) { ShowStatus("系统托盘不可用", error.Message, InfoBarSeverity.Warning); }
+            if (settings.NeedsOnboarding)
+            {
+                ShowSetup();
+                if (startInBackground) RestoreAndActivate();
+                await OpenOnboardingAsync();
+                if (quitting) return;
+                if (!settings.NeedsOnboarding)
+                {
+                    if (!runtime.Running) await ConnectAsync();
+                    if (quitting) return;
+                    monitor.Start();
+                    if (settings.Configured && settings.CheckUpdates) _ = CheckUpdatesAsync(false);
+                }
+                return;
+            }
             if (startInBackground && tray is not null) AppWindow.Hide();
             if (!settings.Configured) ShowSetup();
             _ = StartRuntimeDependenciesAsync();
@@ -367,7 +382,7 @@ public sealed partial class MainWindow : Window
     private void OnClosing(AppWindow sender, AppWindowClosingEventArgs args)
     {
         args.Cancel = true;
-        if (!quitting && tray is not null && settings.RunInTray)
+        if (!quitting && !settings.NeedsOnboarding && tray is not null && settings.RunInTray)
         {
             sender.Hide();
             return;
