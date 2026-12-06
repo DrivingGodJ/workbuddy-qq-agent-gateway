@@ -20,7 +20,12 @@ struct MaintenanceDataTab: View {
         Form {
             Section("存储防膨胀策略与即时清理") {
                 if let report = appState.storageUsage {
-                    storageRow("QQ 临时图片缓存（24 小时 / 200 MB 上限）", report.categories.media?.bytes)
+                    let mediaMaxMb = report.policy?.mediaMaxMb ?? 500
+                    let mediaTtlHours = report.policy?.mediaTtlHours ?? 0
+                    let mediaLabel = mediaTtlHours > 0
+                        ? "QQ 临时图片缓存（\(mediaTtlHours) 小时 / \(mediaMaxMb) MB 上限）"
+                        : "QQ 临时图片缓存（上限 \(mediaMaxMb) MB，超限自动清理旧图）"
+                    storageRow(mediaLabel, report.categories.media?.bytes)
                     storageRow("会话工作区文件（长期保留）", report.categories.workspaces?.bytes)
                     storageRow("网关运行日志（单文件封顶 5 MB）", report.categories.logs?.bytes)
                     storageRow("临时识图任务与归档缓存", report.categories.tempJobs?.bytes)
@@ -37,7 +42,7 @@ struct MaintenanceDataTab: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else {
-                        Text("系统每小时自动清理过期 QQ 临时媒体、冗余队列、超限日志与容器核心转储；会话工作区长期保留（单工作区上限 \(report.policy?.workspaceMaxMb ?? 2048) MB）。")
+                        Text("系统每小时按空间上限自动淘汰最旧 QQ 临时图片、清理冗余队列、超限日志与容器核心转储；会话工作区长期保留（单工作区上限 \(report.policy?.workspaceMaxMb ?? 2048) MB）。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }

@@ -726,6 +726,66 @@ class BridgeRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     os.environ["HOME"] = previous_home
 
+    async def test_workspace_write_allows_powershell_task_tools_and_safe_scripts_while_blocking_escapes(self) -> None:
+        from codebuddy_agent_sdk import PermissionResultAllow, PermissionResultDeny
+        with tempfile.TemporaryDirectory() as ws_dir:
+            bridge = BRIDGE_MODULE.Bridge()
+            session = BRIDGE_MODULE.Session("thread-ws-exec", ws_dir)
+            session.permission_mode = "acceptEdits"
+            fake = FakeClient()
+            fake.connect = AsyncMock()
+            with patch("codebuddy_agent_sdk.CodeBuddySDKClient", return_value=fake) as factory:
+                await bridge._make_client(session)
+            can_use_tool = factory.call_args.kwargs["options"].can_use_tool
+
+            # Allowed commands in workspaceWrite (acceptEdits)
+            for tool_name, payload in [
+                ("Bash", {"command": 'python -c "print(10 / 2)"'}),
+                ("Bash", {"command": 'node -e "// comment\nconsole.log(\'/api\')"'}),
+                ("Bash", {"command": "python3 - <<'EOF'\nprint(1 / 2)\nEOF"}),
+                ("Bash", {"command": "cmd /c dir /b"}),
+                ("Bash", {"command": r'"C:\Program Files\nodejs\node.exe" script.js'}),
+                ("Bash", {"command": "/opt/homebrew/bin/python3 script.py"}),
+                ("Bash", {"command": "/Library/Frameworks/Python.framework/Versions/3.12/bin/python3 script.py"}),
+                ("Bash", {"command": "python3 run.py > /tmp/out.txt"}),
+                ("PowerShell", {"command": "Write-Output 'hello'; python -c 'print(3 / 2)'"}),
+                ("TaskOutput", {"task_id": "t1"}),
+                ("TaskStop", {"task_id": "t1"}),
+            ]:
+                res = await can_use_tool(tool_name, payload, None)
+                self.assertIsInstance(res, PermissionResultAllow, f"Expected allow for {tool_name}: {payload}")
+
+            # Blocked commands / escapes in workspaceWrite (acceptEdits)
+            other_user_secret = "/" + "Users" + "/other/secret.txt"
+            for tool_name, payload in [
+                ("Bash", {"command": "cat /etc/passwd"}),
+                ("Bash", {"command": "cat ~/.ssh/id_rsa"}),
+                ("Bash", {"command": f"cat {other_user_secret}"}),
+                ("Bash", {"command": r"cat C:\Windows\System32\drivers\etc\hosts"}),
+                ("Bash", {"command": "rm -rf /"}),
+                ("Bash", {"command": "sudo ls"}),
+                ("Bash", {"command": "cd .. && ls"}),
+                ("Bash", {"command": "cat ../outside.txt"}),
+                ("Bash", {"command": "printenv"}),
+                ("Bash", {"command": "cmdkey /list"}),
+                ("Bash", {"command": "security dump-keychain"}),
+                ("Bash", {"command": "curl file:///etc/passwd"}),
+                ("PowerShell", {"command": "Stop-Computer -Force"}),
+            ]:
+                res = await can_use_tool(tool_name, payload, None)
+                self.assertIsInstance(res, PermissionResultDeny, f"Expected deny for {tool_name}: {payload}")
+
+            # Read-only mode (dontAsk) still denies Bash, PowerShell, TaskOutput, and TaskStop
+            session.permission_mode = "dontAsk"
+            for tool_name, payload in [
+                ("Bash", {"command": "echo hi"}),
+                ("PowerShell", {"command": "Write-Output hi"}),
+                ("TaskOutput", {"task_id": "t1"}),
+                ("TaskStop", {"task_id": "t1"}),
+            ]:
+                res = await can_use_tool(tool_name, payload, None)
+                self.assertIsInstance(res, PermissionResultDeny, f"Expected deny in dontAsk for {tool_name}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -223,7 +223,12 @@ public sealed partial class MainWindow
             sizes.Children.Clear();
             var rules = result.Get("policy");
             if (result is null) return;
-            policy.Text = $"临时媒体 {rules.Text("mediaTtlHours", "24")} 小时 / {rules.Text("mediaMaxMb", "200")} MB。" +
+            var mediaTtlHours = rules.Text("mediaTtlHours", "0");
+            var mediaMaxMb = rules.Text("mediaMaxMb", "500");
+            var mediaRule = int.TryParse(mediaTtlHours, out var parsedTtl) && parsedTtl > 0
+                ? $"临时媒体 {parsedTtl} 小时 / {mediaMaxMb} MB。"
+                : $"临时媒体按容量上限 {mediaMaxMb} MB 自动淘汰旧缓存。";
+            policy.Text = mediaRule +
                 $"单工作区上限 {rules.Text("workspaceMaxMb", "2048")} MB。" +
                 $"空闲队列 {rules.Text("chatQueueTtlHours", "72")} 小时 / {rules.Text("chatQueueMaxPerTarget", "120")} 条。" +
                 $"日志上限 {rules.Text("logMaxMb", "5")} MB。";

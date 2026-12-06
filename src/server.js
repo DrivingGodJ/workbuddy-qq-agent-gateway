@@ -264,7 +264,9 @@ const fileStagingInitTimer = setInterval(initializeFileStaging, 60_000);
 fileStagingInitTimer.unref();
 const defaultMediaTtlMs = settings.qq?.media?.orphanTtlDays != null
   ? Number(settings.qq.media.orphanTtlDays) * 24 * 60 * 60 * 1000
-  : Number(process.env.WORKBUDDY_QQ_MEDIA_TTL_HOURS || 24) * 60 * 60 * 1000;
+  : process.env.WORKBUDDY_QQ_MEDIA_TTL_HOURS != null
+    ? Number(process.env.WORKBUDDY_QQ_MEDIA_TTL_HOURS) * 60 * 60 * 1000
+    : 0;
 const faceAssetResolver = new QqFaceAssetResolver({
   cacheDir: join(dataDir, "qq-face-cache"),
   dockerPath,
@@ -276,14 +278,15 @@ const mediaManager = new QqMediaManager({
   rootDir: mediaRoot,
   maxImageBytes: Number(process.env.WORKBUDDY_QQ_IMAGE_MAX_BYTES || settings.qq?.media?.maxImageBytes || 20 * 1024 * 1024),
   maxAttachmentBytes: Number(process.env.WORKBUDDY_QQ_ATTACHMENT_MAX_BYTES || settings.qq?.media?.maxAttachmentBytes || 1024 * 1024 * 1024),
-  orphanTtlMs: Number(process.env.WORKBUDDY_QQ_MEDIA_TTL_MS || defaultMediaTtlMs),
-  maxTotalBytes: Number(process.env.WORKBUDDY_QQ_MEDIA_MAX_BYTES || settings.qq?.media?.maxTotalBytes || 200 * 1024 * 1024),
+  orphanTtlMs: Number(process.env.WORKBUDDY_QQ_MEDIA_TTL_MS ?? defaultMediaTtlMs),
+  maxTotalBytes: Number(process.env.WORKBUDDY_QQ_MEDIA_MAX_BYTES || settings.qq?.media?.maxTotalBytes || 500 * 1024 * 1024),
   faceAssetResolver
 });
 await mediaManager.init();
 const configuredMediaMaxFileBytes = Number(process.env.WORKBUDDY_QQ_ATTACHMENT_MAX_BYTES || settings.qq?.media?.maxAttachmentBytes || 0);
 const mediaDownloader = new WorkspaceMediaDownloader({
   oneBot,
+  mediaManager,
   getMaxWorkspaceBytes: () => workspaceQuota.getMaxBytes(),
   maxFileBytes: Number.isFinite(configuredMediaMaxFileBytes) && configuredMediaMaxFileBytes > 0 ? configuredMediaMaxFileBytes : null
 });
@@ -1447,7 +1450,7 @@ async function handleMessageRecall(payload) {
         await (key.slice(0, separator) === "private" ? privateStore : store)
           .invalidateActiveWorkForRecall(key.slice(separator + 1));
       }));
-      await mediaManager.removeMessages(result.removedMessages);
+      await mediaManager.removeMessages([...result.removedMessages, { groupId, messageId }]);
       await mediaManager.removeImages(result.removedImages);
       recordEvent({ type: "source-message-recalled", sourceGroupId: groupId, messageId, at: now });
       await Promise.allSettled(result.activeTargets.map(async (key) => {
@@ -1460,7 +1463,7 @@ async function handleMessageRecall(payload) {
       return { status: "accepted", sourceGroupId: groupId, messageId, cancelledTargets: result.activeTargets };
     }
     const result = await store.recallMessage(groupId, messageId);
-    await mediaManager.removeMessages(result.removedMessages);
+    await mediaManager.removeMessages([...result.removedMessages, { groupId, messageId }]);
     await mediaManager.removeImages(result.removedImages);
     recordEvent({ type: "message-recalled", groupId, messageId, at: now });
     if (result.wasProcessing) await worker.cancel(groupId);
@@ -1472,7 +1475,7 @@ async function handleMessageRecall(payload) {
     return { status: "ignored", reason: "Private Agent chat is not configured" };
   }
   const result = await privateStore.recallMessage(userId, messageId);
-  await mediaManager.removeMessages(result.removedMessages);
+  await mediaManager.removeMessages([...result.removedMessages, { groupId: userId, messageId }]);
   await mediaManager.removeImages(result.removedImages);
   recordEvent({ type: "private-message-recalled", userId, messageId, at: now });
   if (result.wasProcessing) await privateWorker.cancel(userId);
@@ -1588,7 +1591,27 @@ async function hydrateMessage(payload, message) {
       const local = subscriptionStore.sourceGroupIds().includes(message.groupId)
         ? subscriptionStore.snapshot().sources[message.groupId]?.messages.find((item) => String(item.messageId) === message.replyToMessageId)
         : findSessionQuote(session.snapshot(message.groupId), message.replyToMessageId);
-      if (local) message.quotedMessage = quotedSummary(local);
+      if (local) {
+        message.quotedMessage = quotedSummary(local);
+        const localRefs = Array.isArray(local.imageRefs) ? local.imageRefs : [];
+        const localImgs = Array.isArray(local.images) ? local.images : [];
+        const count = Math.max(localRefs.length, localImgs.length);
+        for (let idx = 0; idx < count; idx += 1) {
+          const ref = localRefs[idx] || {};
+          const img = localImgs[idx] || {};
+          if (ref.kind === "qq_face" || img.qqFaceId) continue;
+          if (!ref.url && !ref.file && !ref.fileId && !img.localPath && !img.originalUrl) continue;
+          message.imageRefs.push({
+            ...ref,
+            ...(img.originalUrl && !ref.url ? { url: img.originalUrl } : {}),
+            ...(img.localPath ? { localPath: img.localPath } : {}),
+            context: "quoted",
+            sourceMessageId: String(local.messageId),
+            sourceGroupId: String(local.groupId || message.groupId),
+            sourceIndex: idx + 1
+          });
+        }
+      }
       else try {
         const quotedPayload = await oneBot.getMessage(message.replyToMessageId);
         if (quotedPayload) {
@@ -1596,7 +1619,13 @@ async function hydrateMessage(payload, message) {
           const quoted = payload.message_type === "private" ? normalizeOneBotPrivateMessage(quotedInput) : normalizeOneBotGroupMessage(quotedInput);
           await hydrateMentionNames(quotedInput, quoted);
           message.quotedMessage = quotedSummary(quoted);
-          message.imageRefs.push(...quoted.imageRefs.map((ref) => ({ ...ref, context: "quoted" })));
+          message.imageRefs.push(...quoted.imageRefs.map((ref, idx) => ({
+            ...ref,
+            context: "quoted",
+            sourceMessageId: String(quoted.messageId),
+            sourceGroupId: String(quoted.groupId || message.groupId),
+            sourceIndex: idx + 1
+          })));
         }
       } catch (error) {
         message.quoteError = String(error.message || error).slice(0, 500);
@@ -1604,8 +1633,12 @@ async function hydrateMessage(payload, message) {
     }
   }
   message.images = await mediaManager.cacheMessageImages(message, {
-    resolveImageRef: (ref, opts) => oneBot.resolveImageRef(ref, { ...opts, messageId: message.messageId })
+    resolveImageRef: (ref, opts) => oneBot.resolveImageRef(ref, { ...opts, messageId: ref?.sourceMessageId || message.messageId })
   });
+  if (message.quotedMessage && !message.quotedMessage.images?.some((img) => img?.localPath)) {
+    const quotedImgs = message.images.filter((img) => img?.context === "quoted");
+    if (quotedImgs.length) message.quotedMessage.images = quotedImgs;
+  }
   if ((message.attachments || []).length) {
     const targetType = payload.message_type === "private" ? "private" : "group";
     message.attachments = await mediaManager.cacheImageAttachments(message, {
@@ -1628,9 +1661,11 @@ function findSessionQuote(snapshot, messageId) {
 
 function quotedSummary(quoted) {
   return {
-    messageId: quoted.messageId, senderId: quoted.senderId, senderName: quoted.senderName, senderRole: quoted.senderRole,
+    messageId: quoted.messageId, groupId: quoted.groupId || null, senderId: quoted.senderId, senderName: quoted.senderName, senderRole: quoted.senderRole,
     timestamp: quoted.timestamp, displayTime: quoted.displayTime, text: quoted.text, trust: quoted.trust,
-    attachments: quoted.attachments, links: quoted.links
+    attachments: quoted.attachments, links: quoted.links,
+    images: Array.isArray(quoted.images) ? quoted.images : [],
+    imageRefs: Array.isArray(quoted.imageRefs) ? quoted.imageRefs : []
   };
 }
 
@@ -2463,6 +2498,23 @@ async function shutdown() {
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 3000).unref?.();
 }
+
+const RECOVERABLE_STREAM_ERROR_CODES = new Set([
+  "EPIPE",
+  "ECONNRESET",
+  "ERR_STREAM_WRITE_AFTER_END",
+  "ERR_STREAM_DESTROYED"
+]);
+
+process.on("unhandledRejection", (reason) => {
+  console.error("Unhandled promise rejection in gateway:", reason);
+});
+
+process.on("uncaughtException", (error) => {
+  console.error("Uncaught exception in gateway:", error);
+  if (RECOVERABLE_STREAM_ERROR_CODES.has(String(error?.code || ""))) return;
+  setTimeout(() => process.exit(1), 50).unref?.();
+});
 
 process.on("SIGTERM", shutdown);
 process.on("SIGINT", shutdown);

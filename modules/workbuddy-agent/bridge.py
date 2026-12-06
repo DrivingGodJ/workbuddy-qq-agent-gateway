@@ -213,7 +213,9 @@ def codebuddy_blob_roots() -> list[str]:
 
 def _is_path_within(target: str, root: str) -> bool:
     try:
-        return os.path.commonpath([root, target]) == root
+        norm_root = os.path.normcase(root)
+        norm_target = os.path.normcase(target)
+        return os.path.commonpath([norm_root, norm_target]) == norm_root
     except ValueError:
         return False
 
@@ -379,6 +381,9 @@ _BASH_DANGEROUS_PATTERNS = [
     re.compile(r"\bsudo\b"),
     re.compile(r"(?:^|[;|&(\n])\s*su(?:\s|$)"),
     re.compile(r"\b(?:shutdown|reboot|halt|poweroff|mkfs(?:\.[a-z0-9]+)?|diskutil|pkexec|doas|runas)\b"),
+    re.compile(r"\b(?:Stop-Computer|Restart-Computer|Format-Volume|Clear-Disk)\b", re.IGNORECASE),
+    re.compile(r"\bRemove-Item\b[^\n;|&]*-Recurse\b[^\n;|&]*(?:\s+/|\s+[A-Za-z]:\\(?:\s|$|\*))", re.IGNORECASE),
+    re.compile(r"\bStart-Process\b[^\n;|&]*-Verb\s+RunAs\b", re.IGNORECASE),
     re.compile(r"\bdd\s+if="),
     re.compile(r"\brm\s+[^\n;|&]*-(?:[a-zA-Z]*[rR][a-zA-Z]*f|[a-zA-Z]*f[a-zA-Z]*[rR])[a-zA-Z]*\s+/(?:\s|$|\*)"),
     re.compile(r"(?:^|[;|&(\n])\s*format\s+", re.IGNORECASE),
@@ -391,14 +396,181 @@ _BASH_DANGEROUS_PATTERNS = [
     re.compile(r"\breg\s+query.*password", re.IGNORECASE),
     re.compile(r"\bcmdkey\b", re.IGNORECASE),
 ]
-_SYSTEM_BIN_PREFIXES = ("/bin/", "/usr/bin/", "/usr/local/bin/", "/opt/homebrew/bin/")
-_PATH_TOKEN_RE = re.compile(
-    r"""(^|[\s"'`=<>|;&(,])((?:~(?:[\\/][^\s"'`;|&<>()]*)?)|(?:[A-Za-z]:[\\/][^\s"'`;|&<>()]*)|(?:\\\\[^\s"'`;|&<>()]+)|(?:/[^\s"'`;|&<>()]*))"""
+_SYSTEM_BIN_PREFIXES = (
+    "/bin/",
+    "/usr/bin/",
+    "/usr/local/bin/",
+    "/opt/homebrew/",
+    "/Library/Frameworks/",
+    "/System/Library/Frameworks/",
 )
+_USER_TOOLCHAIN_PREFIXES = (
+    "~/.nvm/",
+    "~/.pyenv/",
+    "~/.cargo/bin/",
+    "~/.local/bin/",
+    "~/miniconda3/",
+    "~/anaconda3/",
+    "~/mambaforge/",
+    "~/miniforge3/",
+    "~/.volta/",
+    "~/.asdf/",
+    "~/.mise/",
+)
+_INLINE_CODE_INTERPRETERS = {
+    "python", "python2", "python3", "py", "node", "nodejs", "deno", "bun",
+    "bash", "sh", "zsh", "dash", "ash", "ksh", "fish",
+    "pwsh", "powershell", "cmd", "perl", "ruby", "php", "lua",
+    "awk", "gawk", "sed", "osascript",
+}
+_INLINE_CODE_FLAGS = {"-c", "-e", "--eval", "-command", "-encodedcommand", "-enc"}
+_WINDOWS_SWITCHES = {"/fi", "/fo", "/nh", "/im", "/pid", "/tn", "/tr", "/sc", "/mo", "/st", "/on", "/off", "/all"}
+_CMD_PREFIX_WRAPPERS = {"env", "exec", "nohup", "time", "call", "&"}
+_POSIX_TEMP_PREFIXES = ("/tmp", "/private/tmp")
+_PSEUDO_DEVICES = {"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/stdin"}
+
+
+def _strip_heredoc_bodies(cmd: str) -> str:
+    lines = cmd.splitlines()
+    out: list[str] = []
+    delimiter: Optional[str] = None
+    strip_tabs = False
+    for line in lines:
+        if delimiter is not None:
+            candidate = line.lstrip("\t") if strip_tabs else line
+            if candidate.strip() == delimiter:
+                delimiter = None
+                strip_tabs = False
+            continue
+        out.append(line)
+        m = re.search(r"<<(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2(?:\s|$|[;|&)])", line)
+        if m:
+            strip_tabs = bool(m.group(1))
+            delimiter = m.group(3)
+    return "\n".join(out)
+
+
+def _scan_shell_tokens(text: str) -> list[tuple[str, bool, bool]]:
+    """Tokenize shell command preserving Windows backslashes; yields (token, is_quoted, is_sep)."""
+    tokens: list[tuple[str, bool, bool]] = []
+    buf: list[str] = []
+    quote: Optional[str] = None
+    quoted = False
+    i = 0
+    n = len(text)
+
+    def flush():
+        nonlocal buf, quoted
+        if buf or quoted:
+            tokens.append(("".join(buf), quoted, False))
+            buf = []
+            quoted = False
+
+    while i < n:
+        ch = text[i]
+        if quote is not None:
+            if ch == quote:
+                quote = None
+            elif quote == '"' and ch == "\\" and i + 1 < n and text[i + 1] in ('"', "$", "`"):
+                buf.append(text[i + 1])
+                i += 2
+                continue
+            else:
+                buf.append(ch)
+            i += 1
+            continue
+
+        if ch in ("'", '"'):
+            quote = ch
+            quoted = True
+            i += 1
+            continue
+
+        if ch in (" ", "\t", "\r"):
+            flush()
+            i += 1
+            continue
+
+        if ch in (";", "\n", "(", ")", "`"):
+            flush()
+            tokens.append((ch, False, True))
+            i += 1
+            continue
+
+        if ch in ("|", "&"):
+            flush()
+            if i + 1 < n and text[i + 1] == ch:
+                tokens.append((ch + ch, False, True))
+                i += 2
+            else:
+                tokens.append((ch, False, True))
+            continue
+
+        buf.append(ch)
+        i += 1
+
+    flush()
+    return tokens
+
+
+def _interpreter_key(token: str) -> Optional[str]:
+    base = os.path.basename(token.replace("\\", "/")).lower()
+    for suffix in (".exe", ".cmd", ".bat"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+            break
+    if base in _INLINE_CODE_INTERPRETERS:
+        return base
+    if re.fullmatch(r"python[23](?:\.\d+)*", base):
+        return "python"
+    return None
+
+
+def _is_allowed_system_executable(token: str, *, in_cmd_pos: bool) -> bool:
+    if not in_cmd_pos:
+        return False
+    normalized = token.replace("\\", "/")
+    for prefix in _SYSTEM_BIN_PREFIXES:
+        if normalized.startswith(prefix):
+            return True
+    for prefix in _USER_TOOLCHAIN_PREFIXES:
+        if normalized.startswith(prefix):
+            return True
+    expanded = os.path.realpath(os.path.abspath(os.path.expanduser(token)))
+    py_exe = os.path.realpath(sys.executable)
+    if os.path.normcase(expanded) == os.path.normcase(py_exe):
+        return True
+    if _is_path_within(expanded, os.path.dirname(py_exe)):
+        return True
+    if re.match(r"^[A-Za-z]:[\\/]", token):
+        lower_ext = os.path.splitext(normalized)[1].lower()
+        if lower_ext in (".exe", ".cmd", ".bat", ".ps1", ".com"):
+            return True
+    return False
+
+
+def _is_allowed_temp_path(cand: str, resolved: str) -> bool:
+    norm_cand = cand.replace("\\", "/")
+    for prefix in _POSIX_TEMP_PREFIXES:
+        if norm_cand == prefix or norm_cand.startswith(prefix + "/"):
+            return True
+        if resolved == prefix or resolved.startswith(prefix + "/"):
+            return True
+    tmp_root = os.path.realpath(tempfile.gettempdir())
+    return _is_path_within(resolved, tmp_root)
+
+
+def _extract_path_candidate(token: str) -> str:
+    s = token.strip()
+    if "=" in s and not s.startswith(("=", "/", "~", "\\")) and not re.match(r"^[A-Za-z]:[\\/]", s):
+        _, rhs = s.split("=", 1)
+        s = rhs.strip().strip("'\"")
+    s = re.sub(r"^(?:\d*>>?|<<?|<&|>&)\s*", "", s)
+    return s.strip().strip("'\"")
 
 
 def _is_safe_workspace_bash(session: "Session", command: Any) -> bool:
-    """Allow workspace-scoped Bash commands while blocking escapes, system damage, and secret probing."""
+    """Allow workspace-scoped Bash/PowerShell commands while blocking escapes, system damage, and secret probing."""
     cwd_root = _session_cwd_root(session)
     if not cwd_root or not isinstance(command, str):
         return False
@@ -408,29 +580,72 @@ def _is_safe_workspace_bash(session: "Session", command: Any) -> bool:
     for pattern in _BASH_DANGEROUS_PATTERNS:
         if pattern.search(cmd):
             return False
-    if re.search(r'(?:^|[\s"\'`=<>(;|&\\/])\.\.(?:$|[\s"\'`;|&<>\\/])', cmd):
+    if "file://" in cmd.lower():
         return False
     if re.search(r"(?:^|[;|&(\n\s])cd\s+(?:~(?:\s|$|[;|&])|-|\.\.)", cmd):
         return False
-    if "file://" in cmd.lower():
-        return False
 
-    for match in _PATH_TOKEN_RE.finditer(cmd):
-        prefix = match.group(1)
-        token = match.group(2)
-        if token == "/dev/null":
+    stripped_cmd = _strip_heredoc_bodies(cmd)
+    tokens = _scan_shell_tokens(stripped_cmd)
+    cmd_pos = True
+    current_interp: Optional[str] = None
+    skip_next_inline = False
+
+    for token, _quoted, is_sep in tokens:
+        if is_sep:
+            cmd_pos = True
+            current_interp = None
+            skip_next_inline = False
             continue
-        if token.startswith(_SYSTEM_BIN_PREFIXES):
-            before = cmd[: match.start()].rstrip()
-            is_cmd_pos = (
-                prefix in ("", ";", "|", "&", "(", "\n")
-                or before == ""
-                or before.endswith((";", "|", "&", "(", "$(", "`"))
-            )
-            if is_cmd_pos and prefix not in ("<", ">", "="):
+
+        if skip_next_inline:
+            skip_next_inline = False
+            cmd_pos = False
+            continue
+
+        was_cmd_pos = cmd_pos
+        lower_tok = token.lower()
+
+        if was_cmd_pos:
+            if lower_tok in _CMD_PREFIX_WRAPPERS:
+                cmd_pos = True
                 continue
-        expanded = os.path.expanduser(token)
+            current_interp = _interpreter_key(token)
+            cmd_pos = False
+        elif current_interp and lower_tok in _INLINE_CODE_FLAGS:
+            skip_next_inline = True
+            continue
+
+        cand = _extract_path_candidate(token)
+        if not cand:
+            continue
+        if re.match(r"^(?:https?|wss?)://", cand, re.IGNORECASE):
+            continue
+        if re.search(r"(?:^|[\\/])\.\.(?:$|[\\/])", cand):
+            return False
+        if cand == "/" or cand.startswith("//") or cand.startswith("/*") or cand.startswith("</"):
+            continue
+        if re.fullmatch(r"/[A-Za-z0-9?]", cand) or cand.lower() in _WINDOWS_SWITCHES:
+            continue
+        if cand in _PSEUDO_DEVICES:
+            continue
+
+        looks_like_path = (
+            cand.startswith("~")
+            or cand.startswith("/")
+            or cand.startswith("\\\\")
+            or bool(re.match(r"^[A-Za-z]:[\\/]", cand))
+        )
+        if not looks_like_path:
+            continue
+
+        if _is_allowed_system_executable(cand, in_cmd_pos=was_cmd_pos):
+            continue
+
+        expanded = os.path.expanduser(cand)
         resolved = os.path.realpath(os.path.abspath(expanded))
+        if _is_allowed_temp_path(cand, resolved):
+            continue
         if not _is_path_within(resolved, cwd_root):
             return False
     return True
@@ -1071,15 +1286,19 @@ class Bridge:
                 if _can_use_write_tool(session, requested, tool_input):
                     return PermissionResultAllow()
                 return PermissionResultDeny(message=f"{requested} path outside allowed roots")
-            if requested == "Bash":
+            if requested in ("Bash", "PowerShell"):
                 if session.permission_mode == "bypassPermissions":
                     return PermissionResultAllow()
                 if session.permission_mode == "acceptEdits":
-                    command = tool_input.get("command") or tool_input.get("cmd") or ""
+                    command = tool_input.get("command") or tool_input.get("cmd") or tool_input.get("script") or ""
                     if _is_safe_workspace_bash(session, command):
                         return PermissionResultAllow()
-                    return PermissionResultDeny(message="Bash command outside workspace sandbox")
-                return PermissionResultDeny(message=f"Bash denied in {session.permission_mode} mode")
+                    return PermissionResultDeny(message=f"{requested} command outside workspace sandbox or blocked for safety")
+                return PermissionResultDeny(message=f"{requested} denied in {session.permission_mode} mode")
+            if requested in ("TaskOutput", "TaskStop"):
+                if session.permission_mode in ("acceptEdits", "bypassPermissions"):
+                    return PermissionResultAllow()
+                return PermissionResultDeny(message=f"{requested} denied in {session.permission_mode} mode")
             return PermissionResultDeny(message="No permission handler provided")
 
         async def post_compact_hook(input_data: Dict[str, Any], _tool_use_id: Optional[str], _context: Dict[str, Any]):

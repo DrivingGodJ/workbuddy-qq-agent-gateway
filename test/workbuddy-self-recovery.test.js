@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { setTimeout as pause } from "node:timers/promises";
 import { WorkBuddyClient } from "../src/workbuddy/client.js";
 import { conversationStatus } from "../modules/web-console/public/client-status.js";
@@ -150,4 +151,86 @@ test("status labels distinguish real preprocessing, model waiting, and one recov
     diagnostics: { stage: "prompt_sent", finishedAtMs: null } });
   assert.equal(qzone.short, "看动态");
   assert.match(qzone.detail, /等待模型输出/);
+});
+
+function fakeBridgeChild({ failWriteCode = null } = {}) {
+  const child = new EventEmitter();
+  child.exitCode = null;
+  child.signalCode = null;
+  child.killed = false;
+  child.kill = () => { child.killed = true; };
+  const stdin = new EventEmitter();
+  stdin.writable = true;
+  stdin.destroyed = false;
+  stdin.writableEnded = false;
+  stdin.write = (payload, cb) => {
+    const parsed = JSON.parse(String(payload).trim());
+    if (failWriteCode) {
+      queueMicrotask(() => {
+        const err = Object.assign(new Error(`write ${failWriteCode}`), { code: failWriteCode });
+        stdin.writable = false;
+        stdin.destroyed = true;
+        stdin.emit("error", err);
+        cb?.(err);
+      });
+      return false;
+    }
+    cb?.();
+    queueMicrotask(() => {
+      if (parsed.method === "model/list") {
+        child.emit("mock-response", { id: parsed.id, result: { data: [{ model: "hy4std" }], source: "live" } });
+      }
+    });
+    return true;
+  };
+  child.stdin = stdin;
+  child.stdout = new EventEmitter();
+  child.stderr = new EventEmitter();
+  return child;
+}
+
+test("WorkBuddyClient survives async EPIPE on child.stdin, cleans up stale bridge, and restarts once cleanly", async () => {
+  const client = new WorkBuddyClient({ recoveryDelayMs: 5, idleTimeoutMs: 10_000 });
+  const staleChild = fakeBridgeChild({ failWriteCode: "EPIPE" });
+  const freshChild = fakeBridgeChild();
+  freshChild.on("mock-response", (msg) => client.handleMessage(msg));
+
+  let startCount = 0;
+  client.child = staleChild;
+  client.attachChildListeners(staleChild);
+  client.initialized = true;
+  client.ensureProcess = async () => {
+    if (client.isChildAlive()) return;
+    startCount += 1;
+    client.child = freshChild;
+    client.attachChildListeners(freshChild);
+    client.initialized = true;
+  };
+
+  // Direct request fails fast with WORKBUDDY_BRIDGE_DISCONNECTED and clears stale child without crashing.
+  await assert.rejects(
+    client.request("engine/status", {}, 5000),
+    (err) => err?.code === "WORKBUDDY_BRIDGE_DISCONNECTED"
+  );
+  assert.equal(client.child, null);
+  assert.equal(client.initialized, false);
+  assert.equal(client.pendingRequests.size, 0);
+
+  // Delayed close event from an already-replaced stale child must not clobber freshChild.
+  client.child = freshChild;
+  client.initialized = true;
+  staleChild.emit("close", 1, "SIGPIPE");
+  assert.equal(client.child, freshChild);
+  assert.equal(client.initialized, true);
+
+  // When a live write hits EPIPE on first attempt, requestWithAutoRestart spawns freshChild once and succeeds.
+  const brokenSecondChild = fakeBridgeChild({ failWriteCode: "EPIPE" });
+  client.child = brokenSecondChild;
+  client.attachChildListeners(brokenSecondChild);
+  client.initialized = true;
+  startCount = 0;
+  const catalog = await client.listModelsCatalog({ force: true });
+  assert.equal(startCount, 1);
+  assert.deepEqual(catalog.data, [{ model: "hy4std" }]);
+  assert.equal(client.child, freshChild);
 });

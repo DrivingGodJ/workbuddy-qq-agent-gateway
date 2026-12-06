@@ -128,6 +128,7 @@ export class WorkBuddyClient {
     this.buffer = "";
     this.stderr = "";
     this.nextRequestId = 1;
+    this.lastRequestMethod = null;
     this.pendingRequests = new Map();
     this.activeByThread = new Map();
     this.activeByTurn = new Map();
@@ -257,8 +258,70 @@ export class WorkBuddyClient {
     }
   }
 
+  attachChildListeners(child) {
+    if (!child) return;
+    const onStreamError = (streamName) => (error) => {
+      if (this.child !== child) return;
+      console.warn(
+        `WorkBuddy bridge ${streamName} error (lastMethod=${this.lastRequestMethod || "none"}): ${error?.message || error}`
+      );
+      this.handleProcessFailure(makeBridgeDisconnectedError(error, this.lastRequestMethod), child);
+    };
+    child.stdin?.on?.("error", onStreamError("stdin"));
+    child.stdout?.on?.("error", onStreamError("stdout"));
+    child.stderr?.on?.("error", onStreamError("stderr"));
+    child.stdout?.setEncoding?.("utf8");
+    child.stderr?.setEncoding?.("utf8");
+    child.stdout?.on?.("data", (chunk) => {
+      if (this.child !== child) return;
+      this.handleStdout(chunk);
+    });
+    child.stderr?.on?.("data", (chunk) => {
+      if (this.child !== child) return;
+      const message = String(chunk || "");
+      this.stderr = (this.stderr + message).slice(-4000);
+      const trimmed = message.trim();
+      if (trimmed) console.warn(`WorkBuddy bridge: ${trimmed.slice(-2000)}`);
+    });
+    const onChildExit = (code, signal) => {
+      if (this.child !== child) return;
+      console.warn(
+        `WorkBuddy bridge exited (code=${code ?? "null"}, signal=${signal || "none"}, lastMethod=${this.lastRequestMethod || "none"})`
+      );
+      this.handleProcessFailure(
+        makeBridgeDisconnectedError(
+          new Error(
+            `WorkBuddy bridge exited${code == null ? "" : ` with ${code}`}${signal ? ` (${signal})` : ""}` +
+              (this.stderr ? ` :: ${this.stderr.slice(-500)}` : "")
+          ),
+          this.lastRequestMethod
+        ),
+        child
+      );
+    };
+    child.on("error", (error) => {
+      if (this.child !== child) return;
+      this.handleProcessFailure(makeBridgeDisconnectedError(error, this.lastRequestMethod), child);
+    });
+    child.on("exit", onChildExit);
+    child.on("close", onChildExit);
+  }
+
+  isChildAlive(child = this.child) {
+    return Boolean(
+      child
+      && child.exitCode == null
+      && child.signalCode == null
+      && !child.killed
+      && child.stdin
+      && child.stdin.writable
+      && !child.stdin.destroyed
+      && !child.stdin.writableEnded
+    );
+  }
+
   async ensureProcess() {
-    if (this.child && this.child.exitCode == null) return;
+    if (this.isChildAlive()) return;
     if (this.startPromise) return this.startPromise;
     this.startPromise = this.startProcess();
     try {
@@ -279,35 +342,26 @@ export class WorkBuddyClient {
       stdio: ["pipe", "pipe", "pipe"],
     });
     this.child = child;
-    child.stdout.setEncoding("utf8");
-    child.stderr.setEncoding("utf8");
-    child.stdout.on("data", (chunk) => this.handleStdout(chunk));
-    child.stderr.on("data", (chunk) => {
-      const message = String(chunk || "");
-      this.stderr = (this.stderr + message).slice(-4000);
-      const trimmed = message.trim();
-      if (trimmed) console.warn(`WorkBuddy bridge: ${trimmed.slice(-2000)}`);
-    });
-    child.on("error", (error) => this.handleProcessFailure(error));
-    child.on("close", (code, signal) => {
-      this.handleProcessFailure(
-        new Error(
-          `WorkBuddy bridge exited${code == null ? "" : ` with ${code}`}${signal ? ` (${signal})` : ""}` +
-            (this.stderr ? ` :: ${this.stderr.slice(-500)}` : "")
-        )
-      );
-      this.child = null;
-    });
-    const info = await this.request("initialize", { cwd: this.cwd }, 60_000);
-    this.initialized = true;
-    this.bridgeInfo = info;
-    this.bridgeAccount = info?.account || null;
+    this.attachChildListeners(child);
+    try {
+      const info = await this.request("initialize", { cwd: this.cwd }, 60_000);
+      if (this.child !== child) throw makeBridgeDisconnectedError(new Error("WorkBuddy bridge restarted during initialize"), "initialize");
+      this.initialized = true;
+      this.bridgeInfo = info;
+      this.bridgeAccount = info?.account || null;
+    } catch (error) {
+      if (this.child === child) this.handleProcessFailure(error, child);
+      else if (child.exitCode == null && !child.killed) {
+        try { child.kill("SIGTERM"); } catch { /* ignore */ }
+      }
+      throw error;
+    }
   }
 
   engineStatus() {
     return {
       engine: "workbuddy",
-      engineReady: Boolean(this.initialized && this.child && this.child.exitCode == null),
+      engineReady: Boolean(this.initialized && this.isChildAlive()),
       cliPath: this.bridgeInfo?.cli || this.env.WB_AGENT_CLI || null,
       sdkVersion: this.bridgeInfo?.sdk || null,
       account: this.bridgeAccount || this.bridgeInfo?.account || null,
@@ -315,20 +369,35 @@ export class WorkBuddyClient {
   }
 
   async refreshEngineStatus() {
-    if (!this.initialized || !this.child || this.child.exitCode != null) {
+    if (!this.initialized || !this.isChildAlive()) {
       return this.engineStatus();
     }
-    const status = await this.request("engine/status", {}, 5000);
-    if (status?.account) this.bridgeAccount = status.account;
-    if (status?.cli || status?.sdk) {
-      this.bridgeInfo = {
-        ...(this.bridgeInfo || {}),
-        cli: status.cli || this.bridgeInfo?.cli,
-        sdk: status.sdk || this.bridgeInfo?.sdk,
-        account: status.account || this.bridgeInfo?.account,
-      };
+    try {
+      const status = await this.request("engine/status", {}, 5000);
+      if (status?.account) this.bridgeAccount = status.account;
+      if (status?.cli || status?.sdk) {
+        this.bridgeInfo = {
+          ...(this.bridgeInfo || {}),
+          cli: status.cli || this.bridgeInfo?.cli,
+          sdk: status.sdk || this.bridgeInfo?.sdk,
+          account: status.account || this.bridgeInfo?.account,
+        };
+      }
+    } catch {
+      // Keep snapshot safe if the bridge exited concurrently.
     }
     return this.engineStatus();
+  }
+
+  async requestWithAutoRestart(method, params, timeoutMs = 120_000) {
+    await this.ensureProcess();
+    try {
+      return await this.request(method, params, timeoutMs);
+    } catch (error) {
+      if (error?.code !== "WORKBUDDY_BRIDGE_DISCONNECTED") throw error;
+      await this.ensureProcess();
+      return await this.request(method, params, timeoutMs);
+    }
   }
 
   async startThread({
@@ -340,8 +409,7 @@ export class WorkBuddyClient {
     threadSandbox = "readOnly",
     ephemeral = false
   } = {}) {
-    await this.ensureProcess();
-    const response = await this.request("thread/start", {
+    const response = await this.requestWithAutoRestart("thread/start", {
       threadId: threadId || undefined,
       cwd: cwd || this.cwd,
       model: normalizeModel(model, this.accountModels),
@@ -370,9 +438,8 @@ export class WorkBuddyClient {
     contextTokenLimit = "auto",
     cwd = null
   } = {}) {
-    await this.ensureProcess();
     try {
-      await this.request("thread/resume", {
+      await this.requestWithAutoRestart("thread/resume", {
         threadId,
         cwd: cwd || this.cwd,
         model: normalizeModel(model, this.accountModels),
@@ -449,7 +516,7 @@ export class WorkBuddyClient {
     if (recoverySignal?.aborted) throw new WorkBuddyTurnCancelledError();
     this.diagnostics.start(String(threadId), { prompt, model, groupId: String(groupId), imagePaths });
     this.onTurnEvent({ type: "agent-input", threadId: String(threadId), groupId: String(groupId) });
-    const response = await this.request("turn/start", {
+    const response = await this.requestWithAutoRestart("turn/start", {
       threadId,
       groupId: String(groupId),
       prompt,
@@ -612,8 +679,7 @@ export class WorkBuddyClient {
   }
 
   async listModelsCatalog({ force = false } = {}) {
-    await this.ensureProcess();
-    const response = await this.request("model/list", { force: Boolean(force) }, 35_000);
+    const response = await this.requestWithAutoRestart("model/list", { force: Boolean(force) }, 35_000);
     const source = typeof response?.source === "string" ? response.source : "live";
     if (source === "live") {
       this.accountModels = new Set((response?.data || []).map((item) => item.model || item.id));
@@ -626,17 +692,15 @@ export class WorkBuddyClient {
   }
 
   async listLoadedThreads() {
-    await this.ensureProcess();
-    const response = await this.request("thread/loaded/list", {}, 30_000);
+    const response = await this.requestWithAutoRestart("thread/loaded/list", {}, 30_000);
     return (response?.data || []).map(String);
   }
 
   async deleteThread(threadId, { purgeProject = false, cwd = null, ephemeral = false, deletePersistent = false } = {}) {
-    await this.ensureProcess();
     const id = String(threadId || "");
     if (!id) throw new Error("WorkBuddy thread id is required");
     if (this.activeByThread.has(id) || this.recoveries.has(id)) throw new Error(`WorkBuddy thread ${id} still has a running turn`);
-    return this.request("thread/delete", {
+    return this.requestWithAutoRestart("thread/delete", {
       threadId: id,
       purgeProject: Boolean(purgeProject),
       cwd: cwd || undefined,
@@ -650,16 +714,17 @@ export class WorkBuddyClient {
     for (const active of this.activeByTurn.values()) {
       this.finishTurn(active, new Error("WorkBuddy client is shutting down"));
     }
-    if (this.child && this.child.exitCode == null) {
+    if (this.isChildAlive()) {
       try {
         await this.request("shutdown", {}, 5000);
       } catch {
         // 桥没回就硬杀
       }
     }
-    this.child?.kill("SIGTERM");
+    const child = this.child;
     this.child = null;
     this.initialized = false;
+    try { child?.kill?.("SIGTERM"); } catch { /* ignore */ }
     if (this.mcpGateway) await new Promise((resolve) => this.mcpGateway.close(resolve));
     this.mcpGateway = null;
     this.mcpEndpoint = null;
@@ -667,22 +732,34 @@ export class WorkBuddyClient {
 
   request(method, params, timeoutMs = 120_000) {
     return new Promise((resolve, reject) => {
-      if (!this.child || this.child.exitCode != null) {
-        reject(new Error("WorkBuddy bridge is not running"));
+      const child = this.child;
+      if (!this.isChildAlive(child)) {
+        reject(makeBridgeDisconnectedError(new Error("WorkBuddy bridge is not running"), method));
         return;
       }
-      const id = this.nextRequestId++;
+      this.lastRequestMethod = method;
+      const id = String(this.nextRequestId++);
       const timeout = setTimeout(() => {
-        this.pendingRequests.delete(String(id));
+        this.pendingRequests.delete(id);
         reject(new Error(`WorkBuddy bridge request timed out: ${method}`));
       }, timeoutMs);
-      this.pendingRequests.set(String(id), { resolve, reject, timeout });
+      this.pendingRequests.set(id, { resolve, reject, timeout });
+      const payload = `${JSON.stringify({ jsonrpc: "2.0", id: Number(id), method, params })}\n`;
+      const failWrite = (error) => {
+        const disconnected = makeBridgeDisconnectedError(error, method);
+        this.handleProcessFailure(disconnected, child);
+        if (this.pendingRequests.has(id)) {
+          this.pendingRequests.delete(id);
+          clearTimeout(timeout);
+          reject(disconnected);
+        }
+      };
       try {
-        this.child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+        child.stdin.write(payload, (writeError) => {
+          if (writeError) failWrite(writeError);
+        });
       } catch (error) {
-        clearTimeout(timeout);
-        this.pendingRequests.delete(String(id));
-        reject(error);
+        failWrite(error);
       }
     });
   }
@@ -869,14 +946,32 @@ export class WorkBuddyClient {
     else active.resolve(value);
   }
 
-  handleProcessFailure(error) {
-    for (const pending of this.pendingRequests.values()) {
+  handleProcessFailure(error, child = null) {
+    if (child && this.child !== child) return;
+    const failedChild = child || this.child;
+    this.child = null;
+    this.initialized = false;
+    if (failedChild && failedChild.exitCode == null && !failedChild.killed) {
+      try { failedChild.kill("SIGTERM"); } catch { /* ignore */ }
+    }
+    const entries = [...this.pendingRequests.values()];
+    this.pendingRequests.clear();
+    for (const pending of entries) {
       clearTimeout(pending.timeout);
       pending.reject(error);
     }
-    this.pendingRequests.clear();
     for (const active of [...this.activeByTurn.values()]) this.finishTurn(active, error);
   }
+}
+
+function makeBridgeDisconnectedError(cause, method = null) {
+  if (cause?.code === "WORKBUDDY_BRIDGE_DISCONNECTED") return cause;
+  const detail = String(cause?.message || cause || "WorkBuddy bridge disconnected");
+  const suffix = method ? ` [${method}]` : "";
+  const error = new Error(detail.includes("WorkBuddy bridge") ? detail : `WorkBuddy bridge disconnected${suffix}: ${detail}`);
+  error.code = "WORKBUDDY_BRIDGE_DISCONNECTED";
+  error.cause = cause;
+  return error;
 }
 
 function extractAgentText(turn) {

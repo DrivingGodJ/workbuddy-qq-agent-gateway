@@ -94,8 +94,11 @@ export class StorageHygieneManager {
         venv: { label: "Python SDK 环境", path: venvPath, bytes: venvBytes }
       },
       policy: {
-        mediaTtlHours: Math.max(1, Math.round((this.mediaManager?.orphanTtlMs || 24 * 60 * 60 * 1000) / (60 * 60 * 1000))),
-        mediaMaxMb: Math.max(1, Math.round((this.mediaManager?.maxTotalBytes || 200 * 1024 * 1024) / (1024 * 1024))),
+        mediaTtlHours: this.mediaManager?.orphanTtlMs > 0
+          ? Math.max(1, Math.round(this.mediaManager.orphanTtlMs / (60 * 60 * 1000)))
+          : 0,
+        mediaMaxMb: Math.max(1, Math.round((this.mediaManager?.maxTotalBytes || 500 * 1024 * 1024) / (1024 * 1024))),
+        mediaRetentionMode: this.mediaManager?.orphanTtlMs > 0 ? "ttl-and-size" : "size-cap",
         workspaceMaxMb: Math.round(workspaceMaxBytes / (1024 * 1024)),
         workspaceMinMb: MIN_WORKSPACE_MAX_MB,
         workspaceMaxLimitMb: MAX_WORKSPACE_MAX_MB,

@@ -415,7 +415,7 @@ export class PrivateWorker {
         const removed = this.subscriptionStore ? await this.subscriptionStore.completeClaims(contexts) : [];
         claimsCompleted = true;
         const processed = await this.store.completeAgentWork(userId, { reply: "", turnId: null, trigger: work.trigger, messages: work.messages });
-        await this.mediaManager.removeMessages([...processed, ...removed]);
+        await this.mediaManager?.enforceSizeCap?.().catch(() => {});
         this.setLive(userId, { status: "idle", text: "", error: null });
         return;
       }
@@ -597,7 +597,7 @@ export class PrivateWorker {
           lastReadSequence: qqToolContext.lastReadSequence
         });
         const sharedProcessed = await qqToolContext.completeSharedReads?.() || [];
-        await this.mediaManager.removeMessages([...processed, ...sharedProcessed, ...removedSourceMessages]);
+        await this.mediaManager?.enforceSizeCap?.().catch(() => {});
         this.followup.publishWaiting(userId, { threadId, turnId: result.turnId });
         this.onEvent({ type: "private-turn-completed", userId, threadId, turnId: result.turnId, reply: live?.lastReply || "", at: new Date().toISOString() });
         if (autoSubscriptionTurn) {
@@ -679,7 +679,7 @@ export class PrivateWorker {
           bootstrapComplete: !result.compacted,
           bootstrapRevision: THREAD_INSTRUCTIONS_REVISION
         });
-        await this.mediaManager.removeMessages([...processed, ...removedSourceMessages]);
+        await this.mediaManager?.enforceSizeCap?.().catch(() => {});
         this.setLive(userId, { status: "completed", threadId, turnId: result.turnId, text: "", error: null });
         this.onEvent({ type: "private-subscription-auto-completed", userId, notified: false, automationResults, at: new Date().toISOString() });
         return;
@@ -792,7 +792,7 @@ export class PrivateWorker {
         ? await this.subscriptionStore.completeClaims(delivery.subscriptionConsumptions || [])
         : [];
       const processed = await this.store.completeDeliveryWork(userId);
-      await this.mediaManager.removeMessages([...processed, ...removedSourceMessages]);
+      await this.mediaManager?.enforceSizeCap?.().catch(() => {});
       return delivery;
     } catch (error) {
       error.delivery = this.store.snapshot(userId).failedDelivery || fallbackDelivery;
@@ -821,8 +821,8 @@ export class PrivateWorker {
         const reply = "本私聊正在共享群聊上下文。请先在网关解除关联再新建独立会话；群中的新建会话会重置共享上下文。原私聊会话仍保留。";
         const sent = await this.oneBot.sendPrivateMessage(userId, reply);
         if (!sent.ok) throw new Error("Unable to send shared-context reset notice");
-        const processed = await this.store.completeControlWork(userId, message.sequence, { reply });
-        await this.mediaManager.removeMessages(processed);
+        await this.store.completeControlWork(userId, message.sequence, { reply });
+        await this.mediaManager?.enforceSizeCap?.().catch(() => {});
         return;
       }
       const previous = this.store.snapshot(userId);
@@ -878,6 +878,7 @@ export class PrivateWorker {
       if (!sent.ok) throw deliveryError(`Unable to send private reset confirmation: HTTP ${sent.status}`, { reply, turnId: initialized.turnId, trigger: "control", bootstrapComplete: true });
       const processed = await this.store.completeControlWork(userId, message.sequence, { reply });
       await this.mediaManager.removeMessages(processed);
+      await this.mediaManager?.enforceSizeCap?.().catch(() => {});
       this.onEvent({ type: "control", targetType: "private", userId, command, threadId: newThreadId, reply, at: new Date().toISOString() });
       return;
     }
@@ -893,7 +894,7 @@ export class PrivateWorker {
     const sent = await this.oneBot.sendPrivateMessage(userId, reply);
     if (!sent.ok) throw deliveryError(`Unable to send private session status: HTTP ${sent.status}`, { reply, trigger: "control" });
     const processed = await this.store.completeControlWork(userId, message.sequence, { reply });
-    await this.mediaManager.removeMessages(processed);
+    await this.mediaManager?.enforceSizeCap?.().catch(() => {});
   }
 
   async cancel(userId) {

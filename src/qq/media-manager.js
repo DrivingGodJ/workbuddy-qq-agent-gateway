@@ -1,5 +1,5 @@
 import { createWriteStream } from "node:fs";
-import { copyFile, mkdir, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readdir, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { extname, isAbsolute, join, resolve, sep } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -24,8 +24,8 @@ export class QqMediaManager {
     rootDir,
     maxImageBytes = 50 * 1024 * 1024,
     maxAttachmentBytes = 1024 * 1024 * 1024,
-    orphanTtlMs = 24 * 60 * 60 * 1000,
-    maxTotalBytes = 200 * 1024 * 1024,
+    orphanTtlMs = 0,
+    maxTotalBytes = 500 * 1024 * 1024,
     maxReferencedAgeMs = 48 * 60 * 60 * 1000,
     clock = () => Date.now(),
     fetchImpl = fetch,
@@ -35,8 +35,8 @@ export class QqMediaManager {
     this.rootDir = resolve(rootDir);
     this.maxImageBytes = maxImageBytes;
     this.maxAttachmentBytes = maxAttachmentBytes;
-    this.orphanTtlMs = orphanTtlMs;
-    this.maxTotalBytes = Math.max(1024 * 1024, Number(maxTotalBytes) || 200 * 1024 * 1024);
+    this.orphanTtlMs = orphanTtlMs == null ? 0 : Math.max(0, Number(orphanTtlMs) || 0);
+    this.maxTotalBytes = Math.max(1024 * 1024, Number(maxTotalBytes) || 500 * 1024 * 1024);
     this.maxReferencedAgeMs = Math.max(60_000, Number(maxReferencedAgeMs) || 48 * 60 * 60 * 1000);
     this.clock = clock;
     this.fetchImpl = fetchImpl;
@@ -86,20 +86,37 @@ export class QqMediaManager {
       }
       try {
         await ensureMessageDir();
-        const resolvedRef = resolveImageRef ? await resolveImageRef(ref, { forceRefresh: false }).catch(() => null) : null;
+        let cachedLocalSource = null;
+        if (ref?.localPath) {
+          const existingInfo = await stat(ref.localPath).catch(() => null);
+          if (existingInfo?.isFile()) cachedLocalSource = { file: ref.localPath };
+        }
+        if (!cachedLocalSource && ref?.sourceMessageId) {
+          const hit = await this.findCachedImageFile(
+            ref.sourceGroupId || message.groupId,
+            ref.sourceMessageId,
+            ref.sourceIndex || 1
+          ).catch(() => null);
+          if (hit?.localPath) cachedLocalSource = { file: hit.localPath };
+        }
         let cached;
-        try {
-          cached = await this.cacheOne(ref, resolvedRef, messageDir, index + 1);
-        } catch (firstError) {
-          if (!resolveImageRef) throw firstError;
-          const refreshedRef = await resolveImageRef(ref, { forceRefresh: true }).catch(() => null);
-          if (!refreshedRef?.url && !refreshedRef?.file && !refreshedRef?.base64) throw firstError;
-          const nextRef = {
-            ...ref,
-            url: "",
-            ...(refreshedRef?.url || refreshedRef?.base64 ? { file: "" } : {})
-          };
-          cached = await this.cacheOne(nextRef, refreshedRef, messageDir, index + 1);
+        if (cachedLocalSource) {
+          cached = await this.cacheOne({ ...ref, url: "" }, cachedLocalSource, messageDir, index + 1);
+        } else {
+          const resolvedRef = resolveImageRef ? await resolveImageRef(ref, { forceRefresh: false }).catch(() => null) : null;
+          try {
+            cached = await this.cacheOne(ref, resolvedRef, messageDir, index + 1);
+          } catch (firstError) {
+            if (!resolveImageRef) throw firstError;
+            const refreshedRef = await resolveImageRef(ref, { forceRefresh: true }).catch(() => null);
+            if (!refreshedRef?.url && !refreshedRef?.file && !refreshedRef?.base64) throw firstError;
+            const nextRef = {
+              ...ref,
+              url: "",
+              ...(refreshedRef?.url || refreshedRef?.base64 ? { file: "" } : {})
+            };
+            cached = await this.cacheOne(nextRef, refreshedRef, messageDir, index + 1);
+          }
         }
         images.push({
           ...cached,
@@ -109,7 +126,10 @@ export class QqMediaManager {
           emojiId: ref.emojiId || null,
           emojiPackageId: Number(ref.emojiPackageId || 0),
           emojiKey: ref.emojiKey || "",
-          isSticker: Boolean(ref.isSticker)
+          isSticker: Boolean(ref.isSticker),
+          ...(ref.sourceMessageId ? { sourceMessageId: String(ref.sourceMessageId) } : {}),
+          ...(ref.sourceGroupId ? { sourceGroupId: String(ref.sourceGroupId) } : {}),
+          ...(ref.sourceIndex != null ? { sourceIndex: Number(ref.sourceIndex) } : {})
         });
       } catch (error) {
         images.push({
@@ -369,7 +389,49 @@ export class QqMediaManager {
     }
   }
 
-  async cleanupOrphans(referencedImages = [], { forceOrphans = false } = {}) {
+  async findCachedMessageImages(groupId, messageId) {
+    if (!groupId || !messageId) return [];
+    const dir = this.messageDir(groupId, messageId);
+    if (!this.isInsideRoot(dir)) return [];
+    const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+    const matched = [];
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      if (entry.name.endsWith(".partial")) continue;
+      const m = /^(?:image|attachment-image)-(\d+)\.([A-Za-z0-9]+)$/i.exec(entry.name);
+      if (!m) continue;
+      const localPath = join(dir, entry.name);
+      const info = await stat(localPath).catch(() => null);
+      if (!info?.isFile()) continue;
+      const ext = `.${m[2].toLowerCase()}`;
+      matched.push({
+        index: Number(m[1]),
+        localPath,
+        mimeType: mimeFromExtension(ext),
+        size: info.size
+      });
+    }
+    matched.sort((a, b) => a.index - b.index);
+    return matched;
+  }
+
+  async findCachedImageFile(groupId, messageId, index = 1) {
+    const items = await this.findCachedMessageImages(groupId, messageId);
+    if (!items.length) return null;
+    const target = items.find((item) => item.index === Number(index)) || (Number(index) === 1 ? items[0] : null);
+    if (!target) return null;
+    const nowSec = this.clock() / 1000;
+    const msgDir = this.messageDir(groupId, messageId);
+    await utimes(target.localPath, nowSec, nowSec).catch(() => {});
+    await utimes(msgDir, nowSec, nowSec).catch(() => {});
+    return target;
+  }
+
+  async enforceSizeCap(referencedImages = []) {
+    return this.cleanupOrphans(referencedImages, { forceOrphans: false, respectTtl: false });
+  }
+
+  async cleanupOrphans(referencedImages = [], { forceOrphans = false, respectTtl = true } = {}) {
     const referencedDirs = new Set(
       referencedImages
         .map((image) => image?.localPath)
@@ -377,6 +439,7 @@ export class QqMediaManager {
         .map((path) => resolve(path, ".."))
     );
     const now = this.clock();
+    const ttlEnabled = Boolean(respectTtl && this.orphanTtlMs > 0);
     const survivors = [];
     let removedDirs = 0;
     let freedBytes = 0;
@@ -390,7 +453,7 @@ export class QqMediaManager {
         const entryPath = join(groupDir, messageEntry.name);
         if (!messageEntry.isDirectory()) {
           const fileInfo = await stat(entryPath).catch(() => null);
-          if (fileInfo && (forceOrphans || now - fileInfo.mtimeMs >= this.orphanTtlMs)) {
+          if (fileInfo && (forceOrphans || (ttlEnabled && now - fileInfo.mtimeMs >= this.orphanTtlMs))) {
             if (this.isInsideRoot(entryPath)) {
               await rm(entryPath, { force: true }).catch(() => {});
               freedBytes += fileInfo.size;
@@ -404,7 +467,7 @@ export class QqMediaManager {
         const sizeBytes = await measureDirectoryBytes(entryPath);
         const referenced = referencedDirs.has(resolvedMsgDir);
         const ageMs = now - info.mtimeMs;
-        const expiredOrphan = !referenced && (forceOrphans || ageMs >= this.orphanTtlMs);
+        const expiredOrphan = !referenced && (forceOrphans || (ttlEnabled && ageMs >= this.orphanTtlMs));
         const expiredStaleReferenced = referenced && forceOrphans && ageMs >= this.maxReferencedAgeMs;
         if ((expiredOrphan || expiredStaleReferenced) && this.isInsideRoot(entryPath)) {
           await rm(entryPath, { recursive: true, force: true });

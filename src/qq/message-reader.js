@@ -211,7 +211,18 @@ export class QqMessageReader {
         if (!this.mediaDownloader) {
           return reply("工作区媒体下载器未配置，暂无法保存聊天媒体。", true);
         }
-        const message = this.messages.get(messageId);
+        let message = this.messages.get(messageId);
+        if (kind === "image" && !message.images?.length && !message.imageRefs?.length) {
+          for (const candidate of this.directMessages.values()) {
+            if (String(candidate?.replyToMessageId || "") !== messageId) continue;
+            const quotedImages = (candidate.images || []).filter((img) => img?.context === "quoted");
+            const quotedRefs = (candidate.imageRefs || []).filter((ref) => ref?.context === "quoted");
+            if (quotedImages.length || quotedRefs.length) {
+              message = { ...message, images: quotedImages, imageRefs: quotedRefs };
+              break;
+            }
+          }
+        }
         if (await isRecalled(message)) {
           return reply(formatSaveMediaError({ code: "RECALLED", message: "原消息已撤回" }), true);
         }

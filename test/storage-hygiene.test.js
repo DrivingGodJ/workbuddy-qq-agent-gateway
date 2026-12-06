@@ -147,3 +147,50 @@ test("StorageHygieneManager prunes expired idle queues, oversized logs, and temp
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("QqMediaManager default size-cap LRU mode keeps old cached images until maxTotalBytes is exceeded", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "media-size-cap-only-"));
+  let nowMs = 1_800_000_000_000;
+  try {
+    const mediaRoot = join(dir, "qq-media");
+    const manager = new QqMediaManager({
+      rootDir: mediaRoot,
+      maxTotalBytes: 2 * 1024 * 1024, // 2 MB cap, default orphanTtlMs = 0 (size-cap only)
+      clock: () => nowMs
+    });
+    await manager.init();
+
+    const dir72h = manager.messageDir("10001", "m-72h");
+    const dir2h = manager.messageDir("10001", "m-2h");
+    await mkdir(dir72h, { recursive: true });
+    await mkdir(dir2h, { recursive: true });
+    await writeFile(join(dir72h, "image-1.jpg"), Buffer.alloc(900 * 1024, 1));
+    await writeFile(join(dir2h, "image-1.jpg"), Buffer.alloc(900 * 1024, 2));
+
+    const past72h = new Date(nowMs - 72 * 60 * 60 * 1000);
+    await utimes(dir72h, past72h, past72h);
+    const past2h = new Date(nowMs - 2 * 60 * 60 * 1000);
+    await utimes(dir2h, past2h, past2h);
+
+    // Under 2 MB cap: even 72h-old unreferenced cache is retained!
+    const underCap = await manager.enforceSizeCap([]);
+    assert.equal(underCap.removedDirs, 0);
+    assert.ok((await stat(join(dir72h, "image-1.jpg"))).isFile());
+    assert.ok((await stat(join(dir2h, "image-1.jpg"))).isFile());
+
+    // Add 900 KB newest image -> total ~2.7 MB > 2 MB cap -> oldest unreferenced (m-72h) evicted via LRU
+    const dirNew = manager.messageDir("10001", "m-new");
+    await mkdir(dirNew, { recursive: true });
+    await writeFile(join(dirNew, "image-1.jpg"), Buffer.alloc(900 * 1024, 3));
+    const currentDate = new Date(nowMs);
+    await utimes(dirNew, currentDate, currentDate);
+    const overCap = await manager.enforceSizeCap([]);
+    assert.equal(overCap.removedDirs, 1);
+    assert.ok(overCap.remainingBytes <= 2 * 1024 * 1024);
+    await assert.rejects(() => stat(dir72h));
+    assert.ok((await stat(join(dir2h, "image-1.jpg"))).isFile());
+    assert.ok((await stat(join(dirNew, "image-1.jpg"))).isFile());
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

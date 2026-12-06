@@ -12,6 +12,8 @@ import {
   ensureWorkspaceMemoryFile
 } from "../src/qq/workspace-bootstrap.js";
 import { WorkspaceMediaDownloader } from "../src/qq/workspace-media.js";
+import { QqMediaManager } from "../src/qq/media-manager.js";
+import { privatePermissionNotice } from "../src/security/policy.js";
 import { notificationFingerprint } from "../src/security/subscription-input.js";
 import { SessionStore } from "../src/storage/session-store.js";
 import { TargetAllowlistSettings } from "../src/storage/target-allowlist-settings.js";
@@ -473,4 +475,103 @@ test("SessionStore compactMessage preserves attachment busid/url/file and notifi
     attachments: [{ type: "file", name: "plan.pdf", fileId: "fid-123", localPath: null, size: 2048, error: "expired" }]
   }, "900001");
   assert.equal(fpErr, null);
+});
+
+test("OneBotClient.resolveMediaRef and WorkspaceMediaDownloader recover from container-only paths, stale URLs, and quoted disk cache", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "media-fallback-recover-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const cacheRoot = join(dir, "qq-media");
+  const wsDir = join(dir, "workspace");
+  await mkdir(wsDir, { recursive: true });
+  const mediaManager = new QqMediaManager({ rootDir: cacheRoot });
+  await mediaManager.init();
+
+  // 1. Seed a cached image for older quoted message 888 in group 100001
+  const oldMsgDir = mediaManager.messageDir("100001", "888");
+  await mkdir(oldMsgDir, { recursive: true });
+  await writeFile(join(oldMsgDir, "image-1.png"), Buffer.from("CACHED_OLD_IMAGE"), "utf8");
+
+  // 2. Test OneBotClient.resolveMediaRef for kind="image" with container-only /app/... path falling back to get_msg URL with &amp;
+  const oneBot = new OneBotClient({
+    baseUrl: "http://onebot.local",
+    fetchImpl: async (url, init) => {
+      const path = new URL(url).pathname;
+      const body = JSON.parse(init?.body || "{}");
+      if (path === "/get_image") {
+        return new Response(JSON.stringify({ status: "ok", data: { file: "/app/.config/QQ/temp/missing.png" } }), { status: 200 });
+      }
+      if (path === "/get_msg" && Number(body.message_id) === 900) {
+        return new Response(JSON.stringify({
+          status: "ok",
+          data: {
+            message: [{ type: "image", data: { file: "pic.png", url: "https://cdn.example/fresh.png?a=1&amp;b=2" } }]
+          }
+        }), { status: 200 });
+      }
+      return new Response("{}", { status: 404 });
+    }
+  });
+
+  const resolvedImg = await oneBot.resolveMediaRef({
+    targetType: "group",
+    groupId: "100001",
+    messageId: "900",
+    kind: "image",
+    ref: { file: "pic.png", url: "https://cdn.example/stale.png" },
+    forceRefresh: true
+  });
+  assert.equal(resolvedImg.url, "https://cdn.example/fresh.png?a=1&b=2");
+
+  // 3. Downloader saves older quoted image directly from mediaManager cache when localPath is absent on message
+  const resolveForceFlags = [];
+  const downloader = new WorkspaceMediaDownloader({
+    oneBot: {
+      async resolveMediaRef(args) {
+        assert.equal(args.messageId, "900");
+        resolveForceFlags.push(Boolean(args.forceRefresh));
+        return args.forceRefresh
+          ? { url: "https://cdn.example/fresh.png?a=1&b=2" }
+          : { url: "https://cdn.example/stale.png" };
+      }
+    },
+    mediaManager,
+    fetchImpl: async (url) => {
+      if (url.includes("/stale.png")) return new Response("expired", { status: 403 });
+      if (url === "https://cdn.example/fresh.png?a=1&b=2") return new Response(Buffer.from("FRESH_DOWNLOAD"), { status: 200, headers: { "content-type": "image/png" } });
+      return new Response("not found", { status: 404 });
+    }
+  });
+
+  const fromCache = await downloader.saveMedia({
+    workspaceDir: wsDir,
+    message: {
+      groupId: "100001",
+      messageId: "901",
+      images: [{ localPath: null, sourceGroupId: "100001", sourceMessageId: "888", sourceIndex: 1, context: "quoted" }]
+    },
+    kind: "image",
+    index: 1
+  });
+  assert.equal(resolveForceFlags.length, 0);
+  assert.equal(await readFile(fromCache.localPath, "utf8"), "CACHED_OLD_IMAGE");
+
+  // 4. Stale URL HTTP 403 triggers forceRefresh=true retry against sourceMessageId="900"
+  const recovered = await downloader.saveMedia({
+    workspaceDir: wsDir,
+    message: {
+      groupId: "100001",
+      messageId: "902",
+      images: [{ localPath: null, url: "https://cdn.example/stale.png", sourceMessageId: "900", context: "quoted" }]
+    },
+    kind: "image",
+    index: 1
+  });
+  assert.deepEqual(resolveForceFlags, [false, true]);
+  assert.equal(await readFile(recovered.localPath, "utf8"), "FRESH_DOWNLOAD");
+
+  // 5. privatePermissionNotice distinguishes workspaceWrite vs dangerFullAccess vs readOnly
+  assert.match(privatePermissionNotice({ turnSandbox: { type: "workspaceWrite" }, cwd: wsDir, mode: "WORKSPACE_WRITE" }), /运行脚本或代码/);
+  assert.match(privatePermissionNotice({ turnSandbox: { type: "dangerFullAccess" } }), /完整 Agent/);
+  assert.match(privatePermissionNotice({ turnSandbox: { type: "readOnly" } }), /只读/);
 });

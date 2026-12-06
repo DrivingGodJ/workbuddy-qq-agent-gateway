@@ -1737,7 +1737,12 @@ function renderStorageUsage() {
   }
   if (els.storagePolicyNote) {
     const lastCleanup = storageReport.lastCleanupAt ? `上次清理：${formatTime(storageReport.lastCleanupAt)}。` : "";
-    els.storagePolicyNote.textContent = `${lastCleanup}QQ 临时图片保留 ${policy.mediaTtlHours || 24} 小时且封顶 ${policy.mediaMaxMb || 200} MB；会话工作区长期保留（单工作区上限 ${workspaceMaxMb} MB）；空闲队列保留 ${policy.chatQueueTtlHours || 72} 小时 / ${policy.chatQueueMaxPerTarget || 120} 条；QQ 空间今日动态跨日自动清理；日志封顶 ${policy.logMaxMb || 5} MB。`;
+    const ttlHours = Number(policy.mediaTtlHours || 0);
+    const mediaMaxMb = Number(policy.mediaMaxMb || 500);
+    const mediaPolicy = ttlHours > 0
+      ? `QQ 临时图片保留 ${ttlHours} 小时且封顶 ${mediaMaxMb} MB`
+      : `QQ 临时图片缓存达到 ${mediaMaxMb} MB 上限时自动淘汰旧图（未超限不清理）`;
+    els.storagePolicyNote.textContent = `${lastCleanup}${mediaPolicy}；会话工作区长期保留（单工作区上限 ${workspaceMaxMb} MB）；空闲队列保留 ${policy.chatQueueTtlHours || 72} 小时 / ${policy.chatQueueMaxPerTarget || 120} 条；QQ 空间今日动态跨日自动清理；日志封顶 ${policy.logMaxMb || 5} MB。`;
   }
 }
 

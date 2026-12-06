@@ -1,5 +1,5 @@
 import { createWriteStream } from "node:fs";
-import { copyFile, lstat, mkdir, readdir, rename, rm, stat } from "node:fs/promises";
+import { copyFile, lstat, mkdir, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -51,12 +51,14 @@ const EXPIRED_ERROR_PATTERN = /expired|not.?found|deleted|no such|不存在|已�
 export class WorkspaceMediaDownloader {
   constructor({
     oneBot,
+    mediaManager = null,
     getMaxWorkspaceBytes = () => DEFAULT_WORKSPACE_MAX_BYTES,
     maxFileBytes = null,
     fetchImpl = fetch,
     requestTimeoutMs = 120_000
   } = {}) {
     this.oneBot = oneBot;
+    this.mediaManager = mediaManager;
     this.getMaxWorkspaceBytes = typeof getMaxWorkspaceBytes === "function"
       ? getMaxWorkspaceBytes
       : () => DEFAULT_WORKSPACE_MAX_BYTES;
@@ -149,20 +151,34 @@ export class WorkspaceMediaDownloader {
       throw makeError("NOT_FOUND", `消息中不存在第 ${index} 张图片`);
     }
 
-    if (selected.localPath) {
-      const info = await stat(selected.localPath).catch(() => null);
+    const lookupGroupId = selected.sourceGroupId || sourceGroupId || message?.groupId || null;
+    const lookupMessageId = selected.sourceMessageId || message?.messageId || null;
+    const lookupIndex = selected.sourceIndex || index;
+
+    let candidateLocalPath = selected.localPath || null;
+    if (candidateLocalPath) {
+      const info = await stat(candidateLocalPath).catch(() => null);
+      if (!info?.isFile()) candidateLocalPath = null;
+    }
+    if (!candidateLocalPath && this.mediaManager?.findCachedImageFile && lookupGroupId && lookupMessageId) {
+      const hit = await this.mediaManager.findCachedImageFile(lookupGroupId, lookupMessageId, lookupIndex).catch(() => null);
+      if (hit?.localPath) candidateLocalPath = hit.localPath;
+    }
+
+    if (candidateLocalPath) {
+      const info = await stat(candidateLocalPath).catch(() => null);
       if (info?.isFile()) {
         this.assertWithinLimits(info.size, usedBytes, maxBytes);
-        const realExt = inferExtension(selected.localPath, selected.mimeType, selected.url || selected.originalUrl || selected.file);
+        const realExt = inferExtension(candidateLocalPath, selected.mimeType, selected.url || selected.originalUrl || selected.file);
         const { targetPath, finalFilename } = await resolveSafeDownloadPath(
           downloadsDir,
           filename,
-          selected.name || basename(selected.localPath) || `image-${index}`,
+          selected.name || basename(candidateLocalPath) || `image-${index}`,
           realExt || ".jpg"
         );
         const partialPath = `${targetPath}.partial`;
         try {
-          await copyFile(selected.localPath, partialPath);
+          await copyFile(candidateLocalPath, partialPath);
           await rename(partialPath, targetPath);
         } finally {
           await rm(partialPath, { force: true }).catch(() => {});
@@ -182,48 +198,77 @@ export class WorkspaceMediaDownloader {
       }
     }
 
-    const resolvedRef = await this.resolveViaOneBot({
+    const hasInitialUrl = Boolean(decodeHtmlAmp(selected.url || selected.originalUrl || ""));
+    let resolvedRef = await this.resolveViaOneBot({
       targetType: sourceTargetType,
-      groupId: sourceGroupId || message?.groupId || null,
-      messageId: message?.messageId || null,
+      groupId: lookupGroupId,
+      messageId: lookupMessageId,
       ref: selected,
       kind: "image",
-      forceRefresh: !selected.url
+      forceRefresh: !hasInitialUrl
     });
-    const source = chooseSource(resolvedRef, selected);
+    let source = chooseSource(resolvedRef, selected);
     if (!source) {
       throw makeError("UNSUPPORTED_SOURCE", "图片缺少可用的下载地址或本地路径");
     }
 
-    const realExt = inferExtension(
-      source.kind === "file" ? source.path : source.url,
-      selected.mimeType,
-      selected.name || selected.file
-    );
-    const { targetPath, finalFilename } = await resolveSafeDownloadPath(
-      downloadsDir,
-      filename,
-      selected.name || selected.file || `image-${index}`,
-      realExt || ".jpg"
-    );
+    const saveResolvedSource = async (activeSource) => {
+      const realExt = inferExtension(
+        activeSource.kind === "file" ? activeSource.path : activeSource.url || "",
+        selected.mimeType,
+        selected.name || selected.file
+      );
+      const { targetPath, finalFilename } = await resolveSafeDownloadPath(
+        downloadsDir,
+        filename,
+        selected.name || selected.file || `image-${index}`,
+        realExt || ".jpg"
+      );
+      const transferred = await this.transferSource({
+        source: activeSource,
+        targetPath,
+        usedBytes,
+        maxBytes,
+        shouldStop
+      });
+      return { targetPath, finalFilename, downloaded: transferred };
+    };
 
-    const downloaded = await this.transferSource({
-      source,
-      targetPath,
-      usedBytes,
-      maxBytes,
-      shouldStop
-    });
+    let saved;
+    try {
+      saved = await saveResolvedSource(source);
+    } catch (error) {
+      if (error?.code === "EXPIRED_OR_DELETED" && hasInitialUrl) {
+        resolvedRef = await this.resolveViaOneBot({
+          targetType: sourceTargetType,
+          groupId: lookupGroupId,
+          messageId: lookupMessageId,
+          ref: { ...selected, url: "", originalUrl: "" },
+          kind: "image",
+          forceRefresh: true
+        });
+        source = chooseSource(resolvedRef, {
+          ...selected,
+          url: "",
+          originalUrl: "",
+          file: resolvedRef?.url || resolvedRef?.base64 ? "" : selected.file
+        });
+        if (!source) throw error;
+        saved = await saveResolvedSource(source);
+      } else {
+        throw error;
+      }
+    }
 
     const workspaceUsedBytes = await measureDirectoryBytes(resolvedWorkspace);
     return {
       ok: true,
-      localPath: targetPath,
-      relativePath: toRelativePosix(resolvedWorkspace, targetPath),
-      filename: finalFilename,
-      size: downloaded.size,
+      localPath: saved.targetPath,
+      relativePath: toRelativePosix(resolvedWorkspace, saved.targetPath),
+      filename: saved.finalFilename,
+      size: saved.downloaded.size,
       kind: "image",
-      mimeType: downloaded.mimeType || normalizeMime(selected.mimeType) || mimeFromExtension(extname(targetPath)),
+      mimeType: saved.downloaded.mimeType || normalizeMime(selected.mimeType) || mimeFromExtension(extname(saved.targetPath)),
       workspaceUsedBytes,
       workspaceMaxBytes: maxBytes
     };
@@ -330,6 +375,19 @@ export class WorkspaceMediaDownloader {
 
   async transferSource({ source, targetPath, usedBytes, maxBytes, shouldStop }) {
     const partialPath = `${targetPath}.partial`;
+    if (source.kind === "base64") {
+      const cleaned = String(source.data || "").replace(/^data:[^;]+;base64,/i, "").replace(/\s+/g, "");
+      const bytes = Buffer.from(cleaned, "base64");
+      if (!bytes.length) throw makeError("EXPIRED_OR_DELETED", "Base64 图片内容为空");
+      this.assertWithinLimits(bytes.length, usedBytes, maxBytes);
+      try {
+        await writeFile(partialPath, bytes, { mode: 0o600 });
+        await rename(partialPath, targetPath);
+        return { size: bytes.length, mimeType: mimeFromExtension(extname(targetPath)) };
+      } finally {
+        await rm(partialPath, { force: true }).catch(() => {});
+      }
+    }
     if (source.kind === "file") {
       const info = await stat(source.path).catch((error) => {
         if (error.code === "ENOENT") throw makeError("EXPIRED_OR_DELETED", "源文件不存在或已清理");
@@ -501,15 +559,33 @@ function classifyDownloadError(error) {
   return makeError("NETWORK_ERROR", error.message || "解析媒体下载地址失败", { status });
 }
 
+function decodeHtmlAmp(value) {
+  return String(value || "").replace(/&amp;/gi, "&").trim();
+}
+
 function chooseSource(...refs) {
+  const candidates = [];
   for (const ref of refs) {
     if (!ref) continue;
-    const candidates = [ref.url, ref.originalUrl, ref.file, ref.localPath].filter(Boolean).map(String);
-    for (const candidate of candidates) {
-      if (/^https?:\/\//i.test(candidate)) return { kind: "url", url: candidate };
-      if (candidate.startsWith("file://")) return { kind: "file", path: fileURLToPath(candidate) };
-      if (isAbsolute(candidate)) return { kind: "file", path: candidate };
+    for (const raw of [ref.url, ref.originalUrl, ref.file, ref.localPath]) {
+      const cleaned = decodeHtmlAmp(raw);
+      if (cleaned) candidates.push(cleaned);
     }
+  }
+  for (const candidate of candidates) {
+    if (/^https?:\/\//i.test(candidate)) return { kind: "url", url: candidate };
+  }
+  const base64Candidates = refs.map((ref) => ref?.base64).filter(Boolean).map(String);
+  for (const candidate of candidates) {
+    if (/^base64:\/\//i.test(candidate)) base64Candidates.push(candidate.slice("base64://".length));
+  }
+  for (const rawBase64 of base64Candidates) {
+    const cleaned = rawBase64.trim();
+    if (cleaned) return { kind: "base64", data: cleaned };
+  }
+  for (const candidate of candidates) {
+    if (candidate.startsWith("file://")) return { kind: "file", path: fileURLToPath(candidate) };
+    if (isAbsolute(candidate)) return { kind: "file", path: candidate };
   }
   return null;
 }

@@ -312,7 +312,11 @@ export function currentPermissionNotice(security) {
 }
 
 export function privatePermissionNotice(security) {
-  return security?.allowQqFiles
-    ? "OWNER 本轮授权；可按明确任务使用完整 Agent。私聊不能戳一戳。"
-    : "本机执行权限只读；不得修改本机文件、系统或账号设置，也不能发送本机文件、图片。仍可使用本轮获准的 QQ 工具向当前私聊发送文字或表情；私聊不能戳一戳。";
+  if (security?.turnSandbox?.type === "dangerFullAccess") {
+    return "OWNER 本轮授权；可按明确任务使用完整 Agent。私聊不能戳一戳。";
+  }
+  if (security?.turnSandbox?.type === "workspaceWrite") {
+    return `${security.mode || "WORKSPACE_WRITE"}；可在当前私聊专属工作区 ${security.cwd || ""} 内读写文件、运行脚本或代码并保存或发送工作区内文件，不得越权修改工作区外系统文件。私聊不能戳一戳。`;
+  }
+  return "本机执行权限只读；不得修改本机文件、系统或账号设置，也不能发送本机文件、图片。仍可使用本轮获准的 QQ 工具向当前私聊发送文字或表情；私聊不能戳一戳。";
 }

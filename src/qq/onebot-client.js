@@ -180,8 +180,9 @@ export class OneBotClient {
 
   async resolveMediaRef({ targetType = "group", groupId = null, messageId = null, ref = null, kind = null, forceRefresh = false } = {}) {
     if (!ref) return null;
-    if (!forceRefresh && ref.url) {
-      return { url: ref.url, ...(ref.file ? { file: ref.file } : {}) };
+    const initialUrl = ref.url ? decodeCqEntities(ref.url) : "";
+    if (!forceRefresh && initialUrl) {
+      return { url: initialUrl, ...(ref.file ? { file: ref.file } : {}) };
     }
 
     const effectiveKind = String(kind || ref.type || (ref.emojiId || ref.subType != null ? "image" : "file"));
@@ -204,16 +205,25 @@ export class OneBotClient {
         if (fromMessage) return fromMessage;
       }
       if (lastError?.code === "EXPIRED_OR_DELETED") throw lastError;
-      if (ref.url) return { url: ref.url };
+      if (initialUrl) return { url: initialUrl };
       if (lastError) throw lastError;
       return null;
     }
 
     if (effectiveKind === "image") {
-      if (ref.file) {
+      let fromGetImage = null;
+      const imageRef = ref.file || ref.fileId || "";
+      if (imageRef) {
         try {
-          const result = await this.request("/get_image", { file: String(ref.file) });
-          if (result?.data?.url || result?.data?.file) return result.data;
+          const result = await this.request("/get_image", { file: String(imageRef) });
+          if (result?.data?.url || result?.data?.file || result?.data?.base64) {
+            fromGetImage = { ...result.data };
+            if (fromGetImage.url) fromGetImage.url = decodeCqEntities(fromGetImage.url);
+            const gotUrl = decodeCqEntities(fromGetImage.url || (/^https?:\/\//i.test(String(fromGetImage.file || "")) ? fromGetImage.file : ""));
+            if (gotUrl || fromGetImage.base64) {
+              return { ...fromGetImage, ...(gotUrl ? { url: gotUrl } : {}) };
+            }
+          }
         } catch (error) {
           lastError = classifyOneBotMediaError(error);
         }
@@ -223,10 +233,16 @@ export class OneBotClient {
           lastError ||= classifyOneBotMediaError(error);
           return null;
         });
-        if (fromMessage) return fromMessage;
+        if (fromMessage) {
+          const merged = { ...(fromGetImage || {}), ...fromMessage };
+          if (merged.url) merged.url = decodeCqEntities(merged.url);
+          return merged;
+        }
       }
       if (lastError?.code === "EXPIRED_OR_DELETED") throw lastError;
-      if (ref.url) return { url: ref.url };
+      const fallbackUrl = initialUrl || (ref.originalUrl ? decodeCqEntities(ref.originalUrl) : "");
+      if (fallbackUrl) return { url: fallbackUrl };
+      if (fromGetImage) return fromGetImage;
       if (ref.file) return { file: ref.file };
       if (lastError) throw lastError;
       return null;

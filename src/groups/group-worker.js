@@ -483,7 +483,7 @@ export class GroupWorker {
       const removed = this.subscriptionStore ? await this.subscriptionStore.completeClaims(subscriptionContexts) : [];
       claimsCompleted = true;
       const processed = await this.store.completeAgentWork(groupId, { reply: "", turnId: null, trigger: work.trigger, messages: work.messages });
-      await this.mediaManager.removeMessages([...processed, ...removed]);
+      await this.mediaManager?.enforceSizeCap?.().catch(() => {});
       this.setLive(groupId, { status: "idle", text: "", error: null });
       return;
     }
@@ -673,7 +673,7 @@ export class GroupWorker {
         lastReadSequence: qqToolContext.lastReadSequence
       });
       const sharedProcessed = await qqToolContext.completeSharedReads?.() || [];
-      await this.mediaManager.removeMessages([...processed, ...sharedProcessed, ...removedSourceMessages]);
+      await this.mediaManager?.enforceSizeCap?.().catch(() => {});
       this.followup.publishWaiting(groupId, { threadId, turnId: result.turnId });
       this.onEvent({ type: "turn-completed", groupId, threadId, turnId: result.turnId, reply: live?.lastReply || "", at: new Date().toISOString() });
       if (autoSubscriptionTurn) {
@@ -768,7 +768,7 @@ export class GroupWorker {
         bootstrapComplete: !result.compacted,
         bootstrapRevision: THREAD_INSTRUCTIONS_REVISION
       });
-      await this.mediaManager.removeMessages([...processed, ...removedSourceMessages]);
+      await this.mediaManager?.enforceSizeCap?.().catch(() => {});
       this.setLive(groupId, { status: "completed", threadId, turnId: result.turnId, text: "", error: null });
       this.onEvent({ type: "subscription-auto-completed", groupId, notified: false, automationResults, at: new Date().toISOString() });
       return;
@@ -927,7 +927,7 @@ export class GroupWorker {
         ? await this.subscriptionStore.completeClaims(delivery.subscriptionConsumptions || [])
         : [];
       const processed = await this.store.completeDeliveryWork(groupId);
-      await this.mediaManager.removeMessages([...processed, ...removedSourceMessages]);
+      await this.mediaManager?.enforceSizeCap?.().catch(() => {});
       return delivery;
     } catch (error) {
       error.delivery = this.store.snapshot(groupId).failedDelivery || fallbackDelivery;
@@ -944,16 +944,16 @@ export class GroupWorker {
         ? await this.subscriptionStore.retryFailedForTarget("group", groupId)
         : 0;
       if (failedSubscriptions > 0) {
-        const processed = await this.store.completeControlWork(groupId, message.sequence);
-        await this.mediaManager.removeMessages(processed);
+        await this.store.completeControlWork(groupId, message.sequence);
+        await this.mediaManager?.enforceSizeCap?.().catch(() => {});
         await this.triggerManager.request(groupId, "subscription_auto", message);
         this.onEvent({ type: "control", groupId, command, subscriptionRetries: failedSubscriptions, at: new Date().toISOString() });
         return;
       }
       const before = this.store.snapshot(groupId);
       if (before.failedDelivery) {
-        const processed = await this.store.completeControlWork(groupId, message.sequence);
-        await this.mediaManager.removeMessages(processed);
+        await this.store.completeControlWork(groupId, message.sequence);
+        await this.mediaManager?.enforceSizeCap?.().catch(() => {});
         await this.triggerManager.request(groupId, "retry", message);
         this.onEvent({ type: "control", groupId, command, deliveryRetry: true, at: new Date().toISOString() });
         return;
@@ -962,8 +962,8 @@ export class GroupWorker {
         const reply = "当前没有待重试的群消息。";
         const sent = await this.oneBot.sendGroupMessage(groupId, reply, { replyToMessageId: message.messageId });
         if (!sent.ok) throw deliveryError(`Unable to send /重试 confirmation: HTTP ${sent.status}`, { reply, trigger: "control" });
-        const processed = await this.store.completeControlWork(groupId, message.sequence, { reply });
-        await this.mediaManager.removeMessages(processed);
+        await this.store.completeControlWork(groupId, message.sequence, { reply });
+        await this.mediaManager?.enforceSizeCap?.().catch(() => {});
         this.onEvent({ type: "control", groupId, command, reply, at: new Date().toISOString() });
         return;
       }
@@ -1040,6 +1040,7 @@ export class GroupWorker {
       });
       const processed = await this.store.completeControlWork(groupId, message.sequence, { reply });
       await this.mediaManager.removeMessages(processed);
+      await this.mediaManager?.enforceSizeCap?.().catch(() => {});
       this.onEvent({ type: "control", groupId, command, threadId: newThreadId, reply, at: new Date().toISOString() });
       return;
     }
@@ -1056,7 +1057,7 @@ export class GroupWorker {
     const sent = await this.oneBot.sendGroupMessage(groupId, reply, { replyToMessageId: message.messageId });
     if (!sent.ok) throw deliveryError(`Unable to send /会话 status: HTTP ${sent.status}`, { reply, trigger: "control" });
     const processed = await this.store.completeControlWork(groupId, message.sequence, { reply });
-    await this.mediaManager.removeMessages(processed);
+    await this.mediaManager?.enforceSizeCap?.().catch(() => {});
     this.onEvent({ type: "control", groupId, command, reply, at: new Date().toISOString() });
   }
 
