@@ -79,12 +79,14 @@ function expandEvents(raw, calendarName, rangeStart, rangeEnd, query, limit) {
     if (component.hasProperty("recurrence-id")) continue;
     const event = new ICAL.Event(component);
     if (component.getFirstPropertyValue("status") === "CANCELLED" || !event.startDate) continue;
+    const uid = String(event.uid || "").trim();
+    const id = uid ? `${calendarName}::${uid}` : null;
     const append = ({ item, startDate, endDate }) => {
       if (item.component.getFirstPropertyValue("status") === "CANCELLED") return;
       const start = dateValue(startDate), end = dateValue(endDate);
       if (!(start < rangeEnd && end >= rangeStart)) return;
       if (query && ![item.summary, item.location, item.description].join("\n").toLowerCase().includes(query)) return;
-      items.push({ title: item.summary || "", calendarName, start: start.toISOString(),
+      items.push({ id, title: item.summary || "", calendarName, start: start.toISOString(),
         end: end.toISOString(), allDay: startDate.isDate, location: item.location || "" });
     };
     if (event.isRecurring()) {
@@ -109,11 +111,13 @@ export class ICloudCalendarClient {
     this.appleId = appleId;
     this.password = password;
     this.fetchImpl = fetchImpl;
+    this.uidResourceCache = new Map();
   }
 
   async configure({ appleId, password, disconnect } = {}) {
     if (disconnect === true) {
       this.appleId = this.password = this.discovery = undefined;
+      this.uidResourceCache.clear();
       return { connected: false, calendars: [] };
     }
     if (typeof appleId !== "string" || !/^[^\s:]{1,254}$/.test(appleId.trim())
@@ -249,6 +253,13 @@ export class ICloudCalendarClient {
       body: document.toString() + "\r\n", status: [201, 204, 412],
       headers: { "content-type": "text/calendar; charset=utf-8", "if-none-match": "*" }
     });
+    if (response.status !== 412) {
+      this.uidResourceCache.set(`${action.calendarName}::${uid}`, {
+        url: resource.href,
+        title: action.title || "",
+        calendarName: action.calendarName
+      });
+    }
     return { externalItemId: uid, result: response.status === 412 ? "日历已存在" : "日历已写入", targetList: action.calendarName };
   }
 
@@ -268,10 +279,18 @@ export class ICloudCalendarClient {
       + davTime(rangeStart) + '" end="' + davTime(rangeEnd) + '"/></c:comp-filter></c:comp-filter></c:filter></c:calendar-query>');
     const selected = calendars.filter(({ name }) => !calendarName || name.toLowerCase() === calendarName.toLowerCase());
     const results = await Promise.allSettled(selected.map(async ({ name, url }) => {
-      const { response } = await account.request(url, "REPORT", { depth: 1, body: report });
+      const { response, target } = await account.request(url, "REPORT", { depth: 1, body: report });
       return multistatus(await response.text()).flatMap((row) => {
+        const href = child(row, dav, "href")?.text.trim();
+        const resourceUrl = href ? new URL(href, target).href : null;
         const data = property(row, cal, "calendar-data")?.text;
-        return data ? expandEvents(data, name, rangeStart, rangeEnd, query?.toLowerCase(), limit) : [];
+        const events = data ? expandEvents(data, name, rangeStart, rangeEnd, query?.toLowerCase(), limit) : [];
+        if (resourceUrl) {
+          for (const item of events) {
+            if (item.id) this.uidResourceCache.set(item.id, { url: resourceUrl, title: item.title, calendarName: name });
+          }
+        }
+        return events;
       });
     }));
     if (results.length && results.every(({ status }) => status === "rejected")) throw results[0].reason;
@@ -282,4 +301,111 @@ export class ICloudCalendarClient {
       calendars: calendars.map(({ name }) => name), reminderLists: [], warnings, reminders: [],
       calendar: results.flatMap((result) => result.value || []).sort((a, b) => a.start.localeCompare(b.start)).slice(0, limit) };
   }
+
+  async deleteItem({ type, id } = {}) {
+    if (type !== "calendar") throw new Error("Windows 版支持删除 iCloud 日历事件，暂不支持 Apple 提醒事项");
+    const rawId = String(id || "").trim();
+    if (!rawId) throw new Error("缺少要删除的 iCloud 日历事件 ID");
+    const sepIndex = rawId.indexOf("::");
+    const targetCalendarName = sepIndex > 0 ? rawId.slice(0, sepIndex).trim() : null;
+    const uid = (sepIndex > 0 ? rawId.slice(sepIndex + 2) : rawId).trim();
+    if (!uid) throw new Error("iCloud 日历事件 ID 无效");
+
+    const account = new ICloudCalendarClient(this);
+    account.discovery = this.discovery;
+
+    const cached = this.uidResourceCache.get(rawId);
+    if (cached?.url) {
+      await account.request(cached.url, "DELETE", { status: [200, 204, 404] });
+      this.uidResourceCache.delete(rawId);
+      return {
+        deleted: true,
+        id: rawId,
+        title: cached.title || "",
+        targetList: cached.calendarName || targetCalendarName || ""
+      };
+    }
+
+    const { calendars } = await account.listCalendars();
+    const candidateCalendars = targetCalendarName
+      ? calendars.filter(({ name }) => name === targetCalendarName || name.toLowerCase() === targetCalendarName.toLowerCase())
+      : calendars;
+    if (targetCalendarName && !candidateCalendars.length) {
+      throw new Error(`未找到“${targetCalendarName}”日历`);
+    }
+
+    const uidReport = xml('<c:calendar-query xmlns:d="DAV:" xmlns:c="' + cal + '"><d:prop><d:getetag/><c:calendar-data/></d:prop>'
+      + '<c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT"><c:prop-filter name="UID">'
+      + '<c:text-match collation="i;octet">' + escapeXml(uid) + '</c:text-match></c:prop-filter>'
+      + '</c:comp-filter></c:comp-filter></c:filter></c:calendar-query>');
+
+    let match = null;
+    for (const calEntry of candidateCalendars) {
+      try {
+        const { response, target } = await account.request(calEntry.url, "REPORT", { depth: 1, body: uidReport });
+        for (const row of multistatus(await response.text())) {
+          const href = child(row, dav, "href")?.text.trim();
+          if (!href) continue;
+          const data = property(row, cal, "calendar-data")?.text;
+          if (data) {
+            const parsed = findEventByUid(data, uid);
+            if (!parsed) continue;
+            match = { url: new URL(href, target).href, title: parsed.title, calendarName: calEntry.name };
+            break;
+          }
+          if (hrefMatchesUid(href, uid)) {
+            match = { url: new URL(href, target).href, title: "", calendarName: calEntry.name };
+            break;
+          }
+        }
+      } catch (error) {
+        if (error instanceof ICloudAuthenticationError || /拒绝访问|连接 iCloud|地址无效/.test(error.message)) {
+          throw error;
+        }
+      }
+      if (match) break;
+
+      const propResult = await account.propfind(calEntry.url, "<d:resourcetype/><d:getetag/>", 1).catch(() => null);
+      if (propResult) {
+        for (const row of propResult.rows) {
+          const href = child(row, dav, "href")?.text.trim();
+          if (href && hrefMatchesUid(href, uid)) {
+            match = { url: new URL(href, propResult.target).href, title: "", calendarName: calEntry.name };
+            break;
+          }
+        }
+      }
+      if (match) break;
+    }
+
+    if (!match) {
+      throw new Error("未找到要删除的 iCloud 日历事件（可能已被删除）");
+    }
+    await account.request(match.url, "DELETE", { status: [200, 204, 404] });
+    this.uidResourceCache.delete(rawId);
+    return {
+      deleted: true,
+      id: rawId,
+      title: match.title,
+      targetList: match.calendarName
+    };
+  }
+}
+
+function findEventByUid(raw, uid) {
+  const calendar = new ICAL.Component(ICAL.parse(raw));
+  for (const component of calendar.getAllSubcomponents("vevent")) {
+    const event = new ICAL.Event(component);
+    if (String(event.uid || "").trim() === uid) {
+      return { title: event.summary || "" };
+    }
+  }
+  return null;
+}
+
+function hrefMatchesUid(href, uid) {
+  const leaf = String(href || "").split("/").filter(Boolean).at(-1) || "";
+  let decoded = leaf;
+  try { decoded = decodeURIComponent(leaf); } catch { /* keep raw */ }
+  return leaf === `${uid}.ics` || decoded === `${uid}.ics`;
 }

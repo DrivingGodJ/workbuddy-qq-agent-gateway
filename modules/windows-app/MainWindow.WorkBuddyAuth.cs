@@ -33,22 +33,35 @@ public sealed partial class MainWindow
         public void Dispose() => disposeAction();
     }
 
-    private WorkBuddyAuthSection CreateWorkBuddyAuthSection(bool showHeading, Action<bool>? onBlockingChanged = null)
+    private WorkBuddyAuthSection CreateWorkBuddyAuthSection(bool showHeading, Action<bool>? onBlockingChanged = null,
+        Action<bool>? onLoginStateChanged = null)
     {
         var container = new StackPanel { Spacing = 10 };
         if (showHeading) container.Children.Add(Heading("WorkBuddy / CodeBuddy 账号"));
 
+        var statusBadgeIcon = new FontIcon
+        {
+            Glyph = "\uE73E",
+            FontSize = 12,
+            Foreground = WindowPalette.StatusGreen.Brush,
+            Visibility = Visibility.Collapsed,
+            VerticalAlignment = VerticalAlignment.Center
+        };
         var statusBadgeText = new TextBlock
         {
             Text = "待探测",
             FontSize = 12,
-            FontWeight = FontWeights.SemiBold
+            FontWeight = FontWeights.SemiBold,
+            VerticalAlignment = VerticalAlignment.Center
         };
+        var statusBadgeContent = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5 };
+        statusBadgeContent.Children.Add(statusBadgeIcon);
+        statusBadgeContent.Children.Add(statusBadgeText);
         var statusBadge = new Border
         {
-            Child = statusBadgeText,
-            CornerRadius = new CornerRadius(6),
-            Padding = new Thickness(8, 3, 8, 3),
+            Child = statusBadgeContent,
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(9, 3, 9, 3),
             BorderThickness = new Thickness(1),
             VerticalAlignment = VerticalAlignment.Center
         };
@@ -154,6 +167,7 @@ public sealed partial class MainWindow
         bool disposed = false;
         bool autoProbed = false;
         bool lastBlocking = false;
+        bool? lastNotifiedLoggedIn = null;
 
         WorkBuddyLoginSite SelectedSite() =>
             Selected(sitePicker) == nameof(WorkBuddyLoginSite.International)
@@ -196,6 +210,7 @@ public sealed partial class MainWindow
 
             if (status is null)
             {
+                statusBadgeIcon.Visibility = Visibility.Collapsed;
                 statusBadgeText.Text = activeTask == "probe" ? "检测中…" : "待探测";
                 statusBadgeText.Foreground = WindowPalette.Muted.Brush;
                 statusBadge.Background = WindowPalette.Surface.Brush;
@@ -206,28 +221,31 @@ public sealed partial class MainWindow
             }
             else if (status.LoggedIn)
             {
+                statusBadgeIcon.Visibility = Visibility.Visible;
                 statusBadgeText.Text = status.ModelCount > 0 ? $"已登录（{status.ModelCount} 个可用模型）" : "已登录";
                 statusBadgeText.Foreground = WindowPalette.PositiveText.Brush;
                 statusBadge.Background = WindowPalette.Positive.Brush;
-                statusBadge.BorderBrush = WindowPalette.PositiveText.Brush;
+                statusBadge.BorderBrush = WindowPalette.StatusGreen.Brush;
                 cliVersionText.Text = string.IsNullOrWhiteSpace(status.Version) ? "CLI 已安装" : $"CLI v{status.Version}";
                 modelCountText.Text = status.ModelCount > 0 ? $"· {status.ModelCount} 个模型" : "";
             }
             else if (string.IsNullOrWhiteSpace(status.CliPath))
             {
+                statusBadgeIcon.Visibility = Visibility.Collapsed;
                 statusBadgeText.Text = "未安装 CLI";
-                statusBadgeText.Foreground = WindowPalette.Danger.Brush;
+                statusBadgeText.Foreground = WindowPalette.StatusRed.Brush;
                 statusBadge.Background = WindowPalette.Surface.Brush;
-                statusBadge.BorderBrush = WindowPalette.SurfaceStroke.Brush;
+                statusBadge.BorderBrush = WindowPalette.StatusRed.Brush;
                 cliVersionText.Text = "CLI 版本：—";
                 modelCountText.Text = "";
             }
             else
             {
+                statusBadgeIcon.Visibility = Visibility.Collapsed;
                 statusBadgeText.Text = "尚未登录";
-                statusBadgeText.Foreground = WindowPalette.Danger.Brush;
+                statusBadgeText.Foreground = WindowPalette.StatusRed.Brush;
                 statusBadge.Background = WindowPalette.Surface.Brush;
-                statusBadge.BorderBrush = WindowPalette.SurfaceStroke.Brush;
+                statusBadge.BorderBrush = WindowPalette.StatusRed.Brush;
                 cliVersionText.Text = string.IsNullOrWhiteSpace(status.Version) ? "CLI 已安装" : $"CLI v{status.Version}";
                 modelCountText.Text = "";
             }
@@ -294,6 +312,12 @@ public sealed partial class MainWindow
             {
                 lastBlocking = blocking;
                 onBlockingChanged?.Invoke(blocking);
+            }
+
+            if (lastNotifiedLoggedIn != loggedIn)
+            {
+                lastNotifiedLoggedIn = loggedIn;
+                onLoginStateChanged?.Invoke(loggedIn);
             }
         }
 

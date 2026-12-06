@@ -110,15 +110,29 @@ export class OneBotClient {
     return messages;
   }
 
-  async resolveImageRef(ref) {
-    if (ref?.url) return { url: ref.url };
-    if (!ref?.file) return null;
-    try {
-      const result = await this.request("/get_image", { file: ref.file });
-      return result?.data || null;
-    } catch (error) {
-      throw classifyOneBotMediaError(error);
+  async resolveImageRef(ref, { forceRefresh = false, messageId = null } = {}) {
+    if (!forceRefresh && ref?.url) return { url: ref.url };
+    const fileRef = ref?.file || ref?.fileId || "";
+    let lastError = null;
+    if (fileRef) {
+      try {
+        const result = await this.request("/get_image", { file: String(fileRef) });
+        if (result?.data?.url || result?.data?.file) return result.data;
+      } catch (error) {
+        lastError = classifyOneBotMediaError(error);
+      }
     }
+    if (messageId != null) {
+      const fromMessage = await this.resolveMediaFromMessage(messageId, ref, "image").catch((error) => {
+        lastError ||= classifyOneBotMediaError(error);
+        return null;
+      });
+      if (fromMessage) return fromMessage;
+    }
+    if (lastError?.code === "EXPIRED_OR_DELETED") throw lastError;
+    if (!forceRefresh && ref?.url) return { url: ref.url };
+    if (lastError) throw lastError;
+    return null;
   }
 
   async resolveGroupFileRef(groupId, ref, { forceRefresh = false } = {}) {
@@ -395,6 +409,25 @@ export class OneBotClient {
       // after roughly five minutes, even though SnowLuma can still finish and
       // publish the file later. Use the native HTTP path with an explicit long
       // timeout so a slow but successful upload is not recorded as failed.
+      longRunning: true,
+      timeoutMs: this.fileUploadTimeoutMs
+    });
+    return {
+      ok: result.ok && (result.body?.status == null || result.body.status === "ok"),
+      status: result.status,
+      body: result.body,
+      fileId: result.data?.file_id || null
+    };
+  }
+
+  async uploadPrivateFile(userId, file, name) {
+    this.assertReplyEnabled("private", userId);
+    const result = await this.request("/upload_private_file", {
+      user_id: Number(userId),
+      file: String(file),
+      name: String(name || "file"),
+      upload_file: true
+    }, {
       longRunning: true,
       timeoutMs: this.fileUploadTimeoutMs
     });

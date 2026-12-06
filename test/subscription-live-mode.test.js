@@ -23,8 +23,8 @@ import { SessionStore } from "../src/storage/session-store.js";
 import { SubscriptionStore } from "../src/storage/subscription-store.js";
 import { WorkBuddyClient } from "../src/workbuddy/client.js";
 
-test("policy revision 29 opens subscription_auto to normal workspace/OWNER permissions and refactors system prompt", () => {
-  assert.equal(THREAD_INSTRUCTIONS_REVISION, 29);
+test("policy revision 30 opens subscription_auto to normal workspace/OWNER permissions and refactors system prompt", () => {
+  assert.equal(THREAD_INSTRUCTIONS_REVISION, 30);
   const sys = gatewaySystemInstructions();
   assert.match(sys, /qq-members\.json/);
   assert.match(sys, /note/);
@@ -376,7 +376,7 @@ test("GroupWorker and PrivateWorker unify subscription_auto into liveMode with M
   await privateWorker.runAgent(userId, privateWork);
 
   assert.equal(turnRequests[1].outputSchema, null);
-  assert.equal(turnRequests[1].turnSandbox.type, OWNER_QQ_ID ? "dangerFullAccess" : "readOnly");
+  assert.equal(turnRequests[1].turnSandbox.type, OWNER_QQ_ID ? "dangerFullAccess" : "workspaceWrite");
   assert.equal(turnRequests[1].qqToolContext.liveMode, true);
   assert.equal(turnRequests[1].qqToolContext.sourceReadCalled, true);
   assert.equal(existsSync(join(privateWorkspaceRoot, userId, WORKSPACE_MEMORY_FILE)), true);

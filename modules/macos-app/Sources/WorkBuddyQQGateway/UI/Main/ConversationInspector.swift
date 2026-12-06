@@ -317,12 +317,17 @@ private struct ConversationConfigTab: View {
                             Text(opt.label).tag(opt.value)
                         }
                     }
-                    if let selectedPerm = filteredPermissionOptions.first(where: { $0.value == permissionMode }),
-                       let desc = selectedPerm.description {
-                        Text(desc)
-                            .font(.caption)
-                            .foregroundStyle(permissionMode == "dangerFullAccess" ? .orange : .secondary)
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(filteredPermissionOptions) { opt in
+                            let isSelected = opt.value == permissionMode
+                            Text("\(opt.label)：\(opt.description ?? "")")
+                                .font(.caption)
+                                .fontWeight(isSelected ? .semibold : .regular)
+                                .foregroundStyle(isSelected ? (opt.value == "dangerFullAccess" ? Color.orange : Color.primary) : Color.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
+                    .padding(.leading, 2)
 
                     Toggle("日历与待办自动化权限", isOn: calendarReady ? $calendarEnabled : .constant(false))
                         .font(.callout)

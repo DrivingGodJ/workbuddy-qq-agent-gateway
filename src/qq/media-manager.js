@@ -5,6 +5,7 @@ import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import { GifFrameExtractor, inspectGifBuffer, inspectGifFile, prepareGifStoryboard } from "./gif-frames.js";
+import { isImageAttachmentFile } from "../security/subscription-input.js";
 
 const EXT_BY_MIME = new Map([
   ["image/jpeg", ".jpg"],
@@ -14,13 +15,14 @@ const EXT_BY_MIME = new Map([
   ["image/webp", ".webp"],
   ["image/bmp", ".bmp"],
   ["image/heic", ".heic"],
-  ["image/heif", ".heif"]
+  ["image/heif", ".heif"],
+  ["image/tiff", ".tiff"]
 ]);
 
 export class QqMediaManager {
   constructor({
     rootDir,
-    maxImageBytes = 20 * 1024 * 1024,
+    maxImageBytes = 50 * 1024 * 1024,
     maxAttachmentBytes = 1024 * 1024 * 1024,
     orphanTtlMs = 24 * 60 * 60 * 1000,
     maxTotalBytes = 200 * 1024 * 1024,
@@ -84,9 +86,18 @@ export class QqMediaManager {
       }
       try {
         await ensureMessageDir();
-        const resolvedRef = resolveImageRef ? await resolveImageRef(ref).catch(() => null) : null;
+        const resolvedRef = resolveImageRef ? await resolveImageRef(ref, { forceRefresh: false }).catch(() => null) : null;
+        let cached;
+        try {
+          cached = await this.cacheOne(ref, resolvedRef, messageDir, index + 1);
+        } catch (firstError) {
+          if (!resolveImageRef || (!ref.url && !resolvedRef?.url)) throw firstError;
+          const refreshedRef = await resolveImageRef(ref, { forceRefresh: true }).catch(() => null);
+          if (!refreshedRef?.url && !refreshedRef?.file) throw firstError;
+          cached = await this.cacheOne({ ...ref, url: "" }, refreshedRef, messageDir, index + 1);
+        }
         images.push({
-          ...(await this.cacheOne(ref, resolvedRef, messageDir, index + 1)),
+          ...cached,
           context: ref.context || null,
           summary: ref.summary || null,
           subType: Number(ref.subType || 0),
@@ -106,6 +117,51 @@ export class QqMediaManager {
       }
     }
     return images;
+  }
+
+  async cacheImageAttachments(message, { resolveAttachmentRef } = {}) {
+    const attachments = Array.isArray(message.attachments) ? message.attachments : [];
+    if (attachments.length === 0) return [];
+    const messageDir = this.messageDir(message.groupId, message.messageId);
+    let dirReady = false;
+    const ensureMessageDir = async () => {
+      if (!dirReady) {
+        await mkdir(messageDir, { recursive: true });
+        dirReady = true;
+      }
+    };
+    const nextAttachments = [];
+    for (let index = 0; index < attachments.length; index += 1) {
+      const attachment = attachments[index];
+      // Non-image files (documents, archives, video, audio, cards) stay on demand via save_chat_media / read_attachment.
+      if (!isImageAttachmentFile(attachment)) {
+        nextAttachments.push(attachment);
+        continue;
+      }
+      if (Number(attachment.size || 0) > this.maxImageBytes) {
+        nextAttachments.push({ ...attachment, localPath: null, error: `Image exceeds ${this.maxImageBytes} bytes` });
+        continue;
+      }
+      try {
+        await ensureMessageDir();
+        const resolvedRef = resolveAttachmentRef
+          ? await resolveAttachmentRef(attachment, { forceRefresh: false }).catch(() => null)
+          : null;
+        let cached;
+        try {
+          cached = await this.cacheOne(attachment, resolvedRef, messageDir, index + 1, { filePrefix: "attachment-image" });
+        } catch (firstError) {
+          if (!resolveAttachmentRef || (!attachment.url && !resolvedRef?.url)) throw firstError;
+          const refreshedRef = await resolveAttachmentRef(attachment, { forceRefresh: true }).catch(() => null);
+          if (!refreshedRef?.url && !refreshedRef?.file) throw firstError;
+          cached = await this.cacheOne({ ...attachment, url: "" }, refreshedRef, messageDir, index + 1, { filePrefix: "attachment-image" });
+        }
+        nextAttachments.push({ ...attachment, ...cached });
+      } catch (error) {
+        nextAttachments.push({ ...attachment, localPath: null, error: String(error?.message || error).slice(0, 500) });
+      }
+    }
+    return nextAttachments;
   }
 
   async cacheMessageAttachments(message, { resolveAttachmentRef } = {}) {
@@ -172,7 +228,7 @@ export class QqMediaManager {
     }
   }
 
-  async buildGifMeta(gif, localPath, messageDir, imageNumber) {
+  async buildGifMeta(gif, localPath, messageDir, imageNumber, { filePrefix = "image" } = {}) {
     if (!gif?.isGif) return null;
     const meta = {
       animated: gif.animated,
@@ -186,7 +242,7 @@ export class QqMediaManager {
       const prepared = await prepareGifStoryboard(
         this.gifExtractor,
         localPath,
-        join(messageDir, `image-${imageNumber}-gif`),
+        join(messageDir, `${filePrefix}-${imageNumber}-gif`),
         { maxDimension: 1200, quality: 0.78 }
       );
       if (prepared.gifInfo?.extracted && prepared.imagePath && prepared.imagePath !== localPath) {
@@ -200,7 +256,7 @@ export class QqMediaManager {
     return meta;
   }
 
-  async cacheOne(ref, resolvedRef, messageDir, imageNumber) {
+  async cacheOne(ref, resolvedRef, messageDir, imageNumber, { filePrefix = "image" } = {}) {
     const source = chooseSource(ref, resolvedRef);
     if (!source) throw new Error("OneBot image did not include a downloadable URL or accessible file");
 
@@ -208,14 +264,14 @@ export class QqMediaManager {
       const info = await stat(source.path);
       if (!info.isFile()) throw new Error("OneBot image path is not a file");
       if (info.size > this.maxImageBytes) throw new Error(`Image exceeds ${this.maxImageBytes} bytes`);
-      const initialExt = safeImageExtension(extname(source.path));
+      const initialExt = safeImageExtension(extname(source.path)) || safeImageExtension(extname(String(ref?.name || ref?.file || "")));
       const extension = initialExt || ".img";
-      const localPath = join(messageDir, `image-${imageNumber}${extension}`);
+      const localPath = join(messageDir, `${filePrefix}-${imageNumber}${extension}`);
       const partialPath = `${localPath}.partial`;
       await copyFile(source.path, partialPath);
       await rename(partialPath, localPath);
       const gif = await inspectGifFile(localPath);
-      const gifMeta = await this.buildGifMeta(gif, localPath, messageDir, imageNumber);
+      const gifMeta = await this.buildGifMeta(gif, localPath, messageDir, imageNumber, { filePrefix });
       return {
         localPath,
         mimeType: gif.isGif ? "image/gif" : mimeFromExtension(extension),
@@ -241,12 +297,15 @@ export class QqMediaManager {
     const gif = inspectGifBuffer(bytes);
     const detectedMime = normalizeMime(response.headers.get("content-type"));
     const mimeType = gif.isGif ? "image/gif" : detectedMime;
-    const extension = EXT_BY_MIME.get(mimeType) || safeImageExtension(extname(new URL(source.url).pathname)) || (gif.isGif ? ".gif" : ".img");
-    const localPath = join(messageDir, `image-${imageNumber}${extension}`);
+    const extension = EXT_BY_MIME.get(mimeType)
+      || safeImageExtension(extname(new URL(source.url).pathname))
+      || safeImageExtension(extname(String(ref?.name || ref?.file || "")))
+      || (gif.isGif ? ".gif" : ".img");
+    const localPath = join(messageDir, `${filePrefix}-${imageNumber}${extension}`);
     const partialPath = `${localPath}.partial`;
     await writeFile(partialPath, bytes);
     await rename(partialPath, localPath);
-    const gifMeta = await this.buildGifMeta(gif, localPath, messageDir, imageNumber);
+    const gifMeta = await this.buildGifMeta(gif, localPath, messageDir, imageNumber, { filePrefix });
     return {
       localPath,
       mimeType: mimeType || mimeFromExtension(extension),
@@ -399,7 +458,7 @@ function normalizeMime(value) {
 
 function safeImageExtension(value) {
   const extension = String(value || "").toLowerCase();
-  return [".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".heic"].includes(extension) ? extension : "";
+  return [".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".heic", ".heif", ".tiff", ".tif"].includes(extension) ? extension : "";
 }
 
 function mimeFromExtension(extension) {

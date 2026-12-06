@@ -3,6 +3,7 @@ import { dirname } from "node:path";
 import { EventEmitter } from "node:events";
 import { formatLocalTime } from "../qq/message-normalizer.js";
 import { normalizeSpeakerGreetings } from "../qq/speaker-greeting-settings.js";
+import { hasLocalVisualImage, isImageAttachment } from "../security/subscription-input.js";
 
 // A due subscription queues behind the active turn, then runs before later
 // ordinary wake-ups. Delivery retries and explicit controls still take precedence.
@@ -129,7 +130,11 @@ export class SessionStore {
   }
 
   referencedImages() {
-    return Object.values(this.state.groups).flatMap((group) => group.pendingMessages.flatMap((message) => message.images || []));
+    return Object.values(this.state.groups).flatMap((group) =>
+      group.pendingMessages.flatMap((message) => [
+        ...(message.images || []),
+        ...(message.attachments || []).filter(isImageAttachment)
+      ]));
   }
 
   isRecalled(groupId, messageId) {
@@ -317,7 +322,7 @@ export class SessionStore {
     // active wait saw it, queue a fresh visual round as soon as this one ends.
     if (deferredImageAfterSequence != null) {
       const image = group.pendingMessages.find((message) => Number(message.sequence) > Number(deferredImageAfterSequence)
-        && (message.images || []).some((entry) => entry.localPath));
+        && hasLocalVisualImage(message));
       if (image) {
         group.replyFollowup = null;
         group.pendingTrigger = strongerTrigger(group.pendingTrigger, makeTrigger("followup", image, now.toISOString()));
@@ -1282,7 +1287,8 @@ function compactMessage(message) {
       size: image.size,
       error: image.error || null,
       url: image.url || image.originalUrl || null,
-      file: image.file || null
+      file: image.file || null,
+      ...(image.gif ? { gif: image.gif } : {})
     })),
     attachments: (message.attachments || []).map((attachment) => ({
       type: attachment.type,
@@ -1292,8 +1298,10 @@ function compactMessage(message) {
       url: attachment.url || attachment.originalUrl || null,
       file: attachment.file || null,
       localPath: attachment.localPath || null,
+      mimeType: attachment.mimeType || null,
       size: Number(attachment.size || 0),
-      error: attachment.error || null
+      error: attachment.error || null,
+      ...(attachment.gif ? { gif: attachment.gif } : {})
     }))
   };
 }

@@ -8,6 +8,8 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageOps
 
+Image.MAX_IMAGE_PIXELS = 200_000_000
+
 
 def flatten(image, color="white"):
     image = image.convert("RGBA")
@@ -23,38 +25,44 @@ def thumbnail(image, size):
 
 
 def resize(source, destination, max_dimension, quality):
-    with Image.open(source) as image:
-        target = Path(destination)
-        if target.suffix.lower() == ".gif" and image.is_animated:
-            frames, durations = [], []
-            for index in range(min(image.n_frames, 300)):
-                image.seek(index)
-                frames.append(thumbnail(image.convert("RGBA"), min(max_dimension, 1024)))
-                durations.append(image.info.get("duration", 100))
-            if len(frames) != image.n_frames:
-                raise ValueError("动态图帧数超出压缩限制")
-            frames[0].save(target, save_all=True, append_images=frames[1:], duration=durations,
-                           loop=image.info.get("loop", 0), optimize=True)
-        else:
-            result = thumbnail(image, max_dimension)
-            if target.suffix.lower() in (".jpg", ".jpeg"):
-                flatten(result).save(target, quality=quality, optimize=True)
+    try:
+        with Image.open(source) as image:
+            target = Path(destination)
+            if target.suffix.lower() == ".gif" and getattr(image, "is_animated", False):
+                frames, durations = [], []
+                for index in range(min(image.n_frames, 300)):
+                    image.seek(index)
+                    frames.append(thumbnail(image.convert("RGBA"), min(max_dimension, 1024)))
+                    durations.append(image.info.get("duration", 100))
+                if len(frames) != image.n_frames:
+                    raise ValueError("动态图帧数超出压缩限制")
+                frames[0].save(target, save_all=True, append_images=frames[1:], duration=durations,
+                               loop=image.info.get("loop", 0), optimize=True)
             else:
-                result.save(target, optimize=True)
+                result = thumbnail(image, max_dimension)
+                if target.suffix.lower() in (".jpg", ".jpeg"):
+                    flatten(result).save(target, quality=quality, optimize=True)
+                else:
+                    result.save(target, optimize=True)
+    except Image.DecompressionBombError as exc:
+        raise ValueError("图片像素超出安全处理限制") from exc
 
 
 def prompt_image(path, target_bytes, attempts, deadline):
-    with Image.open(path) as image:
-        if image.format in ("JPEG", "PNG") and not image.is_animated and max(image.size) <= 1280:
-            if os.path.getsize(path) <= target_bytes:
-                return Path(path).read_bytes(), "image/jpeg" if image.format == "JPEG" else "image/png", False
-        for dimension, quality in attempts:
-            if time.monotonic() >= deadline:
-                break
-            output = io.BytesIO()
-            flatten(thumbnail(image, dimension)).save(output, format="JPEG", quality=quality, optimize=True)
-            if 0 < output.tell() <= target_bytes:
-                return output.getvalue(), "image/jpeg", True
+    try:
+        with Image.open(path) as image:
+            if image.format in ("JPEG", "PNG") and not getattr(image, "is_animated", False) and max(image.size) <= 1280:
+                if os.path.getsize(path) <= target_bytes:
+                    return Path(path).read_bytes(), "image/jpeg" if image.format == "JPEG" else "image/png", False
+            for dimension, quality in attempts:
+                if time.monotonic() >= deadline:
+                    break
+                output = io.BytesIO()
+                flatten(thumbnail(image, dimension)).save(output, format="JPEG", quality=quality, optimize=True)
+                if 0 < output.tell() <= target_bytes:
+                    return output.getvalue(), "image/jpeg", True
+    except Image.DecompressionBombError:
+        return None
     return None
 
 

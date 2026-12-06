@@ -122,9 +122,9 @@ const contextTokenOptions = [
   { value: 1_000_000, label: "最长 · 1M", description: "WorkBuddy CLI 允许的最大压缩阈值" }
 ];
 const permissionModeOptions = [
-  { value: "readOnly", label: "只读分析", description: "可读取和分析，不修改文件或外部状态", targetTypes: ["group", "private"] },
-  { value: "workspaceWrite", label: "工作区写入", description: "可在当前目标工作区内创建、修改和运行文件", targetTypes: ["group", "private"] },
-  { value: "dangerFullAccess", label: "完全访问", description: "可操作整台电脑并发送本机文件；群聊启用后所有群成员的触发消息都会获得此权限", targetTypes: ["group", "private"] }
+  { value: "readOnly", label: "只读分析", description: "只能聊天、看图和读文件，不能改文件、跑命令，也不能往 QQ 发本机文件。", targetTypes: ["group", "private"] },
+  { value: "workspaceWrite", label: "工作区写入", description: "只能在当前会话的专属工作区内读写文件、运行脚本，并保存或发送工作区内的文件，不会动到电脑其他目录。", targetTypes: ["group", "private"] },
+  { value: "dangerFullAccess", label: "完全访问", description: "可以操作整台电脑并发送任意本机文件；群聊开启后，群里所有人触发它都会拥有这项高风险权限，建议仅用于信任的私聊或小群。", targetTypes: ["group", "private"] }
 ];
 const homeAssistantPermissionOptions = [
   { value: "disabled", label: "关闭", description: "这个会话不能读取或控制智能家居，也不能让小爱音箱说话", targetTypes: ["group", "private"] },
@@ -1603,7 +1603,22 @@ async function hydrateMessage(payload, message) {
       }
     }
   }
-  message.images = await mediaManager.cacheMessageImages(message, { resolveImageRef: (ref) => oneBot.resolveImageRef(ref) });
+  message.images = await mediaManager.cacheMessageImages(message, {
+    resolveImageRef: (ref, opts) => oneBot.resolveImageRef(ref, { ...opts, messageId: message.messageId })
+  });
+  if ((message.attachments || []).length) {
+    const targetType = payload.message_type === "private" ? "private" : "group";
+    message.attachments = await mediaManager.cacheImageAttachments(message, {
+      resolveAttachmentRef: (attachment, opts) => oneBot.resolveMediaRef({
+        targetType,
+        groupId: targetType === "group" ? message.groupId : null,
+        messageId: message.messageId,
+        ref: attachment,
+        kind: attachment.type || "file",
+        forceRefresh: Boolean(opts?.forceRefresh)
+      })
+    });
+  }
 }
 
 function findSessionQuote(snapshot, messageId) {

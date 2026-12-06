@@ -38,16 +38,18 @@ public enum SnowlumaImageSourceMode: String, CaseIterable, Identifiable, Sendabl
 }
 
 public enum SnowlumaMirrorPreset: String, CaseIterable, Identifiable, Sendable {
-    case autoFallback = "自动选择（国内南京大学镜像优先，失败自动切官方源）"
-    case njuMirror = "南京大学 GHCR 镜像（国内免代理直连）"
+    case autoFallback = "自动选择（国内 1ms / chenby 镜像优先，失败自动切官方源）"
+    case mirror1ms = "毫秒镜像 1ms.run（国内免代理直连）"
+    case mirrorChenby = "Chenby GHCR 镜像（国内备用直连）"
     case ghcrOfficial = "GitHub 官方 GHCR 源（zhx57/SnowLuma）"
     case custom = "自定义镜像地址"
 
     public var id: String { rawValue }
 
-    public static let njuImageRef = "ghcr.nju.edu.cn/zhx57/snowluma:latest"
+    public static let mirror1msImageRef = "ghcr.1ms.run/zhx57/snowluma:latest"
+    public static let mirrorChenbyImageRef = "ghcr.chenby.cn/zhx57/snowluma:latest"
     public static let officialImageRef = "ghcr.io/zhx57/snowluma:latest"
-    public static let builtinImageCandidates: [String] = [njuImageRef, officialImageRef]
+    public static let builtinImageCandidates: [String] = [mirror1msImageRef, mirrorChenbyImageRef, officialImageRef]
 }
 
 @MainActor
@@ -76,10 +78,11 @@ public final class OnboardingOrchestrator {
     // Step 4
     public var colimaRunning: Bool = false
     public var containerReady: Bool = false
+    public var containerVerified: Bool = false
     public var generatedVNCPassword: String?
     public var imageSourceMode: SnowlumaImageSourceMode = .remoteRegistryPull
     public var selectedMirrorPreset: SnowlumaMirrorPreset = .autoFallback
-    public var customRemoteImageRef: String = SnowlumaMirrorPreset.njuImageRef
+    public var customRemoteImageRef: String = SnowlumaMirrorPreset.mirror1msImageRef
     public var allDockerImages: [String] = []
     public var availableDockerImages: [String] = []
     public var showAllDockerImages: Bool = false
@@ -99,6 +102,7 @@ public final class OnboardingOrchestrator {
     public var ownerQQ: String = ""
     public var botQQ: String = ""
     public var credentialsGenerated: Bool = false
+    public var oneBotSynced: Bool = false
     public var twoWayConnectivityOK: Bool = false
     public var twoWayConnectivityMessage: String = ""
 
@@ -167,7 +171,9 @@ public final class OnboardingOrchestrator {
             if let bot = existing.botQQ { botQQ = bot }
             colimaRunning = existing.hasColimaSnowlumaProfile
             containerReady = existing.hasSnowlumaContainer
+            containerVerified = colimaRunning && containerReady
             credentialsGenerated = existing.hasHubTokenInKeychain && existing.hasOneBotTokenInKeychain
+            oneBotSynced = existing.hasOneBotTokenInKeychain && existing.hasSnowlumaContainer
             appendLog("检测到现有 QQ Gateway 部署：\(existing.projectDirectory?.path ?? "LaunchAgents / SnowLuma")")
         case .freshInstall:
             installChoice = .freshInstall
@@ -180,6 +186,139 @@ public final class OnboardingOrchestrator {
         workbuddyModelCount = cliInfo.modelCount
         workbuddyStatusDetail = cliInfo.detail
         permissionSummary = await permissions.currentSummary()
+    }
+
+    public var hasValidImageSource: Bool {
+        switch imageSourceMode {
+        case .remoteRegistryPull:
+            return !Self.resolveRemoteImageCandidates(
+                preset: selectedMirrorPreset,
+                customImageReference: customRemoteImageRef
+            ).isEmpty
+        case .existingLocalImage:
+            return !selectedImageTag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .offlineArchiveTar:
+            return selectedArchiveURL != nil
+        case .localProjectFolder:
+            guard let folderURL = selectedProjectFolderURL else { return false }
+            if dryRun { return true }
+            return FileManager.default.fileExists(atPath: folderURL.appendingPathComponent("Dockerfile").path)
+        }
+    }
+
+    public func canAdvance(from step: OnboardingStep, isQQOnline: Bool) -> Bool {
+        switch step {
+        case .detectMode:
+            return capabilities != nil
+        case .runtimeDependencies:
+            guard let caps = capabilities else { return false }
+            return caps.nodePath != nil
+                && caps.pythonPath != nil
+                && caps.pythonSDKReady
+                && caps.colimaPath != nil
+                && caps.dockerPath != nil
+                && caps.codebuddyPath != nil
+        case .workbuddyLogin:
+            return workbuddyLoggedIn
+        case .vmAndContainer:
+            return hasValidImageSource && colimaRunning && (containerReady || containerVerified)
+        case .qqScanAndOneBot:
+            let qqReady = isQQOnline || (dryRun && twoWayConnectivityOK)
+            return credentialsGenerated && oneBotSynced && qqReady
+        case .permissionsAndLaunch:
+            return true
+        }
+    }
+
+    public func stepVerificationHint(for step: OnboardingStep, isQQOnline: Bool) -> String? {
+        switch step {
+        case .detectMode:
+            return capabilities == nil ? "正在等待本机环境扫描完成…" : nil
+        case .runtimeDependencies:
+            let caps = capabilities
+            let readyCount = [
+                caps?.nodePath != nil,
+                caps?.pythonPath != nil,
+                caps?.pythonSDKReady == true,
+                caps?.colimaPath != nil,
+                caps?.dockerPath != nil,
+                caps?.codebuddyPath != nil
+            ].filter { $0 }.count
+            return readyCount == 6 ? nil : "请先安装并验证全部 6 项必备依赖（当前 \(readyCount) / 6）"
+        case .workbuddyLogin:
+            return workbuddyLoggedIn ? nil : "请先完成 WorkBuddy / CodeBuddy 账号登录"
+        case .vmAndContainer:
+            if !hasValidImageSource {
+                return "请先选择有效的 SnowLuma 镜像来源"
+            }
+            if !(colimaRunning && (containerReady || containerVerified)) {
+                return "请先点击「一键初始化并启动」并确认虚拟机与容器就绪"
+            }
+            return nil
+        case .qqScanAndOneBot:
+            if !credentialsGenerated {
+                return "请先在第 1 步填写 QQ 号并生成钥匙串凭据"
+            }
+            if !oneBotSynced {
+                return "请先在第 2 步一键写入并同步 SnowLuma OneBot 配置"
+            }
+            let qqReady = isQQOnline || (dryRun && twoWayConnectivityOK)
+            return qqReady ? nil : "请先在第 3 步扫码登录机器人 QQ 并确认状态已上线"
+        case .permissionsAndLaunch:
+            return nil
+        }
+    }
+
+    public func probeVMAndContainerStatus(
+        colimaProfile: String = "snowluma",
+        dockerContext: String = "colima-snowluma",
+        containerName: String = "snowluma"
+    ) async {
+        guard !dryRun else { return }
+        guard let docker = detector.findExecutable(named: "docker") else {
+            colimaRunning = false
+            containerReady = false
+            containerVerified = false
+            return
+        }
+
+        if let infoRes = try? await runner.run(
+            executable: docker,
+            arguments: ["--context", dockerContext, "info", "--format", "{{.OSType}}"],
+            currentDirectory: nil,
+            extraEnv: [:],
+            timeoutSeconds: 6
+        ), infoRes.succeeded,
+           infoRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "linux" {
+            colimaRunning = true
+        } else if let colima = detector.findExecutable(named: "colima"),
+                  let colimaRes = try? await runner.run(
+                      executable: colima,
+                      arguments: ["status", "--profile", colimaProfile],
+                      currentDirectory: nil,
+                      extraEnv: [:],
+                      timeoutSeconds: 6
+                  ), colimaRes.succeeded {
+            colimaRunning = true
+        } else {
+            colimaRunning = false
+        }
+
+        if colimaRunning,
+           let inspectRes = try? await runner.run(
+               executable: docker,
+               arguments: ["--context", dockerContext, "inspect", "-f", "{{.State.Running}}", containerName],
+               currentDirectory: nil,
+               extraEnv: [:],
+               timeoutSeconds: 6
+           ), inspectRes.succeeded,
+           inspectRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "true" {
+            containerReady = true
+            containerVerified = true
+        } else {
+            containerReady = false
+            containerVerified = false
+        }
     }
 
     public func chooseTakeover() {
@@ -678,8 +817,10 @@ public final class OnboardingOrchestrator {
         switch preset {
         case .autoFallback:
             return SnowlumaMirrorPreset.builtinImageCandidates
-        case .njuMirror:
-            return [SnowlumaMirrorPreset.njuImageRef]
+        case .mirror1ms:
+            return [SnowlumaMirrorPreset.mirror1msImageRef]
+        case .mirrorChenby:
+            return [SnowlumaMirrorPreset.mirrorChenbyImageRef]
         case .ghcrOfficial:
             return [SnowlumaMirrorPreset.officialImageRef]
         case .custom:
@@ -698,7 +839,7 @@ public final class OnboardingOrchestrator {
     ) async throws -> String {
         guard !candidates.isEmpty else {
             throw NSError(domain: "Onboarding", code: 14, userInfo: [
-                NSLocalizedDescriptionKey: "请输入有效的 Docker 镜像地址（不能包含空格，例如 ghcr.nju.edu.cn/zhx57/snowluma:latest）。"
+                NSLocalizedDescriptionKey: "请输入有效的 Docker 镜像地址（不能包含空格，例如 ghcr.1ms.run/zhx57/snowluma:latest）。"
             ])
         }
 
@@ -762,6 +903,7 @@ public final class OnboardingOrchestrator {
             appendLog("检测到已有 snowluma 容器，严格遵守零破坏铁律，跳过初始化。")
             colimaRunning = true
             containerReady = true
+            containerVerified = true
             return
         }
 
@@ -769,6 +911,7 @@ public final class OnboardingOrchestrator {
             generatedVNCPassword = "dryrun-vnc-password"
             colimaRunning = true
             containerReady = true
+            containerVerified = true
             appendLog("[Dry-Run] 模拟以「\(imageSourceMode.rawValue)」模式初始化 Colima(\(colimaProfile)) 与容器(\(containerName))。")
             return
         }
@@ -819,6 +962,7 @@ public final class OnboardingOrchestrator {
                     timeoutSeconds: 30
                 )
                 containerReady = true
+                containerVerified = true
                 return
             }
 
@@ -987,6 +1131,7 @@ public final class OnboardingOrchestrator {
                 ])
             }
             containerReady = true
+            containerVerified = true
         } catch {
             lastError = error.localizedDescription
             appendLog("错误：\(error.localizedDescription)")
@@ -1181,6 +1326,7 @@ public final class OnboardingOrchestrator {
 
         if dryRun {
             credentialsGenerated = true
+            oneBotSynced = true
             twoWayConnectivityOK = true
             twoWayConnectivityMessage = "已自动同步 OneBot 配置（模拟）。"
             return
@@ -1227,6 +1373,7 @@ public final class OnboardingOrchestrator {
                     NSLocalizedDescriptionKey: writeRes.stderr.isEmpty ? "写入 SnowLuma 配置失败，请确认容器处于运行状态。" : writeRes.stderr
                 ])
             }
+            oneBotSynced = true
 
             activeTaskStatus = "正在检测 OneBot 3000 端口当前状态…"
             var req = URLRequest(url: URL(string: "http://127.0.0.1:3000/get_login_info")!)

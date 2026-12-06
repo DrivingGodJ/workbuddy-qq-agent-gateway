@@ -280,6 +280,7 @@ func runContext(store: EKEventStore, input: [String: Any]) {
                     .prefix(limit)
                 for ev in matched {
                     calendarItems.append([
+                        "id": ev.eventIdentifier ?? "",
                         "title": ev.title ?? "",
                         "calendarName": ev.calendar?.title ?? "",
                         "start": formatISO(ev.startDate),
@@ -332,6 +333,7 @@ func runContext(store: EKEventStore, input: [String: Any]) {
                         .prefix(limit)
                     for item in filtered {
                         reminderItems.append([
+                            "id": item.identifier,
                             "title": item.title,
                             "listName": item.listName,
                             "due": item.dueDate != nil ? formatISO(item.dueDate!) : NSNull(),
@@ -503,6 +505,66 @@ func runUpsertReminder(store: EKEventStore, input: [String: Any]) {
     ])
 }
 
+func runDeleteCalendar(store: EKEventStore, input: [String: Any]) {
+    let calStatus = EKEventStore.authorizationStatus(for: .event)
+    guard calStatus == .fullAccess else {
+        fail("没有日历完全访问权限（status=\(authStatusLabel(calStatus))），请在 系统设置 → 隐私与安全性 → 日历 中允许 WorkBuddy QQ Gateway")
+    }
+    guard let id = (input["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !id.isEmpty else {
+        fail("缺少要删除的日历事件 ID")
+    }
+    guard let event = store.event(withIdentifier: id) else {
+        fail("未找到指定的日历事件（id=\(id)）")
+    }
+    let title = event.title ?? ""
+    let listTitle = event.calendar?.title ?? ""
+    if let cal = event.calendar, !cal.allowsContentModifications {
+        fail("日历“\(cal.title)”为只读日历，无法删除其中的事件")
+    }
+    do {
+        try store.remove(event, span: .thisEvent, commit: true)
+    } catch {
+        fail("删除日历“\(listTitle)”中的“\(title)”失败：\(error.localizedDescription)")
+    }
+    writeJSON([
+        "deleted": true,
+        "id": id,
+        "title": title,
+        "targetList": listTitle
+    ])
+}
+
+func runDeleteReminder(store: EKEventStore, input: [String: Any]) {
+    let remStatus = EKEventStore.authorizationStatus(for: .reminder)
+    guard remStatus == .fullAccess else {
+        fail("没有提醒事项完全访问权限（status=\(authStatusLabel(remStatus))），请在 系统设置 → 隐私与安全性 → 提醒事项 中允许 WorkBuddy QQ Gateway")
+    }
+    guard let id = (input["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !id.isEmpty else {
+        fail("缺少要删除的待办事项 ID")
+    }
+    guard let reminder = store.calendarItem(withIdentifier: id) as? EKReminder else {
+        fail("未找到指定的待办事项（id=\(id)）")
+    }
+    let title = reminder.title ?? ""
+    let listTitle = reminder.calendar?.title ?? ""
+    if let cal = reminder.calendar, !cal.allowsContentModifications {
+        fail("提醒事项列表“\(cal.title)”为只读，无法删除其中的待办")
+    }
+    do {
+        try store.remove(reminder, commit: true)
+    } catch {
+        fail("删除待办“\(listTitle)”中的“\(title)”失败：\(error.localizedDescription)")
+    }
+    writeJSON([
+        "deleted": true,
+        "id": id,
+        "title": title,
+        "targetList": listTitle
+    ])
+}
+
 // MARK: - Main
 
 let input = readInputJSON()
@@ -518,6 +580,10 @@ case "calendar":
     runUpsertCalendar(store: store, input: input)
 case "reminder":
     runUpsertReminder(store: store, input: input)
+case "delete_calendar":
+    runDeleteCalendar(store: store, input: input)
+case "delete_reminder":
+    runDeleteReminder(store: store, input: input)
 default:
     fail("不支持的 EventKit 操作：\(op)")
 }

@@ -13,6 +13,7 @@ import { messageResourceHints } from "../qq/resource-hints.js";
 import { formatGifChatAnnotation } from "../qq/gif-frames.js";
 import { messageLabel, replyReference } from "./reply-reference.js";
 import { compactMessageContext } from "./message-context.js";
+import { isImageAttachment } from "./subscription-input.js";
 
 export function formatShanghaiNow(now = new Date()) {
   const date = now instanceof Date ? now : new Date(now);
@@ -309,21 +310,44 @@ export function buildPrivateTurnPrompt(messages, contexts, {
   return lines.join("\n");
 }
 
-export function privateSandbox(userId, trigger) {
+export function privateSandbox(userId, trigger, { workspaceDir = null } = {}) {
+  const sharedWorkspace = String(workspaceDir || "").trim() || null;
   const ownerDirect = ["mention", "followup", "subscription_auto"].includes(trigger?.reason) && String(userId) === OWNER_QQ_ID;
-  return ownerDirect
-    ? {
-        threadSandbox: "danger-full-access",
-        turnSandbox: { type: "dangerFullAccess" },
-        allowQqFiles: true,
-        allowedFileRoots: null
-      }
-    : {
-        threadSandbox: "read-only",
-        turnSandbox: { type: "readOnly" },
-        allowQqFiles: false,
-        allowedFileRoots: []
-      };
+  if (ownerDirect) {
+    return {
+      threadSandbox: "danger-full-access",
+      turnSandbox: { type: "dangerFullAccess" },
+      cwd: sharedWorkspace,
+      workspaceDir: sharedWorkspace,
+      allowQqFiles: true,
+      allowedFileRoots: null
+    };
+  }
+  if (sharedWorkspace) {
+    return {
+      threadSandbox: "workspace-write",
+      turnSandbox: {
+        type: "workspaceWrite",
+        writableRoots: [sharedWorkspace],
+        networkAccess: false,
+        excludeSlashTmp: true,
+        excludeTmpdirEnvVar: true
+      },
+      cwd: sharedWorkspace,
+      workspaceDir: sharedWorkspace,
+      allowSessionFullAccess: false,
+      allowQqFiles: true,
+      allowedFileRoots: [sharedWorkspace]
+    };
+  }
+  return {
+    threadSandbox: "read-only",
+    turnSandbox: { type: "readOnly" },
+    cwd: null,
+    workspaceDir: null,
+    allowQqFiles: false,
+    allowedFileRoots: []
+  };
 }
 
 function appendContexts(lines, contexts) {
@@ -344,6 +368,9 @@ function appendContexts(lines, contexts) {
         const state = image.localPath ? "已作为视觉输入附加" : `下载失败：${clean(image.error) || "未知"}`;
         const gifNote = image.localPath ? formatGifChatAnnotation(image, message.messageId, imgIndex + 1) : "";
         lines.push(`  - 来源图片（${imageIndexTag}，${state}${gifNote ? `；${gifNote}` : ""}）`);
+      }
+      for (const attachment of (message.attachments || []).filter(isImageAttachment)) {
+        lines.push(`  - 来源图片附件（${clean(attachment.name || attachment.file || "图片")}，已作为视觉输入附加）`);
       }
     }
   }

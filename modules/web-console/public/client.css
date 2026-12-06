@@ -668,6 +668,26 @@ h2 { font-size: 17px; line-height: 1.25; letter-spacing: -0.015em; }
   background: #0f171d;
   gap: 7px;
 }
+.permission-mode-guide {
+  display: grid;
+  gap: 4px;
+  margin-top: 4px;
+  padding: 7px 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: rgba(15, 23, 29, 0.72);
+}
+.permission-mode-item {
+  font-size: 10px;
+  line-height: 1.45;
+  color: var(--quiet);
+  font-weight: 400;
+}
+.permission-mode-item strong { color: var(--muted); font-weight: 600; }
+.permission-mode-item.is-active { color: var(--text); }
+.permission-mode-item.is-active strong { color: #cceaff; }
+.permission-mode-item.is-active.is-danger,
+.permission-mode-item.is-active.is-danger strong { color: #ffb476; }
 .parameter-explanation p { font-size: 10px; line-height: 1.45; }
 .parameter-explanation strong { display: block; margin-bottom: 2px; color: #cceaff; font-size: 10px; }
 .form-hint, .form-status { font-size: 10px; line-height: 1.5; }

@@ -48,7 +48,11 @@ export class ConversationFollowup {
           config: this.pacingConfig
         })
       : this.durationMs;
-    await this.store.armReplyFollowup(id, { afterSequence: context.lastReadSequence, durationMs: effectiveDuration });
+    await this.store.armReplyFollowup(id, {
+      afterSequence: context.lastReadSequence,
+      deferredImageAfterSequence: context?.deferredNewMedia ? context.lastReadSequence : null,
+      durationMs: effectiveDuration
+    });
   }
 
   publishWaiting(id, patch = {}) {

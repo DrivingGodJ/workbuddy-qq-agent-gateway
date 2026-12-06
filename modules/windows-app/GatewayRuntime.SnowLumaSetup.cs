@@ -4,8 +4,18 @@ namespace WorkBuddyQQGateway;
 
 internal sealed partial class GatewayRuntime
 {
+    private const string PrimaryMirrorSnowLumaImage = "ghcr.1ms.run/zhx57/snowluma:latest";
+    private const string BackupMirrorSnowLumaImage = "ghcr.chenby.cn/zhx57/snowluma:latest";
     private const string OfficialSnowLumaImage = "ghcr.io/zhx57/snowluma:latest";
-    private const string MirrorSnowLumaImage = "ghcr.nju.edu.cn/zhx57/snowluma:latest";
+    private const string LegacyMirrorSnowLumaImage = "ghcr.nju.edu.cn/zhx57/snowluma:latest";
+
+    internal static bool IsCommunitySnowLumaImage(string? image)
+    {
+        var trimmed = image?.Trim();
+        if (string.IsNullOrEmpty(trimmed)) return false;
+        return trimmed is OfficialSnowLumaImage or PrimaryMirrorSnowLumaImage or BackupMirrorSnowLumaImage or LegacyMirrorSnowLumaImage
+            || trimmed.Contains("/zhx57/snowluma", StringComparison.OrdinalIgnoreCase);
+    }
     private const string AffectedSnowLumaImageId = "sha256:0da99e4b5e1cf9649c187ea03857779259e2e3b4f75ab47f22a023a359cc9d3b";
     private const string PrepareQqDirectories = """
         if ! id snowluma >/dev/null 2>&1; then exit 0; fi
@@ -36,7 +46,7 @@ internal sealed partial class GatewayRuntime
     {
         // This image runs Xvfb and assigns ptrace to its Node executable.
         // Its base image already uses UID and GID 1000 for the node account.
-        string[] compatibility = image is OfficialSnowLumaImage or MirrorSnowLumaImage
+        string[] compatibility = IsCommunitySnowLumaImage(image)
             ? ["--cap-add=SYS_PTRACE", "--shm-size=1g", "-e", "SNOWLUMA_UID=10001", "-e", "SNOWLUMA_GID=10001",
                "-e", "SNOWLUMA_SCREEN=0 1920x1080x24"]
             : [];
@@ -71,7 +81,7 @@ internal sealed partial class GatewayRuntime
         var detail = await DockerAsync(docker, ["inspect", "--format",
             "{{.State.ExitCode}} {{.Image}} {{.Config.Image}}", id], cancellation: cancellation);
         var properties = detail.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
-        if (properties is not ["4", AffectedSnowLumaImageId, OfficialSnowLumaImage or MirrorSnowLumaImage]) return null;
+        if (properties is not ["4", AffectedSnowLumaImageId, var configImage] || !IsCommunitySnowLumaImage(configImage)) return null;
 
         // A replacement is safe only for the three named mounts made by this wizard.
         var mountsJson = await DockerAsync(docker, ["inspect", "--format", "{{json .Mounts}}", id],
@@ -137,9 +147,25 @@ internal sealed partial class GatewayRuntime
     {
         var image = await DockerAsync(docker, ["inspect", "--format", "{{.Config.Image}}", id],
             cancellation: cancellation);
-        if (image.Trim() is not (OfficialSnowLumaImage or MirrorSnowLumaImage)) return;
+        if (!IsCommunitySnowLumaImage(image)) return;
         var script = PrepareQqDirectories.Replace("\r\n", "\n") + "\n";
         await DockerAsync(docker, ["exec", "-i", "--user", "0", id, "sh", "-eu", "-s"],
             stdin: script, cancellation: cancellation);
+    }
+
+    internal static async Task<(bool EngineReady, bool ContainerRunning, string? ContainerImage)> ProbeSnowLumaStateAsync(
+        CancellationToken cancellation = default)
+    {
+        if (ResolveDockerCommand() is not { } docker || !WslEngineSetup.IsDistroRegistered())
+            return (false, false, null);
+        var wslStatus = await WslEngineSetup.InspectWslAsync(cancellation);
+        if (!wslStatus.IsModernWsl || !wslStatus.DistroInstalled || !wslStatus.EngineReady)
+            return (false, false, null);
+        var owned = await FindOwnedSnowLumaAsync(docker, cancellation);
+        if (owned is not { State: "running" } running)
+            return (true, false, null);
+        var image = await TryDockerAsync(docker, ["inspect", "--format", "{{.Config.Image}}", running.Id],
+            cancellation: cancellation, timeout: EngineProbeTimeout);
+        return (true, true, string.IsNullOrWhiteSpace(image) ? null : image.Trim());
     }
 }

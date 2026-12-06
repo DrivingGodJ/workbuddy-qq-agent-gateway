@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { recentNotificationReceipts } from "../security/subscription-input.js";
+import { isImageAttachment, recentNotificationReceipts } from "../security/subscription-input.js";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { rateLimitResumeAt } from "./session-store.js";
 import { dirname } from "node:path";
@@ -60,7 +60,11 @@ export class SubscriptionStore {
   }
 
   referencedImages() {
-    return Object.values(this.state.sources).flatMap((source) => source.messages.flatMap((message) => message.images || []));
+    return Object.values(this.state.sources).flatMap((source) =>
+      source.messages.flatMap((message) => [
+        ...(message.images || []),
+        ...(message.attachments || []).filter(isImageAttachment)
+      ]));
   }
 
   isSourceRecalled(groupId, messageId) {

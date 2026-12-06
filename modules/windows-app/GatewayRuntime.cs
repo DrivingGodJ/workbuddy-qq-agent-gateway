@@ -299,9 +299,11 @@ internal sealed partial class GatewayRuntime(DesktopSettings settings) : IDispos
         if (inspected is null)
         {
             var requested = image.Trim();
-            var candidates = requested is "" or OfficialSnowLumaImage or MirrorSnowLumaImage
-                ? new[] { OfficialSnowLumaImage, MirrorSnowLumaImage } : [requested];
+            var candidates = requested is "" or OfficialSnowLumaImage or PrimaryMirrorSnowLumaImage or BackupMirrorSnowLumaImage or LegacyMirrorSnowLumaImage
+                ? new[] { PrimaryMirrorSnowLumaImage, BackupMirrorSnowLumaImage, OfficialSnowLumaImage }
+                : [requested];
             string? selected = null;
+            var failures = new List<string>();
             foreach (var candidate in candidates)
             {
                 if (candidate.StartsWith('-') || candidate.Any(char.IsWhiteSpace)) throw new ArgumentException("镜像地址格式无效");
@@ -310,15 +312,39 @@ internal sealed partial class GatewayRuntime(DesktopSettings settings) : IDispos
                     selected = candidate;
                     break;
                 }
-                var message = candidate == MirrorSnowLumaImage ? "正在从南京大学镜像下载 SnowLuma" : "正在下载 SnowLuma 镜像";
+                var label = candidate switch
+                {
+                    PrimaryMirrorSnowLumaImage => "国内镜像 (1ms.run)",
+                    BackupMirrorSnowLumaImage => "备用镜像 (chenby.cn)",
+                    OfficialSnowLumaImage => "GitHub 官方源 (ghcr.io)",
+                    _ => candidate
+                };
+                var message = $"正在从 {label} 下载 SnowLuma 镜像";
                 progress(new(message + "…"));
-                if (await TryDockerAsync(docker, ["pull", candidate], minutes: 5,
+                try
+                {
+                    await DockerAsync(docker, ["pull", candidate], minutes: 5,
                         onOutputLine: SetupProgressOutput.ForDockerPull(message, progress),
-                        cancellation: cancellation) is null) continue;
-                selected = candidate;
-                break;
+                        cancellation: cancellation);
+                    selected = candidate;
+                    break;
+                }
+                catch (IOException error)
+                {
+                    var detail = error.Message.Replace('\r', ' ').Replace('\n', ' ').Trim();
+                    if (detail.Length > 180) detail = detail[..180] + "…";
+                    WindowsDependencySetup.Log(Path.Combine(LogsDirectory, "docker-lifecycle.log"),
+                        $"Pull failed for {candidate}: {error.Message}");
+                    failures.Add($"{candidate} ({detail})");
+                }
             }
-            if (selected is null) throw new IOException("SnowLuma 镜像拉取失败，请检查网络或填写可用的本地镜像。");
+            if (selected is null)
+            {
+                var reasonText = failures.Count > 0
+                    ? $"已尝试：{string.Join("；", failures)}"
+                    : "请检查网络或填写可用的本地镜像。";
+                throw new IOException($"SnowLuma 镜像拉取失败。{reasonText}");
+            }
             progress(new("正在创建 SnowLuma 容器…"));
             foreach (var (name, _) in UninstallCleanup.Volumes)
             {

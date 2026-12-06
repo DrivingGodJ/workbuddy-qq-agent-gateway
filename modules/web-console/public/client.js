@@ -19,7 +19,7 @@ const els = Object.fromEntries([
   "hubStatus", "oneBotStatus", "engineStatus", "sessionDetails", "subscriptionDetails", "subscriptionCount", "subscriptionErrorBadge", "subscriptionList",
   "agentSettingsDetails", "agentSettingsSummary", "agentSettingsForm", "agentModel", "agentReasoningEffort",
   "contextLinkForm", "contextLinkGroup", "contextLinkHint", "contextLinkStatus", "contextLinkActions", "discardContextLinkButton", "saveContextLinkButton", "sharedContextInfo",
-  "agentContextTokenLimit", "agentPermissionMode", "agentCalendarRemindersEnabled", "agentHomeAssistantPermission",
+  "agentContextTokenLimit", "agentPermissionMode", "agentPermissionModeGuide", "agentCalendarRemindersEnabled", "agentHomeAssistantPermission",
   "groupAdminPermissions", "groupBotRoleBadge", "agentGroupEssenceEnabled", "agentGroupMuteEnabled", "groupAdminPermissionsHint",
   "agentModeExplanation",
   "speakerGreetingSettings", "speakerGreetingRows", "addSpeakerGreetingButton", "speakerGreetingsHint",
@@ -919,6 +919,18 @@ function populatePermissionOptions(selectedPermission, targetType) {
   els.agentPermissionMode.value = options.some((item) => item.value === selectedPermission)
     ? selectedPermission
     : (options[0]?.value || "readOnly");
+  renderPermissionModeGuide(targetType);
+}
+
+function renderPermissionModeGuide(targetType) {
+  if (!els.agentPermissionModeGuide) return;
+  const options = (state?.ai?.permissionModeOptions || []).filter((item) => !targetType || (item.targetTypes || []).includes(targetType));
+  const selectedValue = els.agentPermissionMode.value;
+  els.agentPermissionModeGuide.innerHTML = options.map((opt) => {
+    const active = opt.value === selectedValue;
+    const danger = active && opt.value === "dangerFullAccess";
+    return `<div class="permission-mode-item${active ? " is-active" : ""}${danger ? " is-danger" : ""}"><strong>${escapeHtml(opt.label || opt.value)}：</strong>${escapeHtml(opt.description || "")}</div>`;
+  }).join("");
 }
 
 function populateHomeAssistantPermissionOptions(selectedPermission, targetType) {
@@ -933,6 +945,7 @@ function updateParameterExplanation(item) {
   const context = (state?.ai?.contextTokenOptions || []).find((entry) => String(entry.value) === els.agentContextTokenLimit.value);
   const permission = (state?.ai?.permissionModeOptions || []).find((entry) => entry.value === els.agentPermissionMode.value);
   const homePermission = (state?.ai?.homeAssistantPermissionOptions || []).find((entry) => entry.value === els.agentHomeAssistantPermission.value);
+  renderPermissionModeGuide(item.kind);
   const capabilityNote = model?.reasoningCapabilitySource === "workbuddy-cli-global"
     ? "WorkBuddy 当前只公开全局 6 档，未提供逐模型能力矩阵；不支持的档位会由模型忽略。"
     : (model?.description || "");

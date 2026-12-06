@@ -150,7 +150,8 @@ export function extractImageRefs(segments) {
       const emojiId = String(segment.data?.emoji_id || "");
       refs.push({
         index: refs.length,
-        file: String(segment.data?.file || ""),
+        file: String(segment.data?.file || segment.data?.file_id || segment.data?.path || ""),
+        fileId: String(segment.data?.file_id || segment.data?.id || ""),
         url: String(segment.data?.url || segment.data?.src || ""),
         summary: String(segment.data?.summary || ""),
         subType,

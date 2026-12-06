@@ -62,7 +62,7 @@ export function handleQqMcpTool({ name, args = {}, context, queued = [] }) {
   }
   if (name === "send_file" || name === "send_image") {
     if (context.requireRead && !context.readCalled) return failure("请先调用 read_messages 读取本轮消息。");
-    if (name === "send_file" && (!context.allowFiles || context.targetType !== "group")) return failure("当前会话不可发送群文件。");
+    if (name === "send_file" && !context.allowFiles) return failure("当前会话不可发送本机文件。");
     if (name === "send_image" && !context.allowImages) return failure("当前会话不可发送本机图片。");
     const sourcePath = String(args.path || "").trim();
     if (!isAbsolute(sourcePath) || sourcePath.includes("\0")) return failure("请提供本机文件的绝对路径。");

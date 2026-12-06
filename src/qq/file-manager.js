@@ -130,7 +130,7 @@ export class QqFileManager {
     return images;
   }
 
-  async upload(groupId, file) {
+  async upload(targetId, file, { targetType = "group" } = {}) {
     await this.init();
     const jobDir = posix.join(this.stagingRoot, randomUUID());
     const containerPath = posix.join(jobDir, "payload");
@@ -141,7 +141,10 @@ export class QqFileManager {
       // explicitly make only this temporary copy readable by that process.
       await this.dockerExec("chown", "node:node", containerPath);
       await this.dockerExec("chmod", "0644", containerPath);
-      return await this.oneBot.uploadGroupFile(groupId, containerPath, file.name);
+      if (targetType === "private") {
+        return await this.oneBot.uploadPrivateFile(targetId, containerPath, file.name);
+      }
+      return await this.oneBot.uploadGroupFile(targetId, containerPath, file.name);
     } finally {
       await this.dockerExec("rm", "-rf", "--", jobDir).catch(() => {});
     }

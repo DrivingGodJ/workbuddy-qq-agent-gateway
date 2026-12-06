@@ -316,9 +316,23 @@ struct GatewayCoreTests {
         orchestrator.imageSourceMode = .localProjectFolder
         await orchestrator.initializeColimaAndSnowluma()
         #expect(orchestrator.containerReady == true)
+        #expect(orchestrator.containerVerified == true)
         #expect(orchestrator.isBusy == false)
         #expect(orchestrator.activeTaskKey == nil)
         #expect(orchestrator.activeTaskStatus == nil)
+
+        // Verify per-step gating
+        #expect(orchestrator.canAdvance(from: .detectMode, isQQOnline: false) == true)
+        #expect(orchestrator.canAdvance(from: .workbuddyLogin, isQQOnline: false) == true)
+        #expect(orchestrator.canAdvance(from: .vmAndContainer, isQQOnline: false) == false) // localProjectFolderURL is nil
+        orchestrator.imageSourceMode = .remoteRegistryPull
+        #expect(orchestrator.canAdvance(from: .vmAndContainer, isQQOnline: false) == true)
+        #expect(orchestrator.canAdvance(from: .qqScanAndOneBot, isQQOnline: false) == false)
+        orchestrator.credentialsGenerated = true
+        #expect(orchestrator.canAdvance(from: .qqScanAndOneBot, isQQOnline: false) == false)
+        orchestrator.oneBotSynced = true
+        #expect(orchestrator.canAdvance(from: .qqScanAndOneBot, isQQOnline: false) == false)
+        #expect(orchestrator.canAdvance(from: .qqScanAndOneBot, isQQOnline: true) == true)
     }
 
     @Test("OnboardingOrchestrator resolves SnowLuma mirror presets and falls back on pull failure")
@@ -326,11 +340,19 @@ struct GatewayCoreTests {
     func snowlumaMirrorPresetsAndFallback() async throws {
         #expect(
             OnboardingOrchestrator.resolveRemoteImageCandidates(preset: .autoFallback, customImageReference: "")
-                == [SnowlumaMirrorPreset.njuImageRef, SnowlumaMirrorPreset.officialImageRef]
+                == [
+                    SnowlumaMirrorPreset.mirror1msImageRef,
+                    SnowlumaMirrorPreset.mirrorChenbyImageRef,
+                    SnowlumaMirrorPreset.officialImageRef
+                ]
         )
         #expect(
-            OnboardingOrchestrator.resolveRemoteImageCandidates(preset: .njuMirror, customImageReference: "")
-                == [SnowlumaMirrorPreset.njuImageRef]
+            OnboardingOrchestrator.resolveRemoteImageCandidates(preset: .mirror1ms, customImageReference: "")
+                == [SnowlumaMirrorPreset.mirror1msImageRef]
+        )
+        #expect(
+            OnboardingOrchestrator.resolveRemoteImageCandidates(preset: .mirrorChenby, customImageReference: "")
+                == [SnowlumaMirrorPreset.mirrorChenbyImageRef]
         )
         #expect(
             OnboardingOrchestrator.resolveRemoteImageCandidates(preset: .ghcrOfficial, customImageReference: "")
@@ -361,7 +383,7 @@ struct GatewayCoreTests {
                 recordedCalls.append(arguments)
                 let callIndex = recordedCalls.count
 
-                if failAll || callIndex == 1 {
+                if failAll || callIndex < 3 {
                     return CommandResult(exitCode: 1, stdout: "", stderr: "timeout connecting mirror \(callIndex)")
                 }
                 return CommandResult(exitCode: 0, stdout: "Status: Downloaded newer image", stderr: "")
@@ -377,9 +399,10 @@ struct GatewayCoreTests {
         )
         let calls = await runner.recordedCalls
         #expect(pulled == SnowlumaMirrorPreset.officialImageRef)
-        #expect(calls.count == 2)
-        #expect(calls[0] == ["--context", "colima-snowluma", "pull", "--platform", "linux/arm64", SnowlumaMirrorPreset.njuImageRef])
-        #expect(calls[1] == ["--context", "colima-snowluma", "pull", "--platform", "linux/arm64", SnowlumaMirrorPreset.officialImageRef])
+        #expect(calls.count == 3)
+        #expect(calls[0] == ["--context", "colima-snowluma", "pull", "--platform", "linux/arm64", SnowlumaMirrorPreset.mirror1msImageRef])
+        #expect(calls[1] == ["--context", "colima-snowluma", "pull", "--platform", "linux/arm64", SnowlumaMirrorPreset.mirrorChenbyImageRef])
+        #expect(calls[2] == ["--context", "colima-snowluma", "pull", "--platform", "linux/arm64", SnowlumaMirrorPreset.officialImageRef])
         #expect(orchestrator.commandLogs.contains { $0.contains("自动回退到下一个备用源") })
 
         let failingRunner = MockPullRunner(failAll: true)
@@ -395,7 +418,8 @@ struct GatewayCoreTests {
         } catch {
             capturedMessage = error.localizedDescription
         }
-        #expect(capturedMessage.contains(SnowlumaMirrorPreset.njuImageRef))
+        #expect(capturedMessage.contains(SnowlumaMirrorPreset.mirror1msImageRef))
+        #expect(capturedMessage.contains(SnowlumaMirrorPreset.mirrorChenbyImageRef))
         #expect(capturedMessage.contains(SnowlumaMirrorPreset.officialImageRef))
     }
 

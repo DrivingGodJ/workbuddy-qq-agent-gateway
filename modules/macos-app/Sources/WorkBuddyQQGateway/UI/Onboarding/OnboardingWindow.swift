@@ -31,23 +31,34 @@ struct OnboardingWindow: View {
                 }
 
                 HStack(spacing: 8) {
+                    let unlockedMax = maxUnlockedStep()
                     ForEach(OnboardingStep.allCases) { step in
+                        let verified = isStepVerified(step)
+                        let locked = step.rawValue > unlockedMax.rawValue
                         Button {
                             wizard.currentStep = step
                         } label: {
                             HStack(spacing: 4) {
-                                Text("\(step.rawValue)")
-                                    .font(.caption.bold())
-                                    .frame(width: 18, height: 18)
-                                    .background(step == wizard.currentStep ? Color.accentColor : Color.secondary.opacity(0.25), in: Circle())
-                                    .foregroundStyle(step == wizard.currentStep ? .white : .primary)
+                                if verified {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .font(.system(size: 18))
+                                        .foregroundStyle(.green)
+                                } else {
+                                    Text("\(step.rawValue)")
+                                        .font(.caption.bold())
+                                        .frame(width: 18, height: 18)
+                                        .background(step == wizard.currentStep ? Color.accentColor : Color.secondary.opacity(0.25), in: Circle())
+                                        .foregroundStyle(step == wizard.currentStep ? .white : .primary)
+                                }
                                 Text(step.title)
                                     .font(.caption)
+                                    .fontWeight(step == wizard.currentStep ? .semibold : .regular)
                                     .lineLimit(1)
                             }
                         }
                         .buttonStyle(.plain)
-                        .disabled(wizard.isBusy)
+                        .disabled(wizard.isBusy || locked)
+                        .opacity(locked ? 0.45 : 1.0)
                     }
                 }
             }
@@ -124,6 +135,16 @@ struct OnboardingWindow: View {
                     .disabled(wizard.isBusy)
                 }
                 Spacer()
+                if wizard.currentStep != .permissionsAndLaunch,
+                   let hint = wizard.stepVerificationHint(for: wizard.currentStep, isQQOnline: appState.isQQOneBotOnline) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "exclamationmark.circle")
+                            .foregroundStyle(.orange)
+                        Text(hint)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 if wizard.currentStep == .permissionsAndLaunch {
                     if wizard.activeTaskKey == "finish" {
                         runningBadge("启动中…")
@@ -147,7 +168,7 @@ struct OnboardingWindow: View {
                         }
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(wizard.isBusy)
+                    .disabled(wizard.isBusy || !wizard.canAdvance(from: wizard.currentStep, isQQOnline: appState.isQQOneBotOnline))
                 }
             }
             .padding(14)
@@ -159,6 +180,8 @@ struct OnboardingWindow: View {
         .onChange(of: wizard.currentStep) { _, newStep in
             if newStep == .workbuddyLogin && !wizard.isBusy && !wizard.workbuddyLoggedIn {
                 Task { await wizard.refreshWorkBuddyLoginStatus() }
+            } else if newStep == .vmAndContainer && !wizard.isBusy && !(wizard.colimaRunning && wizard.containerReady) {
+                Task { await wizard.probeVMAndContainerStatus() }
             }
         }
         .sheet(item: $localWebSheet) { kind in
@@ -202,6 +225,15 @@ struct OnboardingWindow: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
+                if wizard.capabilities != nil {
+                    if case .existingTakeover = wizard.detectionMode {
+                        StatusPill(text: "已就绪", color: .green, systemImage: "checkmark.circle.fill")
+                    } else {
+                        StatusPill(text: "全新安装已确认", color: .green, systemImage: "checkmark.circle.fill")
+                    }
+                } else {
+                    StatusPill(text: "待检测", color: .orange)
+                }
                 if wizard.activeTaskKey == "detect" {
                     runningBadge("扫描中…")
                 } else {
@@ -300,7 +332,7 @@ struct OnboardingWindow: View {
                 }
                 Spacer()
                 if caps?.brewPath != nil {
-                    StatusPill(text: "已就绪", color: .green)
+                    StatusPill(text: "已通过", color: .green, systemImage: "checkmark.circle.fill")
                 } else {
                     Button("在终端安装 Homebrew") {
                         Task { await wizard.openTerminalToInstallHomebrew() }
@@ -324,7 +356,7 @@ struct OnboardingWindow: View {
                 }
                 Spacer()
                 if caps?.pythonSDKReady == true {
-                    StatusPill(text: "SDK 已就绪", color: .green)
+                    StatusPill(text: "已通过", color: .green, systemImage: "checkmark.circle.fill")
                 } else if wizard.activeTaskKey == "python-sdk" {
                     runningBadge("安装中…")
                 } else {
@@ -350,7 +382,7 @@ struct OnboardingWindow: View {
                 }
                 Spacer()
                 if caps?.dockerBuildxReady == true {
-                    StatusPill(text: "已就绪", color: .green)
+                    StatusPill(text: "已通过", color: .green, systemImage: "checkmark.circle.fill")
                 } else if wizard.activeTaskKey == "docker-buildx" {
                     runningBadge("安装中…")
                 } else {
@@ -380,9 +412,10 @@ struct OnboardingWindow: View {
                     HStack(spacing: 10) {
                         StatusPill(
                             text: wizard.workbuddyLoggedIn
-                                ? (wizard.workbuddyModelCount > 0 ? "已就绪（\(wizard.workbuddyModelCount) 个可用模型）" : "已就绪")
+                                ? (wizard.workbuddyModelCount > 0 ? "已通过（\(wizard.workbuddyModelCount) 个可用模型）" : "已通过")
                                 : "尚未登录",
-                            color: wizard.workbuddyLoggedIn ? .green : .orange
+                            color: wizard.workbuddyLoggedIn ? .green : .orange,
+                            systemImage: wizard.workbuddyLoggedIn ? "checkmark.circle.fill" : nil
                         )
                         if let version = wizard.workbuddyVersion {
                             Text("CLI v\(version)")
@@ -490,7 +523,13 @@ struct OnboardingWindow: View {
             Text("Step 4 · 初始化 QQ 虚拟机与 SnowLuma 容器")
                 .font(.headline)
 
-            stepCard(number: "1", title: "选择 SnowLuma 镜像来源", subtitle: "推荐直接从内置镜像源在线下载，也支持本机已有镜像、离线 .tar.gz 镜像包或本地/NAS 工程目录构建") {
+            stepCard(
+                number: "1",
+                title: "选择 SnowLuma 镜像来源",
+                subtitle: "推荐直接从内置镜像源在线下载，也支持本机已有镜像、离线 .tar.gz 镜像包或本地/NAS 工程目录构建",
+                badgeText: wizard.hasValidImageSource ? "已通过" : "待完成",
+                badgePassed: wizard.hasValidImageSource
+            ) {
                 VStack(alignment: .leading, spacing: 10) {
                     Picker("镜像来源", selection: Bindable(wizard).imageSourceMode) {
                         ForEach(SnowlumaImageSourceMode.allCases) { mode in
@@ -511,7 +550,7 @@ struct OnboardingWindow: View {
                             .disabled(wizard.isBusy)
 
                             if wizard.selectedMirrorPreset == .custom {
-                                TextField("镜像地址（如 ghcr.nju.edu.cn/zhx57/snowluma:latest）", text: Bindable(wizard).customRemoteImageRef)
+                                TextField("镜像地址（如 ghcr.1ms.run/zhx57/snowluma:latest）", text: Bindable(wizard).customRemoteImageRef)
                                     .textFieldStyle(.roundedBorder)
                                     .disabled(wizard.isBusy)
                             }
@@ -603,11 +642,30 @@ struct OnboardingWindow: View {
                 }
             }
 
-            stepCard(number: "2", title: "启动虚拟机与容器", subtitle: "仅在 127.0.0.1 绑定端口，绝不暴露容器管理口到局域网") {
+            let vmAndContainerReady = wizard.colimaRunning && (wizard.containerReady || wizard.containerVerified)
+            stepCard(
+                number: "2",
+                title: "启动虚拟机与容器",
+                subtitle: "仅在 127.0.0.1 绑定端口，绝不暴露容器管理口到局域网",
+                badgeText: vmAndContainerReady ? "已通过" : "待完成",
+                badgePassed: vmAndContainerReady
+            ) {
                 HStack {
-                    StatusPill(text: wizard.colimaRunning ? "Colima VM 就绪" : "Colima 待启动", color: wizard.colimaRunning ? .green : .orange)
-                    StatusPill(text: wizard.containerReady ? "SnowLuma 容器就绪" : "容器待初始化", color: wizard.containerReady ? .green : .orange)
+                    StatusPill(
+                        text: wizard.colimaRunning ? "Colima VM 就绪" : "Colima 待启动",
+                        color: wizard.colimaRunning ? .green : .orange,
+                        systemImage: wizard.colimaRunning ? "checkmark.circle.fill" : nil
+                    )
+                    StatusPill(
+                        text: wizard.containerReady ? "SnowLuma 容器就绪" : "容器待初始化",
+                        color: wizard.containerReady ? .green : .orange,
+                        systemImage: wizard.containerReady ? "checkmark.circle.fill" : nil
+                    )
                     Spacer()
+                    Button("刷新状态") {
+                        Task { await wizard.probeVMAndContainerStatus() }
+                    }
+                    .disabled(wizard.isBusy)
                     if wizard.activeTaskKey == "vm-init" {
                         runningBadge("初始化中…")
                     } else {
@@ -615,7 +673,7 @@ struct OnboardingWindow: View {
                             Task { await wizard.initializeColimaAndSnowluma() }
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(wizard.isBusy)
+                        .disabled(wizard.isBusy || !wizard.hasValidImageSource)
                     }
                 }
             }
@@ -633,7 +691,13 @@ struct OnboardingWindow: View {
             Text("Step 5 · QQ 小号扫码登录与 OneBot 对接")
                 .font(.headline)
 
-            stepCard(number: "1", title: "填写 QQ 号并生成安全凭据", subtitle: "请输入您的管理员 QQ（接收/指挥）与专用机器人 QQ 小号") {
+            stepCard(
+                number: "1",
+                title: "填写 QQ 号并生成安全凭据",
+                subtitle: "请输入您的管理员 QQ（接收/指挥）与专用机器人 QQ 小号",
+                badgeText: wizard.credentialsGenerated ? "已通过" : "待完成",
+                badgePassed: wizard.credentialsGenerated
+            ) {
                 VStack(alignment: .leading, spacing: 10) {
                     Form {
                         TextField("管理员（你本人）QQ 号", text: Bindable(wizard).ownerQQ)
@@ -648,13 +712,19 @@ struct OnboardingWindow: View {
                         .disabled(wizard.isBusy)
 
                         if wizard.credentialsGenerated {
-                            StatusPill(text: "凭据已写入钥匙串", color: .green)
+                            StatusPill(text: "凭据已写入钥匙串", color: .green, systemImage: "checkmark.circle.fill")
                         }
                     }
                 }
             }
 
-            stepCard(number: "2", title: "自动同步 OneBot 配置到 SnowLuma", subtitle: "先把新令牌与回调地址写入容器，避免后续重启打断 QQ 登录") {
+            stepCard(
+                number: "2",
+                title: "自动同步 OneBot 配置到 SnowLuma",
+                subtitle: "先把新令牌与回调地址写入容器，避免后续重启打断 QQ 登录",
+                badgeText: wizard.oneBotSynced ? "已通过" : "待完成",
+                badgePassed: wizard.oneBotSynced
+            ) {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 10) {
                         if wizard.activeTaskKey == "onebot-sync" {
@@ -664,7 +734,7 @@ struct OnboardingWindow: View {
                                 Task { await wizard.syncSnowlumaOneBotConfig(runtimePaths: appState.runtimePaths) }
                             }
                             .buttonStyle(.borderedProminent)
-                            .disabled(wizard.isBusy)
+                            .disabled(wizard.isBusy || !wizard.credentialsGenerated)
                         }
                         Text("回调地址：\(callbackURL)")
                             .font(.caption2.monospaced())
@@ -720,7 +790,14 @@ struct OnboardingWindow: View {
                 }
             }
 
-            stepCard(number: "4", title: "QQ 登录状态", subtitle: "扫码后自动检测，QQ 在线后即可进入最后一步") {
+            let qqVerified = appState.isQQOneBotOnline || (wizard.dryRun && wizard.twoWayConnectivityOK)
+            stepCard(
+                number: "4",
+                title: "QQ 登录状态",
+                subtitle: "扫码后自动检测，QQ 在线后即可进入最后一步",
+                badgeText: qqVerified ? "已通过" : "待完成",
+                badgePassed: qqVerified
+            ) {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 10) {
                         if wizard.activeTaskKey == "connectivity" {
@@ -733,7 +810,9 @@ struct OnboardingWindow: View {
                         }
                         if appState.isQQOneBotOnline {
                             let nickname = appState.qqLoginStatus?.login?.nickname ?? "已登录"
-                            StatusPill(text: "QQ 已上线（\(nickname)）", color: .green)
+                            StatusPill(text: "QQ 已上线（\(nickname)）", color: .green, systemImage: "checkmark.circle.fill")
+                        } else if wizard.dryRun && wizard.twoWayConnectivityOK {
+                            StatusPill(text: "QQ 已上线（模拟）", color: .green, systemImage: "checkmark.circle.fill")
                         }
                     }
                     if !appState.isQQOneBotOnline, !wizard.twoWayConnectivityMessage.isEmpty,
@@ -794,7 +873,13 @@ struct OnboardingWindow: View {
                 }
             }
 
-            stepCard(number: "3", title: "开机自启与后续配置", subtitle: "完成启动后，可在主界面按下 Cmd + , 进入「权限与智能家居」登录 HA 并选择小爱音箱") {
+            stepCard(
+                number: "3",
+                title: "开机自启与后续配置",
+                subtitle: "完成启动后，可在主界面按下 Cmd + , 进入「权限与智能家居」登录 HA 并选择小爱音箱",
+                badgeText: wizard.enableLaunchAtLogin ? "已开启" : "未开启（可选）",
+                badgePassed: wizard.enableLaunchAtLogin
+            ) {
                 Toggle("登录后自动启动后台服务（推荐开启）", isOn: Bindable(wizard).enableLaunchAtLogin)
             }
         }
@@ -802,11 +887,32 @@ struct OnboardingWindow: View {
 
     // MARK: - Shared Helpers
 
+    private func isStepVerified(_ step: OnboardingStep) -> Bool {
+        step != .permissionsAndLaunch
+            && wizard.canAdvance(from: step, isQQOnline: appState.isQQOneBotOnline)
+    }
+
+    private func maxUnlockedStep() -> OnboardingStep {
+        var maxStep: OnboardingStep = .detectMode
+        for step in OnboardingStep.allCases {
+            guard step != .permissionsAndLaunch else { break }
+            if wizard.canAdvance(from: step, isQQOnline: appState.isQQOneBotOnline),
+               let next = OnboardingStep(rawValue: step.rawValue + 1) {
+                maxStep = next
+            } else {
+                break
+            }
+        }
+        return maxStep
+    }
+
     @ViewBuilder
     private func stepCard<Content: View>(
         number: String,
         title: String,
         subtitle: String,
+        badgeText: String? = nil,
+        badgePassed: Bool = false,
         @ViewBuilder content: () -> Content
     ) -> some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -824,6 +930,13 @@ struct OnboardingWindow: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
+                if let badgeText {
+                    StatusPill(
+                        text: badgeText,
+                        color: badgePassed ? .green : .orange,
+                        systemImage: badgePassed ? "checkmark.circle.fill" : nil
+                    )
+                }
             }
             content()
         }
@@ -837,7 +950,11 @@ struct OnboardingWindow: View {
             Text(title)
                 .font(.callout)
             Spacer()
-            StatusPill(text: status.rawValue, color: status.isGranted ? .green : .orange)
+            StatusPill(
+                text: status.rawValue,
+                color: status.isGranted ? .green : .orange,
+                systemImage: status.isGranted ? "checkmark.circle.fill" : nil
+            )
             Button("请求授权", action: action)
                 .controlSize(.small)
                 .disabled(status.isGranted)
@@ -869,7 +986,7 @@ struct OnboardingWindow: View {
             }
             Spacer()
             if path != nil {
-                StatusPill(text: "已就绪", color: .green)
+                StatusPill(text: "已通过", color: .green, systemImage: "checkmark.circle.fill")
             } else if wizard.activeTaskKey == installArg {
                 runningBadge("安装中…")
             } else {

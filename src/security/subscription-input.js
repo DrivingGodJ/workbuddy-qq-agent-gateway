@@ -73,18 +73,27 @@ export function markNotifiedClaims(claims, inputContexts) {
 
 const IMAGE_ATTACHMENT_EXT_PATTERN = /\.(?:jpe?g|png|gif|webp|bmp|heic|heif|tiff?)$/i;
 
+export function isImageAttachmentFile(attachment) {
+  if (!attachment || attachment.type !== "file") return false;
+  return IMAGE_ATTACHMENT_EXT_PATTERN.test(String(attachment.name || attachment.localPath || attachment.file || ""));
+}
+
 export function isImageAttachment(attachment) {
-  if (!attachment || attachment.type !== "file" || !attachment.localPath || attachment.error) return false;
-  return IMAGE_ATTACHMENT_EXT_PATTERN.test(String(attachment.name || attachment.localPath));
+  return isImageAttachmentFile(attachment) && Boolean(attachment.localPath) && !attachment.error;
 }
 
 export function visionPathForImage(image) {
   return image?.gif?.previewSheetPath || image?.localPath || null;
 }
 
+export function hasLocalVisualImage(message) {
+  return (message?.images || []).some((image) => Boolean(image?.localPath && !image?.error))
+    || (message?.attachments || []).some(isImageAttachment);
+}
+
 export function uniqueImagePaths(messages) {
   return [...new Set((messages || []).flatMap((message) => [
     ...(message.images || []).map((image) => visionPathForImage(image)),
-    ...(message.attachments || []).filter(isImageAttachment).map((attachment) => attachment.localPath)
+    ...(message.attachments || []).filter(isImageAttachment).map((attachment) => visionPathForImage(attachment))
   ]).filter(Boolean))];
 }

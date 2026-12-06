@@ -1,9 +1,10 @@
 import { normalizeOneBotGroupMessage, normalizeOneBotPrivateMessage } from "./message-normalizer.js";
 import { extractUrls, PublicLinkReader } from "./link-reader.js";
 import { GifFrameExtractor } from "./gif-frames.js";
+import { readCapturedAttachment } from "./received-attachment.mjs";
 import { AGENT_QQ_ID } from "../security/policy.js";
 
-export const MESSAGE_READER_TOOLS = new Set(["read_forward_messages", "read_link", "read_gif_frames", "save_chat_media"]);
+export const MESSAGE_READER_TOOLS = new Set(["read_forward_messages", "read_link", "read_gif_frames", "save_chat_media", "read_attachment"]);
 
 const reply = (value, isError = false) => ({ isError, content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) }] });
 const MAX_GIF_CACHE_ENTRIES = 24;
@@ -27,8 +28,8 @@ function formatSaveMediaError(error) {
 
 /** Per-turn, read-only capability scope. Never another persistent chat history. */
 export class QqMessageReader {
-  constructor({ oneBot, linkReader = new PublicLinkReader(), gifExtractor = new GifFrameExtractor(), mediaDownloader = null } = {}) {
-    this.oneBot = oneBot; this.linkReader = linkReader; this.gifExtractor = gifExtractor; this.mediaDownloader = mediaDownloader;
+  constructor({ oneBot, linkReader = new PublicLinkReader(), gifExtractor = new GifFrameExtractor(), mediaDownloader = null, mediaRoot = null } = {}) {
+    this.oneBot = oneBot; this.linkReader = linkReader; this.gifExtractor = gifExtractor; this.mediaDownloader = mediaDownloader; this.mediaRoot = mediaRoot;
     this.messages = new Map(); this.directMessages = new Map(); this.forwardRefs = new Map(); this.urls = new Set();
     this.forwardCache = new Map(); this.linkCache = new Map(); this.gifCache = new Map(); this.savedMediaCache = new Map();
   }
@@ -56,7 +57,10 @@ export class QqMessageReader {
   }
   async callTool(name, args = {}, {
     shouldStop = () => false,
+    oneBot = this.oneBot,
     workspaceDir = null,
+    mediaRoot = this.mediaRoot,
+    python = null,
     canWriteWorkspace = () => false,
     isRecalled = () => false,
     targetType = "group",
@@ -240,6 +244,17 @@ export class QqMessageReader {
         } catch (error) {
           return reply(formatSaveMediaError(error), true);
         }
+      }
+      if (name === "read_attachment") {
+        const effectiveMediaRoot = mediaRoot ?? this.mediaRoot;
+        const result = await readCapturedAttachment(this.messages, args, {
+          oneBot: oneBot || this.oneBot,
+          workspaceDir,
+          ...(effectiveMediaRoot ? { mediaRoot: effectiveMediaRoot } : {}),
+          ...(python ? { python } : {})
+        });
+        if (shouldStop()) return reply("本轮已停止，读取结果未提交。", true);
+        return reply(result);
       }
       if (name !== "read_forward_messages") return reply("未知读取工具。", true);
       const messageId = String(args.message_id || "");

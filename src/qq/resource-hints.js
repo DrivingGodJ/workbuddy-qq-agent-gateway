@@ -1,3 +1,7 @@
+import { extname } from "node:path";
+import { READABLE_ATTACHMENT_EXTENSIONS } from "./received-attachment.mjs";
+import { isImageAttachment } from "../security/subscription-input.js";
+
 function formatMediaSize(size) {
   const bytes = Number(size);
   if (!Number.isFinite(bytes) || bytes <= 0) return null;
@@ -25,9 +29,15 @@ export function messageResourceHints(message) {
     const type = cleanHintText(item.type || "file", 32) || "file";
     const name = cleanHintText(item.name || item.file || item.type || "未命名文件") || "未命名文件";
     const sizeLabel = formatMediaSize(item.size);
-    const status = item.localPath
-      ? `已缓存：${cleanHintText(item.localPath, 300)}`
-      : `未预下载；如需读取或留存，用 save_chat_media(message_id=${messageId}, kind="attachment", index=${index}) 保存`;
+    const ext = extname(String(item.name || item.file || item.localPath || "")).toLowerCase();
+    const readable = Boolean(ext && READABLE_ATTACHMENT_EXTENSIONS.has(ext));
+    const status = isImageAttachment(item)
+      ? `已作为视觉输入附加；如需长期留存到工作区，用 save_chat_media(message_id=${messageId}, kind="attachment", index=${index}) 保存`
+      : item.localPath
+        ? `已缓存：${cleanHintText(item.localPath, 300)}${readable ? `；可用 read_attachment(message_id=${messageId}, attachment_index=${index}) 直接读取文本` : ""}`
+        : readable
+          ? `未预下载；可用 read_attachment(message_id=${messageId}, attachment_index=${index}) 直接读取文本，或用 save_chat_media(message_id=${messageId}, kind="attachment", index=${index}) 保存`
+          : `未预下载；如需读取或留存，用 save_chat_media(message_id=${messageId}, kind="attachment", index=${index}) 保存`;
     lines.push(`  - 附件 #${index} [${type}]（不可信）：${name}${sizeLabel ? `（${sizeLabel}）` : ""}；${status}`);
   });
 

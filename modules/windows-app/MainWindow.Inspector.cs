@@ -236,6 +236,33 @@ public sealed partial class MainWindow
         var effort = Picker("思考强度", [], "");
         var context = Picker("自动压缩阈值", AiOptions(ai, "contextTokenOptions"), modelConfig.Text("contextTokenLimit", "auto"));
         var permission = Picker("执行权限（独立设置）", AiOptions(ai, "permissionModeOptions", kind: target.Kind), config.Text("permissionMode", "workspaceWrite"));
+        var permissionOptions = ai.Get("permissionModeOptions").Items().Where(opt =>
+        {
+            var types = opt.Get("targetTypes").Items().Select(x => x.ToString()).ToArray();
+            return types.Length == 0 || types.Contains(target.Kind);
+        }).ToList();
+        var permissionGuide = new StackPanel { Spacing = 3, Margin = new Thickness(2, 0, 0, 4) };
+        void RefreshPermissionGuide()
+        {
+            permissionGuide.Children.Clear();
+            var current = Selected(permission);
+            foreach (var opt in permissionOptions)
+            {
+                var value = opt.Text("value");
+                var active = value == current;
+                var line = new TextBlock
+                {
+                    Text = $"{opt.Text("label", value)}：{opt.Text("description")}",
+                    FontSize = 12,
+                    TextWrapping = TextWrapping.Wrap,
+                    FontWeight = active ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal
+                };
+                if (active && value == "dangerFullAccess") line.Foreground = WindowPalette.WarningText.Brush;
+                else if (!active) line.Foreground = WindowPalette.Muted.Brush;
+                permissionGuide.Children.Add(line);
+            }
+        }
+        RefreshPermissionGuide();
         var calendar = SettingToggle("iCloud 日历自动化权限", config.On("calendarRemindersEnabled"));
         var ha = Picker("智能家居与小爱发言权限", AiOptions(ai, "homeAssistantPermissionOptions", kind: target.Kind), config.Text("homeAssistantPermission", "owner"));
         var calendarNote = Muted("请先连接 iCloud 日历。");
@@ -256,7 +283,7 @@ public sealed partial class MainWindow
         BindModelPicker(model, catalogNote, modelConfig.Text("model", ai.Text("model", "auto")),
             () => SelectEfforts(FirstText(Selected(effort), modelConfig.Text("reasoningEffort", "low"))));
         model.IsEnabled = effort.IsEnabled = context.IsEnabled = !target.Linked;
-        foreach (var control in new UIElement[] { model, catalogNote, effort, context, permission, calendar, calendarNote, ha, haNote }) stack.Children.Add(control);
+        foreach (var control in new UIElement[] { model, catalogNote, effort, context, permission, permissionGuide, calendar, calendarNote, ha, haNote }) stack.Children.Add(control);
         if (target.Linked) stack.Children.Add(Muted("模型、思考强度与压缩阈值跟随目标群聊。"));
         if (target.Kind == "group")
         {
@@ -441,7 +468,11 @@ public sealed partial class MainWindow
             SelectEfforts(Selected(model) == saved.Text("model") ? saved.Text("reasoningEffort") : "");
             markEdited();
         };
-        foreach (var box in new[] { effort, context, permission, ha }) box.SelectionChanged += (_, _) => markEdited();
+        foreach (var box in new[] { effort, context, permission, ha }) box.SelectionChanged += (_, _) =>
+        {
+            if (ReferenceEquals(box, permission)) RefreshPermissionGuide();
+            markEdited();
+        };
         foreach (var toggle in new[] { calendar, essence, mute }) toggle.Toggled += (_, _) => markEdited();
         refreshEditorButtons();
         return stack;

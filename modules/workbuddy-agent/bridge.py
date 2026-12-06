@@ -83,6 +83,8 @@ IMAGE_REDUCTION_ATTEMPTS = [
     (768, 50),
     (512, 42),
     (384, 35),
+    (256, 28),
+    (192, 24),
 ]
 # model/list 最多等账号探测多久（网关启动后立刻会拉一次目录）
 MODEL_PROBE_WAIT_S = 30.0
@@ -233,38 +235,203 @@ def _extract_tool_input(name: str, raw_input: Any) -> Dict[str, Any]:
     return raw_input if isinstance(raw_input, dict) else {}
 
 
-def _can_use_view_image(session: "Session", tool_input: Dict[str, Any]) -> bool:
-    """Allow ViewImage only against CodeBuddy prompt blobs or session-permitted roots."""
-    if not isinstance(tool_input, dict):
-        return False
-    path_keys = ("image_path", "file_path", "path", "imagePath")
-    present_keys = [key for key in path_keys if key in tool_input]
-    if not present_keys:
-        return False
+def _session_cwd_root(session: "Session") -> Optional[str]:
+    raw = str(getattr(session, "cwd", "") or "").strip()
+    if not raw:
+        return None
+    return os.path.realpath(os.path.abspath(os.path.expanduser(raw)))
 
-    allowed_roots = list(codebuddy_blob_roots())
-    if session.cwd:
-        allowed_roots.append(os.path.realpath(os.path.abspath(os.path.expanduser(session.cwd))))
+
+def _allowed_roots(session: "Session", *, include_blobs: bool = False) -> list[str]:
+    roots: list[str] = list(codebuddy_blob_roots()) if include_blobs else []
+    cwd_root = _session_cwd_root(session)
+    if cwd_root and cwd_root not in roots:
+        roots.append(cwd_root)
     if session.permission_mode == "bypassPermissions":
         for root in full_access_roots():
-            if root not in allowed_roots:
-                allowed_roots.append(root)
+            if root not in roots:
+                roots.append(root)
+    return roots
 
+
+def _resolve_tool_path(session: "Session", raw_path: Any) -> Optional[str]:
+    if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
+        return None
+    expanded = os.path.expanduser(raw_path.strip())
+    if not os.path.isabs(expanded):
+        cwd_root = _session_cwd_root(session)
+        if not cwd_root:
+            return None
+        candidate = os.path.join(cwd_root, expanded)
+    else:
+        candidate = expanded
+    return os.path.realpath(os.path.abspath(candidate))
+
+
+def _validate_tool_paths(
+    session: "Session",
+    tool_input: Dict[str, Any],
+    path_keys: tuple[str, ...],
+    *,
+    require_path: bool = True,
+    include_blobs: bool = False,
+    reject_dir: bool = False,
+) -> bool:
+    if not isinstance(tool_input, dict):
+        return False
+    present_keys = [key for key in path_keys if key in tool_input and tool_input[key] is not None]
+    allowed_roots = _allowed_roots(session, include_blobs=include_blobs)
+    if not present_keys:
+        return (not require_path) and bool(allowed_roots)
     for key in present_keys:
-        raw_path = tool_input.get(key)
-        if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
+        resolved = _resolve_tool_path(session, tool_input.get(key))
+        if not resolved:
             return False
-        expanded = os.path.expanduser(raw_path.strip())
-        if not os.path.isabs(expanded):
-            if not session.cwd:
-                return False
-            candidate = os.path.join(session.cwd, expanded)
-        else:
-            candidate = expanded
-        resolved = os.path.realpath(os.path.abspath(candidate))
-        if os.path.isdir(resolved):
+        if reject_dir and os.path.isdir(resolved):
             return False
         if not any(_is_path_within(resolved, root) for root in allowed_roots):
+            return False
+    return True
+
+
+def _can_use_view_image(session: "Session", tool_input: Dict[str, Any]) -> bool:
+    """Allow ViewImage only against CodeBuddy prompt blobs or session-permitted roots."""
+    return _validate_tool_paths(
+        session,
+        tool_input,
+        ("image_path", "file_path", "path", "imagePath"),
+        require_path=True,
+        include_blobs=True,
+        reject_dir=True,
+    )
+
+
+def _can_use_read(session: "Session", tool_input: Dict[str, Any]) -> bool:
+    return _validate_tool_paths(
+        session,
+        tool_input,
+        ("file_path", "path"),
+        require_path=True,
+        include_blobs=True,
+        reject_dir=False,
+    )
+
+
+def _can_use_search_tool(session: "Session", requested: str, tool_input: Dict[str, Any]) -> bool:
+    if not _validate_tool_paths(
+        session,
+        tool_input,
+        ("path", "file_path"),
+        require_path=False,
+        include_blobs=False,
+        reject_dir=False,
+    ):
+        return False
+    if requested == "Glob" and session.permission_mode != "bypassPermissions":
+        pattern = tool_input.get("pattern")
+        if pattern is not None:
+            if not isinstance(pattern, str) or "\x00" in pattern:
+                return False
+            stripped = pattern.strip()
+            if stripped:
+                if re.search(r"(?:^|[\\/])\.\.(?:$|[\\/])", stripped):
+                    return False
+                if stripped.startswith(("~", "/", "\\")) or re.match(r"^[A-Za-z]:", stripped):
+                    resolved = _resolve_tool_path(session, stripped)
+                    allowed_roots = _allowed_roots(session, include_blobs=False)
+                    if not resolved or not any(_is_path_within(resolved, root) for root in allowed_roots):
+                        return False
+    return True
+
+
+def _can_use_write_tool(session: "Session", requested: str, tool_input: Dict[str, Any]) -> bool:
+    if session.permission_mode not in ("acceptEdits", "bypassPermissions"):
+        return False
+    if not isinstance(tool_input, dict):
+        return False
+    if requested == "MultiEdit" and isinstance(tool_input.get("edits"), list):
+        has_top_path = any(key in tool_input and tool_input[key] is not None for key in ("file_path", "path"))
+        if has_top_path and not _validate_tool_paths(
+            session, tool_input, ("file_path", "path"), require_path=True, include_blobs=False, reject_dir=True
+        ):
+            return False
+        edits = tool_input.get("edits") or []
+        edit_with_paths = [item for item in edits if isinstance(item, dict) and any(k in item and item[k] is not None for k in ("file_path", "path"))]
+        if not has_top_path and not edit_with_paths:
+            return False
+        for item in edit_with_paths:
+            if not _validate_tool_paths(
+                session, item, ("file_path", "path"), require_path=True, include_blobs=False, reject_dir=True
+            ):
+                return False
+        return True
+    return _validate_tool_paths(
+        session,
+        tool_input,
+        ("file_path", "path"),
+        require_path=True,
+        include_blobs=False,
+        reject_dir=True,
+    )
+
+
+_BASH_DANGEROUS_PATTERNS = [
+    re.compile(r"\bsudo\b"),
+    re.compile(r"(?:^|[;|&(\n])\s*su(?:\s|$)"),
+    re.compile(r"\b(?:shutdown|reboot|halt|poweroff|mkfs(?:\.[a-z0-9]+)?|diskutil|pkexec|doas|runas)\b"),
+    re.compile(r"\bdd\s+if="),
+    re.compile(r"\brm\s+[^\n;|&]*-(?:[a-zA-Z]*[rR][a-zA-Z]*f|[a-zA-Z]*f[a-zA-Z]*[rR])[a-zA-Z]*\s+/(?:\s|$|\*)"),
+    re.compile(r"(?:^|[;|&(\n])\s*format\s+", re.IGNORECASE),
+    re.compile(r"\bsecurity\s+find-(?:generic|internet)-password\b"),
+    re.compile(r"\bsecurity\s+(?:dump-keychain|unlock-keychain)\b"),
+    re.compile(r"\bprintenv\b"),
+    re.compile(r"(?:^|[;|&(\n])\s*(?:/usr/bin/)?env(?:\s*(?:$|[;|&)\n>])|\s+-[0iuS]+)"),
+    re.compile(r"~/\.(?:ssh|aws|gnupg)\b"),
+    re.compile(r"/etc/(?:shadow|passwd)\b"),
+    re.compile(r"\breg\s+query.*password", re.IGNORECASE),
+    re.compile(r"\bcmdkey\b", re.IGNORECASE),
+]
+_SYSTEM_BIN_PREFIXES = ("/bin/", "/usr/bin/", "/usr/local/bin/", "/opt/homebrew/bin/")
+_PATH_TOKEN_RE = re.compile(
+    r"""(^|[\s"'`=<>|;&(,])((?:~(?:[\\/][^\s"'`;|&<>()]*)?)|(?:[A-Za-z]:[\\/][^\s"'`;|&<>()]*)|(?:\\\\[^\s"'`;|&<>()]+)|(?:/[^\s"'`;|&<>()]*))"""
+)
+
+
+def _is_safe_workspace_bash(session: "Session", command: Any) -> bool:
+    """Allow workspace-scoped Bash commands while blocking escapes, system damage, and secret probing."""
+    cwd_root = _session_cwd_root(session)
+    if not cwd_root or not isinstance(command, str):
+        return False
+    cmd = command.strip()
+    if not cmd or len(cmd) > 8192 or "\x00" in command:
+        return False
+    for pattern in _BASH_DANGEROUS_PATTERNS:
+        if pattern.search(cmd):
+            return False
+    if re.search(r'(?:^|[\s"\'`=<>(;|&\\/])\.\.(?:$|[\s"\'`;|&<>\\/])', cmd):
+        return False
+    if re.search(r"(?:^|[;|&(\n\s])cd\s+(?:~(?:\s|$|[;|&])|-|\.\.)", cmd):
+        return False
+    if "file://" in cmd.lower():
+        return False
+
+    for match in _PATH_TOKEN_RE.finditer(cmd):
+        prefix = match.group(1)
+        token = match.group(2)
+        if token == "/dev/null":
+            continue
+        if token.startswith(_SYSTEM_BIN_PREFIXES):
+            before = cmd[: match.start()].rstrip()
+            is_cmd_pos = (
+                prefix in ("", ";", "|", "&", "(", "\n")
+                or before == ""
+                or before.endswith((";", "|", "&", "(", "$(", "`"))
+            )
+            if is_cmd_pos and prefix not in ("<", ">", "="):
+                continue
+        expanded = os.path.expanduser(token)
+        resolved = os.path.realpath(os.path.abspath(expanded))
+        if not _is_path_within(resolved, cwd_root):
             return False
     return True
 
@@ -880,15 +1047,39 @@ class Bridge:
         )
 
         async def can_use_tool(name: str, _input: Dict[str, Any], _options: Any):
-            # This approves only our local MCP route. The Node gateway still
-            # validates the active turn, OWNER/poke scope and exact sticker ID.
+            # This approves only our local MCP route and sandboxed built-in tools.
+            # The Node gateway still validates the active turn, OWNER/poke scope and exact sticker ID.
             requested = _input.get("toolName") if name == "DeferExecuteTool" else name
+            tool_input = _extract_tool_input(name, _input)
             if isinstance(requested, str) and requested.startswith("mcp__qq_gateway__"):
                 return PermissionResultAllow()
             if requested == "ViewImage":
-                if _can_use_view_image(session, _extract_tool_input(name, _input)):
+                if _can_use_view_image(session, tool_input):
                     return PermissionResultAllow()
                 return PermissionResultDeny(message="ViewImage path outside allowed roots")
+            if requested == "Read":
+                if _can_use_read(session, tool_input):
+                    return PermissionResultAllow()
+                return PermissionResultDeny(message="Read path outside allowed roots")
+            if requested in ("Glob", "Grep", "LS"):
+                if _can_use_search_tool(session, requested, tool_input):
+                    return PermissionResultAllow()
+                return PermissionResultDeny(message=f"{requested} path outside allowed roots")
+            if requested in ("Edit", "Write", "MultiEdit"):
+                if session.permission_mode not in ("acceptEdits", "bypassPermissions"):
+                    return PermissionResultDeny(message=f"{requested} denied in {session.permission_mode} mode")
+                if _can_use_write_tool(session, requested, tool_input):
+                    return PermissionResultAllow()
+                return PermissionResultDeny(message=f"{requested} path outside allowed roots")
+            if requested == "Bash":
+                if session.permission_mode == "bypassPermissions":
+                    return PermissionResultAllow()
+                if session.permission_mode == "acceptEdits":
+                    command = tool_input.get("command") or tool_input.get("cmd") or ""
+                    if _is_safe_workspace_bash(session, command):
+                        return PermissionResultAllow()
+                    return PermissionResultDeny(message="Bash command outside workspace sandbox")
+                return PermissionResultDeny(message=f"Bash denied in {session.permission_mode} mode")
             return PermissionResultDeny(message="No permission handler provided")
 
         async def post_compact_hook(input_data: Dict[str, Any], _tool_use_id: Optional[str], _context: Dict[str, Any]):

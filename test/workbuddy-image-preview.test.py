@@ -206,12 +206,172 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
                 res = await bypass_cb('ViewImage', {'image_path': str(extra_img)}, {})
                 self.assertIsInstance(res, codebuddy_agent_sdk.PermissionResultAllow)
 
-                # MCP gateway tools stay allowed; arbitrary built-in tools stay denied
+                # MCP gateway tools stay allowed; unknown tools stay denied
                 res = await accept_edits_cb('mcp__qq_gateway__send_message', {'text': 'hi'}, {})
                 self.assertIsInstance(res, codebuddy_agent_sdk.PermissionResultAllow)
-                res = await accept_edits_cb('Bash', {'command': 'id'}, {})
+                res = await accept_edits_cb('UnknownTool', {}, {})
                 self.assertIsInstance(res, codebuddy_agent_sdk.PermissionResultDeny)
                 self.assertEqual(res.message, 'No permission handler provided')
+
+    async def test_workspace_write_and_read_only_tool_permissions(self):
+        import codebuddy_agent_sdk
+
+        self.assertIn((256, 28), BRIDGE.IMAGE_REDUCTION_ATTEMPTS)
+        self.assertIn((192, 24), BRIDGE.IMAGE_REDUCTION_ATTEMPTS)
+
+        with tempfile.TemporaryDirectory() as cwd_dir, \
+                tempfile.TemporaryDirectory() as outside_dir, \
+                tempfile.TemporaryDirectory() as extra_root, \
+                tempfile.TemporaryDirectory() as blob_cfg:
+            cwd_real = pathlib.Path(cwd_dir).resolve()
+            cwd_file = cwd_real / 'notes.txt'
+            cwd_file.write_text('hello', encoding='utf-8')
+            outside_file = pathlib.Path(outside_dir).resolve() / 'secret.txt'
+            outside_file.write_text('secret', encoding='utf-8')
+            escaped_link = cwd_real / 'escape.txt'
+            escaped_link.symlink_to(outside_file)
+            extra_file = pathlib.Path(extra_root).resolve() / 'nas.txt'
+            extra_file.write_text('nas', encoding='utf-8')
+            blob_dir = pathlib.Path(blob_cfg).resolve() / 'blobs'
+            blob_dir.mkdir(parents=True)
+            blob_file = blob_dir / 'prompt.png'
+            blob_file.write_bytes(b'png')
+
+            bridge = BRIDGE.Bridge()
+
+            class Client:
+                connect = AsyncMock()
+
+            async def make_cb(permission_mode):
+                session = BRIDGE.Session(f'offline-tools-{permission_mode}', cwd_dir)
+                session.permission_mode = permission_mode
+                with patch.object(codebuddy_agent_sdk, 'CodeBuddySDKClient', return_value=Client()) as factory:
+                    await bridge._make_client(session)
+                return factory.call_args.kwargs['options'].can_use_tool
+
+            dont_ask_cb = await make_cb('dontAsk')
+            accept_edits_cb = await make_cb('acceptEdits')
+            bypass_cb = await make_cb('bypassPermissions')
+
+            with patch.dict(BRIDGE.os.environ, {'CODEBUDDY_CONFIG_DIR': blob_cfg}), \
+                    patch.object(BRIDGE, 'full_access_roots', return_value=[str(pathlib.Path(extra_root).resolve())]):
+                # Read/Glob/Grep/LS in dontAsk & acceptEdits
+                for cb in (dont_ask_cb, accept_edits_cb):
+                    self.assertIsInstance(await cb('Read', {'file_path': str(cwd_file)}, {}), codebuddy_agent_sdk.PermissionResultAllow)
+                    self.assertIsInstance(await cb('Read', {'file_path': 'notes.txt'}, {}), codebuddy_agent_sdk.PermissionResultAllow)
+                    self.assertIsInstance(await cb('Read', {'file_path': str(blob_file)}, {}), codebuddy_agent_sdk.PermissionResultAllow)
+                    self.assertIsInstance(await cb('Read', {'file_path': str(outside_file)}, {}), codebuddy_agent_sdk.PermissionResultDeny)
+                    self.assertIsInstance(await cb('Read', {'file_path': str(escaped_link)}, {}), codebuddy_agent_sdk.PermissionResultDeny)
+                    self.assertIsInstance(await cb('Glob', {'pattern': '*.txt'}, {}), codebuddy_agent_sdk.PermissionResultAllow)
+                    self.assertIsInstance(await cb('Glob', {'pattern': '../secret.txt'}, {}), codebuddy_agent_sdk.PermissionResultDeny)
+                    self.assertIsInstance(await cb('Grep', {'pattern': 'hello', 'path': str(cwd_real)}, {}), codebuddy_agent_sdk.PermissionResultAllow)
+                    self.assertIsInstance(await cb('Grep', {'pattern': 'secret', 'path': str(outside_dir)}, {}), codebuddy_agent_sdk.PermissionResultDeny)
+                    self.assertIsInstance(await cb('LS', {}, {}), codebuddy_agent_sdk.PermissionResultAllow)
+                    self.assertIsInstance(await cb('LS', {'path': str(outside_dir)}, {}), codebuddy_agent_sdk.PermissionResultDeny)
+
+                # dontAsk (readOnly) completely denies Edit/Write/MultiEdit/Bash
+                for tool_name, tool_input in [
+                    ('Edit', {'file_path': str(cwd_file)}),
+                    ('Write', {'file_path': str(cwd_real / 'new.txt')}),
+                    ('MultiEdit', {'file_path': str(cwd_file), 'edits': []}),
+                    ('Bash', {'command': 'ls'}),
+                ]:
+                    self.assertIsInstance(await dont_ask_cb(tool_name, tool_input, {}), codebuddy_agent_sdk.PermissionResultDeny)
+
+                # acceptEdits (workspaceWrite) allows Edit/Write/MultiEdit strictly inside cwd
+                self.assertIsInstance(await accept_edits_cb('Edit', {'file_path': str(cwd_file)}, {}), codebuddy_agent_sdk.PermissionResultAllow)
+                self.assertIsInstance(await accept_edits_cb('Write', {'file_path': 'created.txt'}, {}), codebuddy_agent_sdk.PermissionResultAllow)
+                self.assertIsInstance(await accept_edits_cb('MultiEdit', {'file_path': str(cwd_file), 'edits': []}, {}), codebuddy_agent_sdk.PermissionResultAllow)
+                self.assertIsInstance(await accept_edits_cb('Edit', {'file_path': str(outside_file)}, {}), codebuddy_agent_sdk.PermissionResultDeny)
+                self.assertIsInstance(await accept_edits_cb('Write', {'file_path': str(escaped_link)}, {}), codebuddy_agent_sdk.PermissionResultDeny)
+                self.assertIsInstance(await accept_edits_cb('Write', {'file_path': str(extra_file)}, {}), codebuddy_agent_sdk.PermissionResultDeny)
+
+                # acceptEdits (workspaceWrite) Bash allowlist/denylist
+                for safe_cmd in [
+                    'id',
+                    'ls -la',
+                    'python3 script.py > out.txt 2>/dev/null',
+                    f'cat "{cwd_file}"',
+                ]:
+                    self.assertIsInstance(
+                        await accept_edits_cb('Bash', {'command': safe_cmd}, {}),
+                        codebuddy_agent_sdk.PermissionResultAllow,
+                        f'expected safe workspace bash to be allowed: {safe_cmd}',
+                    )
+
+                for bad_cmd in [
+                    '',
+                    '   ',
+                    'sudo ls',
+                    'su root',
+                    'shutdown -h now',
+                    'reboot',
+                    'mkfs.ext4 /dev/sda1',
+                    'dd if=/dev/zero of=disk.img',
+                    'rm -rf /',
+                    'format C:',
+                    'diskutil list',
+                    'security find-generic-password -s qq',
+                    'printenv',
+                    'env',
+                    'env | grep SECRET',
+                    'cat ~/.ssh/id_rsa',
+                    'ls ~/.aws',
+                    'ls ~/.gnupg',
+                    'cat /etc/shadow',
+                    'cat /etc/passwd',
+                    'reg query HKLM\\Software /v Password',
+                    'cmdkey /list',
+                    'cat ~/secret.txt',
+                    'ls /Users/other',
+                    'ls /Volumes/NAS',
+                    'type C:\\Windows\\win.ini',
+                    'dir \\\\fileserver\\share',
+                    'cd /',
+                    'cd ..',
+                    'cat ../secret.txt',
+                ]:
+                    self.assertIsInstance(
+                        await accept_edits_cb('Bash', {'command': bad_cmd}, {}),
+                        codebuddy_agent_sdk.PermissionResultDeny,
+                        f'expected unsafe bash to be denied: {bad_cmd}',
+                    )
+
+                # bypassPermissions allows full_access_roots and Bash
+                self.assertIsInstance(await bypass_cb('Edit', {'file_path': str(extra_file)}, {}), codebuddy_agent_sdk.PermissionResultAllow)
+                self.assertIsInstance(await bypass_cb('Bash', {'command': 'printenv'}, {}), codebuddy_agent_sdk.PermissionResultAllow)
+
+    def test_windows_image_jpeg_prompt_image_and_max_pixels(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest('Pillow not installed in current Python environment')
+        win_spec = importlib.util.spec_from_file_location('windows_image_test', ROOT / 'scripts/windows-image.py')
+        win_img = importlib.util.module_from_spec(win_spec)
+        win_spec.loader.exec_module(win_img)
+        self.assertEqual(Image.MAX_IMAGE_PIXELS, 200_000_000)
+
+        with tempfile.TemporaryDirectory() as directory:
+            small_jpg = pathlib.Path(directory, 'small.jpg')
+            Image.new('RGB', (64, 48), (12, 34, 56)).save(small_jpg, format='JPEG')
+            result = win_img.prompt_image(str(small_jpg), 64 * 1024, BRIDGE.IMAGE_REDUCTION_ATTEMPTS, time.monotonic() + 10)
+            self.assertIsNotNone(result)
+            data, mime, optimized = result
+            self.assertEqual(mime, 'image/jpeg')
+            self.assertFalse(optimized)
+            self.assertTrue(data.startswith(b'\xff\xd8'))
+
+            large_jpg = pathlib.Path(directory, 'large.jpg')
+            Image.new('RGB', (2000, 1500), (90, 120, 150)).save(large_jpg, format='JPEG', quality=95)
+            resized = win_img.prompt_image(str(large_jpg), 32 * 1024, BRIDGE.IMAGE_REDUCTION_ATTEMPTS, time.monotonic() + 10)
+            self.assertIsNotNone(resized)
+            data2, mime2, optimized2 = resized
+            self.assertEqual(mime2, 'image/jpeg')
+            self.assertTrue(optimized2)
+            self.assertLessEqual(len(data2), 32 * 1024)
+
+            with patch.object(win_img.Image, 'open', side_effect=Image.DecompressionBombError('too big')):
+                self.assertIsNone(win_img.prompt_image(str(small_jpg), 64 * 1024, BRIDGE.IMAGE_REDUCTION_ATTEMPTS, time.monotonic() + 10))
 
     async def test_model_catalog_auto_refresh_and_force_reprobe(self):
         import codebuddy_agent_sdk

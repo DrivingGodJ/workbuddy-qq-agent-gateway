@@ -1,6 +1,6 @@
 import { messageResourceHints } from "../qq/resource-hints.js";
 import { formatGifChatAnnotation } from "../qq/gif-frames.js";
-import { visionPathForImage } from "./subscription-input.js";
+import { isImageAttachment, isImageAttachmentFile, visionPathForImage } from "./subscription-input.js";
 import { replyReference, isPokeEvent } from "./reply-reference.js";
 
 /** Same pending facts, compact envelope. No independent history or permission inference. */
@@ -44,6 +44,23 @@ export function compactMessageContext(messages, activeMessages = messages, image
         : image.qqFaceId
           ? `${label} QQ大表情(#${clean(image.qqFaceId)}) ${state}（${imageIndexTag}）${suffix}`
           : `${label} ${state}（${imageIndexTag}）${suffix}`);
+    }
+    const downloadable = (message.attachments || []).filter((item) => item && !["forward", "json"].includes(item.type));
+    for (const [attIdx, attachment] of downloadable.entries()) {
+      if (!isImageAttachmentFile(attachment)) continue;
+      const visionPath = isImageAttachment(attachment) ? visionPathForImage(attachment) : null;
+      const attachedIndex = imagePaths == null ? null
+        : visionPath && !attachment.error ? imagePaths.indexOf(visionPath) : -1;
+      const number = attachedIndex == null ? ++imageNumber : attachedIndex + 1;
+      const label = number > 0 ? `图${number}` : "图片";
+      const state = attachedIndex == null
+        ? attachment.localPath ? "视觉输入" : `下载失败:${clean(attachment.error) || "未知"}`
+        : attachedIndex >= 0 ? "视觉输入" : !attachment.localPath || attachment.error
+          ? `下载失败:${clean(attachment.error) || "未知"}` : "本轮未附加，不能据此看图";
+      const gifSuffix = (attachedIndex == null || attachedIndex >= 0) && attachment.gif?.animated
+        ? (attachment.gif.previewSheetPath ? "；GIF分镜已附加" : "；GIF仅附首帧")
+        : "";
+      lines.push(`${label} ${state}（附件 #${attIdx + 1}：${clean(attachment.name || attachment.file || "图片")}）${gifSuffix}`);
     }
   }
   return lines;

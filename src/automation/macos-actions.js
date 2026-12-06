@@ -186,6 +186,29 @@ export class MacActionClient {
       reminders: Array.isArray(parsed.reminders) ? parsed.reminders.slice(0, limit) : []
     };
   }
+
+  async deleteItem({ type, id } = {}) {
+    if (type !== "calendar" && type !== "reminder") {
+      throw new Error("删除类型须为 calendar 或 reminder");
+    }
+    const itemId = String(id || "").trim();
+    if (!itemId) {
+      throw new Error("缺少要删除的日历或待办 ID");
+    }
+    if (!this.useEventKit) {
+      throw new Error("需要启用 EventKit 才可删除日历或待办");
+    }
+    const parsed = await this.runEventKit({
+      op: type === "calendar" ? "delete_calendar" : "delete_reminder",
+      id: itemId
+    });
+    return {
+      deleted: Boolean(parsed.deleted ?? true),
+      id: parsed.id || itemId,
+      title: parsed.title || "",
+      targetList: parsed.targetList || (type === "calendar" ? "日历" : "待办")
+    };
+  }
 }
 
 function reminderArguments(scriptPath, payload) {

@@ -427,7 +427,7 @@ export class PrivateWorker {
       const useMcpRead = this.agent.supportsQqMcp === true;
       const legacyAutoMode = autoSubscriptionTurn && !useMcpRead;
       const turnOptions = agentOptions;
-      const security = constrainConversationSecurity(privateSandbox(userId, work.trigger), agentOptions);
+      const security = constrainConversationSecurity(privateSandbox(userId, work.trigger, { workspaceDir: thread.cwd }), agentOptions);
       const threadCwd = thread.cwd || security.cwd;
       if (thread.cwd) {
       await mkdir(thread.cwd, { recursive: true });
@@ -614,6 +614,7 @@ export class PrivateWorker {
       }
       let reply = "";
       let displayReply = "";
+      let files = [];
       let images = [];
       let faces = [];
       let stickers = [];
@@ -633,12 +634,21 @@ export class PrivateWorker {
         displayReply = reply;
       } else {
         const parsed = parseQqDeliveryDirectives(resultText, {
-          allowFiles: false,
+          allowFiles: Boolean(security.allowQqFiles),
           allowImages: Boolean(security.allowQqFiles),
           allowFaces: true,
           allowStickers: Boolean(this.stickerManager)
         });
         const restrictionNotices = [];
+        try {
+          files = parsed.files.length
+            ? await this.fileManager.resolveRequests(parsed.files, { allowedRoots: security.allowedFileRoots })
+            : [];
+        } catch (error) {
+          if (error?.code !== "QQ_FILE_OUTSIDE_ALLOWED_ROOT") throw error;
+          files = [];
+          restrictionNotices.push("这个文件不在当前私聊工作区内，不能发送；请让 OWNER 亲自触发或先放入当前会话工作区。");
+        }
         try {
           images = parsed.images.length
             ? await this.fileManager.resolveImageRequests(parsed.images, { allowedRoots: security.allowedFileRoots })
@@ -657,11 +667,11 @@ export class PrivateWorker {
         faces = parsed.faces;
         stickers = this.stickerManager ? this.stickerManager.resolveRequests(parsed.stickers) : [];
         reply = sanitizeGroupReply([parsed.text, ...restrictionNotices, ...qzoneNotices].filter(Boolean).join("\n\n"));
-        displayReply = reply || deliverySummary({ images, faces, stickers });
+        displayReply = reply || deliverySummary({ files, images, faces, stickers });
       }
 
       this.store.assertReplyEnabled(userId);
-      if (!reply && images.length === 0 && faces.length === 0 && stickers.length === 0) {
+      if (!reply && files.length === 0 && images.length === 0 && faces.length === 0 && stickers.length === 0) {
         const removedSourceMessages = this.subscriptionStore ? await this.subscriptionStore.completeClaims(contexts) : [];
         claimsCompleted = true;
         const processed = await this.store.completeAgentWork(userId, {
@@ -681,6 +691,7 @@ export class PrivateWorker {
         displayReply,
         turnId: result.turnId,
         trigger: work.trigger,
+        files,
         images,
         faces,
         stickers,
@@ -694,6 +705,7 @@ export class PrivateWorker {
       this.setLive(userId, { status: "completed", threadId, turnId: result.turnId, trigger: work.trigger.reason, text: displayReply, updatedAt: new Date().toISOString(), error: null });
       this.onEvent({
         type: "private-turn-completed", userId, threadId, turnId: result.turnId, reply: displayReply,
+        files: files.map((file) => ({ name: file.name, size: file.size })),
         images: images.map((image) => ({ name: image.name, size: image.size, mimeType: image.mimeType })),
         faces: faces.map((face) => ({ id: face.id, name: face.name })),
         stickers: stickers.map((sticker) => ({ id: sticker.id, usage: sticker.usage })),
@@ -752,6 +764,29 @@ export class PrivateWorker {
         const sent = await this.stickerManager.sendSticker("private", userId, delivery.stickers[index]);
         if (!sent?.ok) throw new Error(`Private QQ native sticker delivery failed with HTTP ${sent?.status || "unknown"}`);
         delivery = await this.store.markDeliveryStickerSent(userId, index);
+      }
+      for (let index = 0; index < (delivery.files || []).length; index += 1) {
+        this.store.assertReplyEnabled(userId);
+        if (delivery.files[index].delivered) continue;
+        this.setLive(userId, {
+          status: "uploading",
+          text: `QQ 正在发送文件（${index + 1}/${delivery.files.length}）：${delivery.files[index].name}`,
+          trigger: delivery.trigger || "retry",
+          updatedAt: new Date().toISOString(),
+          error: null
+        });
+        this.onEvent({
+          type: "file-upload-started",
+          targetType: "private",
+          userId,
+          name: delivery.files[index].name,
+          index,
+          total: delivery.files.length,
+          at: new Date().toISOString()
+        });
+        const uploaded = await this.fileManager.upload(userId, delivery.files[index], { targetType: "private" });
+        if (!uploaded?.ok) throw new Error(`Private QQ file delivery failed with HTTP ${uploaded?.status || "unknown"}`);
+        delivery = await this.store.markDeliveryFileSent(userId, index);
       }
       const removedSourceMessages = this.subscriptionStore
         ? await this.subscriptionStore.completeClaims(delivery.subscriptionConsumptions || [])
@@ -882,8 +917,9 @@ export class PrivateWorker {
   }
 }
 
-function deliverySummary({ images = [], faces = [], stickers = [] } = {}) {
+function deliverySummary({ files = [], images = [], faces = [], stickers = [] } = {}) {
   const parts = [];
+  if (files.length) parts.push(`已发送文件：${files.map((file) => file.name).join("、")}`);
   if (images.length) parts.push(`已发送图片：${images.map((image) => image.name).join("、")}`);
   if (faces.length) parts.push(`已发送表情：${faces.map((face) => face.name || face.id).join("、")}`);
   if (stickers.length) parts.push(`已发送 QQ 表情包：${stickers.map((sticker) => sticker.usage || sticker.id).join("、")}`);
