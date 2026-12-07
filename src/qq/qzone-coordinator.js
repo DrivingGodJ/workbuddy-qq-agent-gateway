@@ -10,10 +10,33 @@ const FEED_PAGE_SIZE = 50;
 const FEED_DECISION_BATCH_SIZE = 20;
 const OWNER_POST_REQUEST_PATTERN = /(?:发|发布|写|更新|晒|分享).{0,10}(?:空间|动态|说说)|(?:空间|动态|说说).{0,10}(?:发|发布|写|更新|晒|分享)/u;
 const OWNER_POST_EDITORIAL_PATTERN = /(?:^|[\s，,。；;！？!?])(?:帮我|替我|给我)?(?:去|在|到|往)(?:QQ)?(?:空间|动态|说说)(?:里|上|中)[^，,。；;！？!?\n]{0,12}(?:锐评|点评|吐槽|调侃|夸夸|夸|评价)/u;
-const OWNER_FEED_REQUEST_PATTERN = /(?:看|查|刷|翻阅|浏览|点赞|评论|总结).{0,8}(?:好友动态|空间动态|动态|说说)|(?:好友动态|空间动态|动态|说说).{0,8}(?:看|查|刷|翻阅|浏览|点赞|评论|总结)/u;
+const OWNER_FEED_REQUEST_PATTERN = /(?:看|查|刷|翻阅|浏览|点赞|评论|回复|总结).{0,8}(?:好友动态|空间动态|动态|说说)|(?:好友动态|空间动态|动态|说说).{0,8}(?:看|查|刷|翻阅|浏览|点赞|评论|回复|总结)|(?:回复|点赞|评论|楼中楼|那条评论|这条评论|那一楼|这一楼|那楼|这楼)/u;
 const OWNER_POST_NEGATION_PATTERN = /(?:不要|别|不用|无需|暂不|先不|禁止|暂停).{0,10}(?:发|发布|写|更新|晒|分享).{0,10}(?:空间|动态|说说)/u;
 const OWNER_POST_EDITORIAL_NEGATION_PATTERN = /(?:不要|别|不用|无需|暂不|先不|禁止|暂停|不准)[^。！？!?\n]{0,20}(?:QQ)?(?:空间|动态|说说)|(?:QQ)?(?:空间|动态|说说)(?:里|上|中)?[^。！？!?\n]{0,8}(?:不要|别|先别|不准)[^。！？!?\n]{0,10}(?:锐评|点评|吐槽|调侃|夸夸|夸|评价)/u;
-const OWNER_FEED_NEGATION_PATTERN = /(?:不要|别|不用|无需|暂不|先不|禁止|暂停).{0,10}(?:看|查|刷|翻阅|浏览|点赞|评论|总结).{0,8}(?:好友动态|空间动态|动态|说说)/u;
+const OWNER_FEED_NEGATION_PATTERN = /(?:不要|别|不用|无需|暂不|先不|禁止|暂停).{0,10}(?:(?:看|查|刷|翻阅|浏览|点赞|评论|回复|总结).{0,8}(?:好友动态|空间动态|动态|说说|楼中楼|那条评论|这条评论|那一楼|这一楼|那楼|这楼)|(?:好友动态|空间动态)|(?:点赞|评论|楼中楼|那条评论|这条评论|那一楼|这一楼|那楼|这楼))/u;
+const DIRECT_OWNER_TRIGGER_REASONS = new Set(["mention", "poke", "followup", "control", "retry"]);
+
+function filterDirectOwnerMessages(messages = []) {
+  return (messages || []).filter((m) =>
+    m && !m.fromSubscriptionSource
+    && Boolean(OWNER_QQ_ID) && String(m.senderId) === OWNER_QQ_ID
+    && (m.currentOwnerMessage === true || m.trust === "OWNER")
+  );
+}
+
+export function hasOwnerFeedNegation(messages = []) {
+  const directOwnerMessages = filterDirectOwnerMessages(messages);
+  const latestDirectOwnerMessage = directOwnerMessages.reduce((latest, msg) => {
+    if (!latest) return msg;
+    const latestSeq = Number(latest.sequence);
+    const msgSeq = Number(msg.sequence);
+    if (Number.isFinite(msgSeq) && Number.isFinite(latestSeq)) {
+      return msgSeq >= latestSeq ? msg : latest;
+    }
+    return msg;
+  }, null);
+  return Boolean(latestDirectOwnerMessage && OWNER_FEED_NEGATION_PATTERN.test(String(latestDirectOwnerMessage.text || "")));
+}
 
 function isOwnerPostRequest(text) {
   const value = String(text || "").replaceAll(getAgentName(), "");
@@ -117,31 +140,47 @@ export class QzoneCoordinator {
 
   isOwnerPostTurn(messages = [], trigger, targetType, targetId) {
     const target = this.managedTarget(targetType, targetId);
+    const ownerTriggerAllowed = trigger?.trust === "OWNER"
+      && (!trigger?.reason || trigger.reason === "mention" || trigger.reason === "followup");
     return Boolean(target && target.replyEnabled !== false && messages.some((message) =>
-      String(message.senderId) === OWNER_QQ_ID && isOwnerPostRequest(message.text)
-        && (message.currentOwnerMessage === true && message.trust === "OWNER"
-          || trigger?.trust === "OWNER" && String(message.messageId) === String(trigger.messageId))));
+      message && !message.fromSubscriptionSource
+      && Boolean(OWNER_QQ_ID) && String(message.senderId) === OWNER_QQ_ID
+      && isOwnerPostRequest(message.text)
+      && ((message.currentOwnerMessage === true && message.trust !== "UNTRUSTED")
+        || (ownerTriggerAllowed && (!trigger?.messageId || String(message.messageId) === String(trigger.messageId))))));
   }
 
   isOwnerAutonomousTurn(messages = [], trigger, targetType, targetId) {
     const target = this.managedTarget(targetType, targetId);
-    return Boolean(target && target.replyEnabled !== false
-      && trigger?.reason === "mention" && trigger?.trust === "OWNER"
-      && messages.some((message) => String(message.senderId) === OWNER_QQ_ID
-        && String(message.messageId) === String(trigger.messageId)
-        && !OWNER_POST_NEGATION_PATTERN.test(String(message.text || ""))
-        && !OWNER_POST_EDITORIAL_NEGATION_PATTERN.test(String(message.text || ""))
-        && (!isOwnerFeedRequest(message.text) || isOwnerPostRequest(message.text))));
+    if (!target || target.replyEnabled === false) return false;
+    if (!["mention", "followup"].includes(trigger?.reason) || trigger?.trust !== "OWNER") return false;
+    const ownerMessages = (messages || []).filter((message) =>
+      message && !message.fromSubscriptionSource
+      && message.eventType !== "poke" && !String(message.messageId || "").startsWith("poke:")
+      && Boolean(OWNER_QQ_ID) && String(message.senderId) === OWNER_QQ_ID
+      && ((trigger?.messageId ? String(message.messageId) === String(trigger.messageId) : message.trust === "OWNER")
+        || message.currentOwnerMessage === true)
+    );
+    if (!ownerMessages.length) return false;
+    const hasNegation = ownerMessages.some((message) =>
+      OWNER_POST_NEGATION_PATTERN.test(String(message.text || ""))
+      || OWNER_POST_EDITORIAL_NEGATION_PATTERN.test(String(message.text || ""))
+    );
+    if (hasNegation) return false;
+    return ownerMessages.some((message) => !isOwnerFeedRequest(message.text) || isOwnerPostRequest(message.text));
   }
 
   isOwnerFeedTurn(messages = [], trigger, targetType, targetId) {
     const target = this.managedTarget(targetType, targetId);
-    return Boolean(target && target.replyEnabled !== false && this.canRun()
-      && messages.some((message) => String(message.senderId) === OWNER_QQ_ID
-        && (trigger?.reason === "mention" && trigger?.trust === "OWNER"
-          && String(message.messageId) === String(trigger.messageId)
-          || message.currentOwnerMessage === true && message.trust === "OWNER"
-            && isOwnerFeedRequest(message.text))));
+    if (!target || target.replyEnabled === false || !this.canRun()) return false;
+    if (trigger?.reason === "subscription_auto") return false;
+    const directOwnerMessages = filterDirectOwnerMessages(messages);
+    if (hasOwnerFeedNegation(directOwnerMessages)) return false;
+    const isOwnerPrivateChat = targetType === "private" && Boolean(OWNER_QQ_ID) && String(targetId) === OWNER_QQ_ID;
+    const isDirectOwnerTrigger = DIRECT_OWNER_TRIGGER_REASONS.has(trigger?.reason)
+      && trigger?.trust === "OWNER"
+      && (!OWNER_QQ_ID || !trigger?.senderId || String(trigger.senderId) === OWNER_QQ_ID);
+    return isOwnerPrivateChat || isDirectOwnerTrigger || directOwnerMessages.length > 0;
   }
 
   shouldWakeForOwnerRequest(message, targetType, targetId) {
@@ -152,27 +191,21 @@ export class QzoneCoordinator {
   }
 
   async readManualFeeds({ targetType, targetId, messages = [], trigger, pageNum = 1, count = 12 }) {
-    if (!this.isOwnerFeedTurn(messages, trigger, targetType, targetId)) {
-      const error = new Error("只有 OWNER 当前直接唤醒的可写会话可以读取好友动态。");
-      error.code = "QZONE_DENIED";
-      throw error;
-    }
-    if (!Number.isInteger(pageNum) || pageNum < 1 || pageNum > 3
-      || !Number.isInteger(count) || count < 1 || count > FEED_PAGE_SIZE) {
-      const error = new Error("page_num 须为 1–3，count 须为 1–50；SnowLuma 仅首页可靠。");
+    if (pageNum !== 1 || !Number.isInteger(count) || count < 1 || count > FEED_PAGE_SIZE) {
+      const error = new Error("SnowLuma 仅第 1 页可靠，已限制不能读取超过第 1 页的非可靠区域；count 须为 1–50。");
       error.code = "QZONE_DENIED";
       throw error;
     }
     this.assertManualTargetActive(targetType, targetId);
     this.setManualActivity(targetType, targetId, "checking");
     try {
-      const page = await this.oneBot.getQzoneFeedPage(pageNum, count);
+      const page = await this.oneBot.getQzoneFeedPage(1, count);
       const feeds = normalizeFeeds(page.feeds, { agentQqId: this.botQqId }).slice(0, count);
-      if (pageNum === 1) await this.enrichFeedsWithDetailComments(feeds);
+      await this.enrichFeedsWithDetailComments(feeds);
       this.assertManualTargetActive(targetType, targetId);
       await this.store.recordScannedFeeds?.(feeds, { markScannedToday: true });
       this.setManualActivity(targetType, targetId, "reading", { total: feeds.length });
-      return { pageNum, hasMore: page.hasMore, feeds };
+      return { pageNum: 1, hasMore: false, feeds };
     } catch (error) {
       this.clearManualActivity(targetType, targetId);
       throw error;
@@ -180,11 +213,7 @@ export class QzoneCoordinator {
   }
 
   async engageManualFeed({ targetType, targetId, messages = [], trigger, feed, type, content = "", replyToCommentId = "" }) {
-    if (!this.isOwnerFeedTurn(messages, trigger, targetType, targetId)) {
-      const error = new Error("只有 OWNER 当前直接唤醒的可写会话可以点赞或评论好友动态。");
-      error.code = "QZONE_DENIED";
-      throw error;
-    }
+    this.assertManualTargetActive(targetType, targetId);
     const actionPayload = {
       type,
       uin: feed?.uin,
@@ -202,7 +231,7 @@ export class QzoneCoordinator {
     this.assertManualTargetActive(targetType, targetId);
     this.setManualActivity(targetType, targetId, "interacting");
     const result = await this.executeEngagement(action, `${targetType}:${targetId}`,
-      () => this.assertManualTargetActive(targetType, targetId), feed);
+      () => this.assertManualTargetActive(targetType, targetId), feed, { manual: true });
     if (result.status === "done") {
       try { this.onEvent({ type: "qzone-manual-engagement", targetType, targetId,
         action: action.type, uin: action.uin, tid: action.tid, at: this.clock().toISOString() }); }
@@ -211,7 +240,7 @@ export class QzoneCoordinator {
     return result;
   }
 
-  async enrichFeedsWithDetailComments(feeds, { maxFeeds = 8 } = {}) {
+  async enrichFeedsWithDetailComments(feeds, { maxFeeds = 30 } = {}) {
     if (typeof this.oneBot?.getQzoneMsgDetail !== "function") return feeds;
     const list = Array.isArray(feeds) ? feeds : [];
     let fetched = 0;
@@ -267,18 +296,29 @@ export class QzoneCoordinator {
     }
   }
 
-  async executeEngagement(action, target, assertActive, feed = null) {
+  async executeEngagement(action, target, assertActive, feed = null, { manual = false } = {}) {
     const unavailableKey = `unavailable:${action.uin}:${action.tid}`;
     if (this.store.hasAction(unavailableKey)) {
       return { status: "unavailable", action: action.type, uin: action.uin, tid: action.tid };
     }
-    if (action.type === "comment" && (this.store.countFeedReplyActions?.(action.uin, action.tid) || 0) >= 3) {
-      return { status: "rejected", action: action.type, reason: "reply_limit_reached", uin: action.uin, tid: action.tid };
-    }
-    const key = action.replyToCommentId
+    const baseKey = action.replyToCommentId
       ? `reply:${action.uin}:${action.tid}:${action.replyToCommentId}`
       : `${action.type}:${action.uin}:${action.tid}`;
-    if (!await this.store.claimAction(key, action.type, { target })) {
+    let key = baseKey;
+    if (manual && action.type === "comment") {
+      if (!await this.store.claimAction(key, action.type, { target })) {
+        key = `${baseKey}:m:${Date.now()}:${Math.random().toString(36).slice(2, 6)}`;
+        if (!await this.store.claimAction(key, action.type, { target })) {
+          return { status: "already_attempted", action: action.type,
+            priorStatus: this.store.snapshot().actions[key]?.status || "unknown" };
+        }
+      }
+    } else if (manual && action.type === "like") {
+      if (!await this.store.claimAction(key, action.type, { target }, { allowRetryFailed: true })) {
+        return { status: "already_attempted", action: action.type,
+          priorStatus: this.store.snapshot().actions[key]?.status || "unknown" };
+      }
+    } else if (!await this.store.claimAction(key, action.type, { target })) {
       return { status: "already_attempted", action: action.type,
         priorStatus: this.store.snapshot().actions[key]?.status || "unknown" };
     }
@@ -348,7 +388,9 @@ export class QzoneCoordinator {
   assertManualTargetActive(targetType, targetId) {
     const target = this.managedTarget(targetType, targetId);
     if (!this.canRun() || !target || target.replyEnabled === false) {
-      throw new Error("Agent 总开关或当前会话回复开关已关闭，本轮发布已取消");
+      const error = new Error("Agent 总开关或当前会话回复开关已关闭，本轮操作已取消");
+      error.code = "QZONE_DENIED";
+      throw error;
     }
   }
 
@@ -662,16 +704,17 @@ export class QzoneCoordinator {
 
   async readScheduledFeeds(target, { pageNum = 1, count = 12 } = {}) {
     this.assertTargetActive(target);
-    if (!Number.isInteger(pageNum) || pageNum < 1 || pageNum > 3
-      || !Number.isInteger(count) || count < 1 || count > FEED_PAGE_SIZE) {
-      throw new Error("page_num 须为 1–3，count 须为 1–50");
+    if (pageNum !== 1 || !Number.isInteger(count) || count < 1 || count > FEED_PAGE_SIZE) {
+      const error = new Error("SnowLuma 仅第 1 页可靠，已限制不能读取超过第 1 页的非可靠区域；count 须为 1–50。");
+      error.code = "QZONE_DENIED";
+      throw error;
     }
-    const page = await this.oneBot.getQzoneFeedPage(pageNum, count);
+    const page = await this.oneBot.getQzoneFeedPage(1, count);
     const feeds = normalizeFeeds(page.feeds, { agentQqId: this.botQqId }).slice(0, count);
-    if (pageNum === 1) await this.enrichFeedsWithDetailComments(feeds);
+    await this.enrichFeedsWithDetailComments(feeds);
     this.assertTargetActive(target);
     await this.store.recordScannedFeeds?.(feeds, { markScannedToday: true });
-    return { pageNum, hasMore: page.hasMore, feeds };
+    return { pageNum: 1, hasMore: false, feeds };
   }
 
   async engageScheduledFeed(target, { feed, type, content = "", replyToCommentId = "" }) {
@@ -688,26 +731,21 @@ export class QzoneCoordinator {
     return this.executeEngagement(decisions[0], `${target.type}:${target.id}`, () => this.assertTargetActive(target), feed);
   }
 
-  async refreshTodayFeeds({ maxPages = 2 } = {}) {
+  async refreshTodayFeeds({ maxPages = 1 } = {}) {
     const today = shanghaiDateKey(this.clock());
     const collected = [];
     const seen = new Set();
-    for (let pageNum = 1; pageNum <= maxPages; pageNum += 1) {
-      const page = await this.oneBot.getQzoneFeedPage(pageNum, 30);
+    const pages = Math.max(0, Math.min(1, Number(maxPages) || 1));
+    for (let pageNum = 1; pageNum <= pages; pageNum += 1) {
+      const page = await this.oneBot.getQzoneFeedPage(1, 30);
       const feeds = normalizeFeeds(page.feeds, { agentQqId: this.botQqId });
-      let sawOlderThanToday = false;
       for (const feed of feeds) {
         if (seen.has(feed.id)) continue;
         seen.add(feed.id);
         const day = shanghaiDateKey(feed.timeMs);
         if (day === today) {
           collected.push(feed);
-        } else if (day && day < today) {
-          sawOlderThanToday = true;
         }
-      }
-      if (sawOlderThanToday || page.hasMore === false || (page.hasMore == null && (page.feeds?.length || 0) < 30)) {
-        break;
       }
     }
     await this.store.recordScannedFeeds?.(collected, { markScannedToday: false });
@@ -730,9 +768,7 @@ export class QzoneCoordinator {
     const fresh = [];
     const recordFeeds = [];
     let newestFeed = null;
-    let reachedOlderTime = false;
     let coverageGap = false;
-    let pageNum = 1;
 
     const collectObservedReplies = (feed) => {
       const unseenReplies = [];
@@ -759,53 +795,36 @@ export class QzoneCoordinator {
       return unseenReplies;
     };
 
-    for (;;) {
-      const page = await this.oneBot.getQzoneFeedPage(pageNum, FEED_PAGE_SIZE);
-      const feeds = normalizeFeeds(page.feeds, { agentQqId: botQqId });
-      if (pageNum === 1) await this.enrichFeedsWithDetailComments(feeds);
-      if (pageNum === 1) newestFeed = feeds.reduce((latest, feed) => !latest || feed.timeMs > latest.timeMs ? feed : latest, null);
-      if (initialBaseline) {
-        observedIds.push(...feeds.map((feed) => feed.id));
-        for (const feed of feeds) {
-          if (shanghaiDateKey(feed.timeMs) === today) recordFeeds.push(feed);
-          collectObservedReplies(feed);
-        }
-        break;
-      }
-      if (!feeds.length) {
-        if (page.hasMore === true) throw new Error("好友动态接口声称还有下一页，但返回空页；断点未推进");
-        break;
-      }
-      let progress = 0;
+    const page = await this.oneBot.getQzoneFeedPage(1, FEED_PAGE_SIZE);
+    const feeds = normalizeFeeds(page.feeds, { agentQqId: botQqId });
+    await this.enrichFeedsWithDetailComments(feeds);
+    newestFeed = feeds.reduce((latest, feed) => !latest || feed.timeMs > latest.timeMs ? feed : latest, null);
+    if (initialBaseline) {
+      observedIds.push(...feeds.map((feed) => feed.id));
       for (const feed of feeds) {
-        if (seenThisScan.has(feed.id)) continue;
-        progress += 1;
-        seenThisScan.add(feed.id);
-        observedIds.push(feed.id);
-        if (shanghaiDateKey(feed.timeMs) === today || !this.store.hasFeed(feed.id)) {
-          recordFeeds.push(feed);
-        }
-        const unseenReplies = pageNum === 1 ? collectObservedReplies(feed) : [];
-        const isBotPost = Boolean(feed.isBotPost || (botQqId && feed.uin === botQqId));
-        if (feed.timeMs < since) reachedOlderTime = true;
-        const isUnseenFriendFeed = !isBotPost && feed.timeMs >= since && !this.store.hasFeed(feed.id);
-        const replyActionCount = this.store.countFeedReplyActions?.(feed.uin, feed.tid) || 0;
-        const hasActionableReply = pageNum === 1 && unseenReplies.length > 0 && replyActionCount < 3;
-        if (isUnseenFriendFeed || hasActionableReply) {
-          fresh.push({
-            ...feed,
-            ...(hasActionableReply ? { newRepliesToBot: unseenReplies } : {}),
-            reviewReason: isUnseenFriendFeed ? "new_feed" : "reply_to_bot"
-          });
-        }
+        if (shanghaiDateKey(feed.timeMs) === today) recordFeeds.push(feed);
+        collectObservedReplies(feed);
       }
-      if (reachedOlderTime) break;
-      if (!progress) throw new Error("好友动态翻页未前进，SnowLuma 可能重复返回首页；断点未推进");
-      if (page.hasMore === false || (page.hasMore == null && page.feeds.length < FEED_PAGE_SIZE)) {
-        coverageGap = feeds.length > 0;
-        break;
+      return { fresh, observedIds, observedReplyKeys, newestFeed, initialBaseline, coverageGap, recordFeeds };
+    }
+    for (const feed of feeds) {
+      if (seenThisScan.has(feed.id)) continue;
+      seenThisScan.add(feed.id);
+      observedIds.push(feed.id);
+      if (shanghaiDateKey(feed.timeMs) === today || !this.store.hasFeed(feed.id)) {
+        recordFeeds.push(feed);
       }
-      pageNum += 1;
+      const unseenReplies = collectObservedReplies(feed);
+      const isBotPost = Boolean(feed.isBotPost || (botQqId && feed.uin === botQqId));
+      const isUnseenFriendFeed = !isBotPost && feed.timeMs >= since && !this.store.hasFeed(feed.id);
+      const hasActionableReply = unseenReplies.length > 0;
+      if (isUnseenFriendFeed || hasActionableReply) {
+        fresh.push({
+          ...feed,
+          ...(hasActionableReply ? { newRepliesToBot: unseenReplies } : {}),
+          reviewReason: isUnseenFriendFeed ? "new_feed" : "reply_to_bot"
+        });
+      }
     }
     return { fresh, observedIds, observedReplyKeys, newestFeed, initialBaseline, coverageGap, recordFeeds };
   }
@@ -827,9 +846,11 @@ export class QzoneCoordinator {
   async executeManual({ targetType, targetId, trigger, messages = [], turnId, text, allowAutonomousOwnerPost = false }) {
     const parsed = parseQzonePostDirectives(text);
     if (!parsed.posts.length) return { text: parsed.text, notices: [] };
-    const authorized = this.canRun() && (this.isOwnerPostTurn(messages, trigger, targetType, targetId)
-      || (allowAutonomousOwnerPost && this.isOwnerAutonomousTurn(messages, trigger, targetType, targetId)));
-    if (!authorized) return { text: parsed.text, notices: ["QQ 空间发布仅允许 OWNER 在当前 Agent 会话中授权。"] };
+    try {
+      this.assertManualTargetActive(targetType, targetId);
+    } catch (error) {
+      return { text: parsed.text, notices: [error.message] };
+    }
     const post = validatePost(parsed.posts[0]);
     const sourceId = [...messages].reverse().find((message) => message.currentOwnerMessage === true
       && isOwnerPostRequest(message.text))?.messageId || trigger?.messageId || messages.at(-1)?.messageId || turnId;

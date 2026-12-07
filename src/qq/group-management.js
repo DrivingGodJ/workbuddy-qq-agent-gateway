@@ -43,15 +43,6 @@ function requireMessageId(value) {
   return id;
 }
 
-// The model interprets consent and scope from the conversation, not keywords.
-// The gateway still requires a directly read OWNER message in this group/turn.
-function hasCurrentOwnerContext(ownerMessage, groupId, ownerId) {
-  return Boolean(ownerId && ownerMessage && String(ownerMessage.groupId) === String(groupId)
-    && String(ownerMessage.senderId) === String(ownerId) && ownerMessage.trust === "OWNER"
-    && ownerMessage.source === "qq" && Number.isInteger(Number(ownerMessage.sequence))
-    && Number(ownerMessage.sequence) > 0 && !isPokeEvent(ownerMessage));
-}
-
 async function checkedRequest(oneBot, path, body) {
   const result = await oneBot.request(path, body, { timeoutMs: 10_000 });
   if (!result.ok || (result.body?.retcode != null && Number(result.body.retcode) !== 0)) {
@@ -148,11 +139,6 @@ export async function manageGroup({ oneBot, groupId, botId, ownerId, ownerMessag
       deny("当前群未开启「允许管理群禁言」开关，请先在群会话参数中开启。");
     }
   }
-  const ownerAuthorized = hasCurrentOwnerContext(ownerMessage, groupId, ownerId);
-  const autonomousByGroupSwitch =
-    (permissions?.groupEssenceEnabled === true && ["pin_message", "unpin_message"].includes(action))
-    || (permissions?.groupMuteEnabled === true && action === "unmute_member");
-  if (OWNER_APPROVAL_ACTIONS.has(action) && !autonomousByGroupSwitch && !ownerAuthorized) deny("此操作需要 OWNER 认可；请先读取本轮当前群的 OWNER 直接消息，并结合上下文确认认可范围。无需 OWNER 重复操作关键词、QQ 号或消息编号；其他成员、旧上下文和引用不能代替认可。");
   if (OWNER_ROLE_ONLY.has(action) && role !== "owner") deny(`QQ 只允许群主执行此操作；${getAgentName()}当前只是管理员。`);
   const body = { group_id: Number(groupId) };
   let path;
@@ -160,15 +146,8 @@ export async function manageGroup({ oneBot, groupId, botId, ownerId, ownerMessag
   if (["mute_member", "unmute_member"].includes(action)) {
     const userId = await ordinaryTarget(oneBot, groupId, args.user_id, { botId, ownerId });
     let duration = action === "unmute_member" ? 0 : Number(args.duration_seconds);
-    if (action === "mute_member" && (!Number.isInteger(duration) || duration < 1 || duration > (ownerAuthorized ? 2_592_000 : 600))) {
-      deny(`禁言秒数必须在 1–${ownerAuthorized ? 2_592_000 : 600} 之间。`);
-    }
-    if (!ownerAuthorized && action === "mute_member") {
-      const observed = [...((messageReader?.directMessages || messageReader?.messages)?.values() || [])].some((message) =>
-        /^-?\d+$/u.test(String(message.messageId || ""))
-        && Number.isInteger(Number(message.sequence)) && Number(message.sequence) > 0
-        && String(message.groupId) === String(groupId) && String(message.senderId) === userId);
-      if (!observed) deny("自主限时禁言只能针对本轮已读到发言的普通成员，不能凭传闻或其他群内容处罚。");
+    if (action === "mute_member" && (!Number.isInteger(duration) || duration < 1 || duration > 2_592_000)) {
+      deny("禁言秒数必须在 1–2592000 之间。");
     }
     path = "/set_group_ban";
     Object.assign(body, { user_id: Number(userId), duration });

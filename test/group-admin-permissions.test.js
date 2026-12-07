@@ -124,15 +124,22 @@ test("manageGroup enforces groupMuteEnabled and still protects OWNER/admins and 
   assert.equal(unmuteRes.action, "unmute_member");
   assert.deepEqual(oneBot.requests.at(-1), { path: "/set_group_ban", body: { group_id: Number(GROUP), user_id: Number(MEMBER), duration: 0 } });
 
-  // mute_all still requires OWNER approval even when groupMuteEnabled is true
-  await assert.rejects(
-    manageGroup({
-      oneBot, groupId: GROUP, botId: BOT, ownerId: OWNER, ownerMessage: null, messageReader: reader,
-      args: { action: "mute_all", enable: true },
-      permissions: { groupEssenceEnabled: false, groupMuteEnabled: true }
-    }),
-    /需要 OWNER 认可/
-  );
+  // When groupMuteEnabled is true, mute_all and >600s mute_member are no longer hard-blocked by ownerMessage=null or observed check
+  const longMuteRes = await manageGroup({
+    oneBot, groupId: GROUP, botId: BOT, ownerId: OWNER, ownerMessage: null, messageReader: new QqMessageReader({ oneBot }),
+    args: { action: "mute_member", user_id: MEMBER, duration_seconds: 3600 },
+    permissions: { groupEssenceEnabled: false, groupMuteEnabled: true }
+  });
+  assert.equal(longMuteRes.action, "mute_member");
+  assert.deepEqual(oneBot.requests.at(-1), { path: "/set_group_ban", body: { group_id: Number(GROUP), user_id: Number(MEMBER), duration: 3600 } });
+
+  const muteAllRes = await manageGroup({
+    oneBot, groupId: GROUP, botId: BOT, ownerId: OWNER, ownerMessage: null, messageReader: reader,
+    args: { action: "mute_all", enable: true },
+    permissions: { groupEssenceEnabled: false, groupMuteEnabled: true }
+  });
+  assert.equal(muteAllRes.action, "mute_all");
+  assert.deepEqual(oneBot.requests.at(-1), { path: "/set_group_whole_ban", body: { group_id: Number(GROUP), enable: true } });
 
   // Never allow muting OWNER or other admins
   await assert.rejects(

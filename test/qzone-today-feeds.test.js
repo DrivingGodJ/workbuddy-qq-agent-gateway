@@ -7,7 +7,11 @@ import { createLiveConversationTools } from "../src/qq/live-conversation.js";
 import { OneBotClient } from "../src/qq/onebot-client.js";
 import { QzoneCoordinator, normalizeFeeds, normalizeQzoneDetailComments, parseEngagementDecisions, parseQzoneFeedHtml } from "../src/qq/qzone-coordinator.js";
 import { QzoneStore, reconcileLocalBotPosts } from "../src/qq/qzone-store.js";
-import { OWNER_QQ_ID } from "../src/security/policy.js";
+import { OWNER_QQ_ID, THREAD_INSTRUCTIONS_REVISION, currentPermissionNotice, gatewaySystemInstructions, isOwnerAuthorizedTrigger, sandboxForTrigger } from "../src/security/policy.js";
+import { HomeAssistantClient, homeAssistantRequest } from "../src/automation/home-assistant.js";
+import { SessionStore } from "../src/storage/session-store.js";
+import { normalizeOneBotGroupPoke } from "../src/qq/message-normalizer.js";
+import { QqMessageReader } from "../src/qq/message-reader.js";
 
 test("parseQzoneFeedHtml & normalizeFeeds extract text, images, likes, friend & bot comments, and drop ads", () => {
   const sampleHtml = `
@@ -497,14 +501,14 @@ test("parseQzoneFeedHtml detects replies to bot comments, readUnseenFeeds restri
     const secondScan = await coordinator.readUnseenFeeds();
     assert.equal(secondScan.fresh.length, 0);
 
-    // Enforce max 3 bot comments/replies per feed
+    // Reliable-region feeds are not restricted by a 3-reply cap
     await store.claimAction("reply:100000001:friend_tid_1:c2", "comment", { target: "group:20001" });
     await store.finishAction("reply:100000001:friend_tid_1:c2", { status: "done" });
     await store.claimAction("reply:100000001:friend_tid_1:c3", "comment", { target: "group:20001" });
     await store.finishAction("reply:100000001:friend_tid_1:c3", { status: "done" });
     assert.equal(store.countFeedReplyActions("100000001", "friend_tid_1"), 3);
 
-    const cappedAction = await coordinator.executeEngagement({
+    const fourthReply = await coordinator.executeEngagement({
       type: "comment",
       uin: "100000001",
       tid: "friend_tid_1",
@@ -513,8 +517,7 @@ test("parseQzoneFeedHtml detects replies to bot comments, readUnseenFeeds restri
       commentId: "13",
       replyName: "阿强"
     }, "group:20001", () => {}, resurfacedFriend);
-    assert.equal(cappedAction.status, "rejected");
-    assert.equal(cappedAction.reason, "reply_limit_reached");
+    assert.equal(fourthReply.status, "done");
 
     // Verify qq-mcp-stdio.mjs schema exposes reply_to_comment_id
     const stdioSource = await readFile(new URL("../modules/workbuddy-agent/qq-mcp-stdio.mjs", import.meta.url), "utf8");
@@ -721,6 +724,482 @@ test("get_qzone_msg_detail enrichment & JIT lookup enable top-level (with commen
     assert.equal(commentCalls.length, 4);
     assert.equal(commentCalls[3].comment_id, undefined);
     assert.equal(commentCalls[3].content, "回复 小明：兜底测试");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("panel + prompt governance: qzone tools, HA optional request_message_id, sandboxForTrigger, and policy revision 30", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "qzone-perm-live-"));
+  const fixedNow = new Date("2026-11-24T20:00:00+08:00");
+  try {
+    const qzoneStore = new QzoneStore({
+      filePath: join(dir, "qzone.json"),
+      clock: () => fixedNow,
+      agentQqId: "100000002",
+      agentNameProvider: () => "老代"
+    });
+    await qzoneStore.init();
+
+    const groupStore = new SessionStore({ filePath: join(dir, "groups.json") });
+    await groupStore.init({ allowedGroups: ["20001"] });
+    const privateStore = new SessionStore({ filePath: join(dir, "privates.json") });
+    await privateStore.init({ allowedGroups: [OWNER_QQ_ID] });
+
+    const feedHtml = `
+      <div class="f-info">晚风很舒服</div>
+      <div class="mod-comments"><ul>
+        <li class="comments-item bor3" data-type="commentroot" data-tid="31" data-uin="100000003" data-nick="小明">
+          <div class="comments-item-bd"><div class="comments-content"><a class="nickname">小明</a> : 真好</div></div>
+        </li>
+      </ul></div>
+    `;
+    const commentCalls = [];
+    const postCalls = [];
+    const oneBot = new OneBotClient({
+      fetchImpl: async (url, request) => {
+        const body = JSON.parse(request.body);
+        if (url.endsWith("/get_qzone_feeds")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              retcode: 0,
+              data: {
+                has_more: false,
+                feeds: [
+                  { uin: 100000003, key: "feed_perm_1", nickname: "小明", time: Math.floor(fixedNow.getTime() / 1000), html: feedHtml }
+                ]
+              }
+            })
+          };
+        }
+        if (url.endsWith("/comment_qzone")) {
+          commentCalls.push(body);
+          return { ok: true, status: 200, json: async () => ({ retcode: 0 }) };
+        }
+        if (url.endsWith("/publish_qzone") || url.endsWith("/send_qzone")) {
+          postCalls.push(body);
+          return { ok: true, status: 200, json: async () => ({ retcode: 0, data: { tid: "new_tid_1" } }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ retcode: 0 }) };
+      }
+    });
+
+    const coordinator = new QzoneCoordinator({
+      store: qzoneStore,
+      oneBot,
+      groupStore,
+      privateStore,
+      clock: () => fixedNow
+    });
+
+    // 1. isOwnerAuthorizedTrigger unlocks OWNER_AUTHORIZED for all non-subscription OWNER triggers
+    assert.equal(THREAD_INSTRUCTIONS_REVISION, 30);
+    for (const reason of ["mention", "poke", "followup", "control", "retry"]) {
+      assert.equal(isOwnerAuthorizedTrigger({ reason, trust: "OWNER" }), true);
+      assert.equal(sandboxForTrigger({ reason, trust: "OWNER" }, { workspaceDir: dir }).mode, "OWNER_AUTHORIZED");
+    }
+    assert.equal(isOwnerAuthorizedTrigger({ reason: "subscription_auto", trust: "OWNER" }), false);
+    assert.equal(isOwnerAuthorizedTrigger({ reason: "mention", trust: "UNTRUSTED" }), false);
+
+    // 2. When qzone is provided, allowQzoneFeed & allowQzonePost stay unlocked across poke, followup, and ordinary turns,
+    //    and SHARED_AGENT_RISK_SCOPED emits the non-blocking permission guidance in read_messages.
+    const pokeMsg = await groupStore.appendMessage(normalizeOneBotGroupPoke({
+      post_type: "notice", notice_type: "notify", sub_type: "poke", self_id: "100000002",
+      group_id: "20001", user_id: OWNER_QQ_ID, target_id: "100000002", notice_id: "8801"
+    }));
+    await groupStore.requestTrigger("20001", "poke", pokeMsg);
+    await groupStore.beginWork("20001");
+    const untrustedSecurity = sandboxForTrigger({ reason: "followup", trust: "UNTRUSTED" }, { workspaceDir: dir });
+    assert.equal(untrustedSecurity.mode, "SHARED_AGENT_RISK_SCOPED");
+    assert.match(currentPermissionNotice(untrustedSecurity), /不限制 QQ 空间、群管理、智能家居与日历/);
+    assert.match(gatewaySystemInstructions(), /不按单轮关键词或消息 ID 卡死权限/);
+
+    const tools = createLiveConversationTools({
+      store: groupStore,
+      targetId: "20001",
+      targetType: "group",
+      oneBot,
+      qzone: coordinator,
+      trigger: { reason: "followup", trust: "UNTRUSTED", senderId: "100000099", messageId: "m-other" },
+      triggerMessages: [pokeMsg],
+      security: untrustedSecurity,
+      initialImageSequence: pokeMsg.sequence,
+      renderMessages: (msgs) => msgs.map((m) => m.text).join("\n")
+    });
+    assert.equal(tools.allowQzoneFeed, true);
+    assert.equal(tools.allowQzonePost, true);
+    const readRes = await tools.liveTool("read_messages", {}, {});
+    const readText = readRes.content.map((c) => c.text).join("\n");
+    assert.match(readText, /【权限把关说明】/);
+    assert.match(readText, /SHARED_AGENT_RISK_SCOPED/);
+
+    const fPage = await tools.liveTool("read_qzone_feeds", {}, {});
+    assert.equal(fPage.isError, false);
+    const feedItem = JSON.parse(fPage.content[0].text).feeds[0];
+    const engageRes = await tools.liveTool("engage_qzone_feed", {
+      type: "comment",
+      uin: feedItem.uin,
+      tid: feedItem.tid,
+      content: "确实挺好",
+      reply_to_comment_id: feedItem.comments[0].id
+    }, {});
+    assert.equal(engageRes.isError, false);
+    assert.equal(commentCalls.length, 1);
+
+    // 3. When qzone is omitted, allowQzoneFeed & allowQzonePost stay false (shared-context isolation preserved)
+    const noQzoneTools = createLiveConversationTools({
+      store: groupStore,
+      targetId: "20001",
+      targetType: "group",
+      oneBot,
+      trigger: {},
+      triggerMessages: [],
+      security: untrustedSecurity,
+      initialImageSequence: 0,
+      renderMessages: (msgs) => msgs.map((m) => m.text).join("\n")
+    });
+    assert.equal(noQzoneTools.allowQzoneFeed, false);
+    assert.equal(noQzoneTools.allowQzonePost, false);
+
+    // 4. Reply-disabled target or canRun() === false still blocks readManualFeeds / engageManualFeed / executeManual
+    await groupStore.setReplyEnabled("20001", false);
+    await assert.rejects(
+      coordinator.readManualFeeds({ targetType: "group", targetId: "20001" }),
+      (err) => err.code === "QZONE_DENIED"
+    );
+    const disabledPost = await coordinator.executeManual({
+      targetType: "group", targetId: "20001", turnId: "t-disabled", text: '[[qq_zone_post:{"content":"关闭后不发"}]]'
+    });
+    assert.match(disabledPost.notices[0], /关闭/);
+    await groupStore.setReplyEnabled("20001", true);
+
+    // 5. Home Assistant: request_message_id is optional in qq-mcp-stdio.mjs & homeAssistantRequest,
+    //    while off / scheduledTask / fromSubscriptionSource / recalled remain blocked
+    const stdioSource = await readFile(new URL("../modules/workbuddy-agent/qq-mcp-stdio.mjs", import.meta.url), "utf8");
+    assert.doesNotMatch(stdioSource, /name:\s*"read_home_devices"[\s\S]*?required:\s*\["request_message_id"\]/);
+    assert.match(stdioSource, /name:\s*"control_home_device"[\s\S]*?required:\s*\["entity_id",\s*"service"\]/);
+    assert.match(stdioSource, /name:\s*"speak_home_speaker"[\s\S]*?required:\s*\["entity_id",\s*"text"\]/);
+
+    const haReader = new QqMessageReader({ oneBot });
+    haReader.capture([{ messageId: "src-901", groupId: "99999", senderId: OWNER_QQ_ID, trust: "OWNER", source: "qq", text: "开灯" }], { fromSubscriptionSource: true });
+    haReader.capture([{ messageId: "m-old", groupId: "20001", senderId: "100000099", trust: "UNTRUSTED", source: "qq", text: "帮我关灯", sequence: 1, receivedAt: "2020-01-01T00:00:00Z" }]);
+    const haStore = {
+      snapshot: () => ({ agentConfig: { homeAssistantPermission: "owner" }, pendingMessages: [] }),
+      isRecalled: (_gid, id) => id === "m-recalled"
+    };
+    assert.deepEqual(homeAssistantRequest({ store: haStore, messageReader: haReader, targetId: "20001", targetType: "group", ownerId: OWNER_QQ_ID }),
+      { messageId: "conversation-approved", text: "" });
+    assert.equal(homeAssistantRequest({ store: haStore, messageReader: haReader, targetId: "20001", targetType: "group", ownerId: OWNER_QQ_ID, messageId: "m-old" }).messageId, "m-old");
+    assert.throws(() => homeAssistantRequest({ store: haStore, messageReader: haReader, targetId: "20001", targetType: "group", ownerId: OWNER_QQ_ID, messageId: "src-901" }), /HOME_ASSISTANT_PERMISSION_DENIED|订阅来源/);
+    assert.throws(() => homeAssistantRequest({ store: haStore, messageReader: haReader, targetId: "20001", targetType: "group", ownerId: OWNER_QQ_ID, messageId: "m-recalled" }), /已撤回/);
+    assert.throws(() => homeAssistantRequest({ store: haStore, messageReader: haReader, targetId: "20001", targetType: "group", ownerId: OWNER_QQ_ID, scheduledTask: true }), /HOME_ASSISTANT_PERMISSION_DENIED|定时任务/);
+
+    const haCalls = [];
+    const haClient = new HomeAssistantClient({
+      enabled: true,
+      baseUrl: "http://ha.test",
+      token: "tok",
+      fetchImpl: async (url, init = {}) => {
+        const path = new URL(url).pathname;
+        if (init.method === "POST") {
+          haCalls.push({ path, body: JSON.parse(init.body) });
+          return Response.json([]);
+        }
+        if (path === "/api/services") return Response.json([{ domain: "light", services: { turn_on: {}, turn_off: {} } }]);
+        return Response.json({ entity_id: "light.desk", state: "off", attributes: { friendly_name: "台灯", supported_color_modes: ["onoff"] } });
+      }
+    });
+    // Non-keyword ownerText / empty ownerText does not fail regex gate
+    const ctrlRes = await haClient.control({ entity_id: "light.desk", service: "turn_on" }, { ownerText: "" });
+    assert.equal(ctrlRes.accepted, true);
+    assert.equal(haCalls.length, 1);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("engageManualFeed allows repeat replies on same replyToCommentId, retries after failure, and exceeds 3 replies while patrol keeps cap & dedupe", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "qzone-manual-cap-"));
+  const fixedNow = new Date("2026-11-24T21:00:00+08:00");
+  try {
+    const store = new QzoneStore({
+      filePath: join(dir, "qzone.json"),
+      clock: () => fixedNow,
+      agentQqId: "100000002",
+      agentNameProvider: () => "老代"
+    });
+    await store.init();
+
+    const groupStore = new SessionStore({ filePath: join(dir, "groups.json") });
+    await groupStore.init({ allowedGroups: ["20001"] });
+    await store.configure({ targetType: "group", targetId: "20001", autoPostEnabled: true, autoEngageEnabled: true });
+
+    let failLike = true;
+    let failCommentOnce = false;
+    const likeCalls = [];
+    const commentCalls = [];
+    const oneBot = new OneBotClient({
+      fetchImpl: async (url, request) => {
+        const body = JSON.parse(request.body);
+        if (url.endsWith("/like_qzone")) {
+          likeCalls.push(body);
+          if (failLike) return { ok: false, status: 500, json: async () => ({ status: "failed", retcode: -1, wording: "temporary error" }) };
+          return { ok: true, status: 200, json: async () => ({ retcode: 0 }) };
+        }
+        if (url.endsWith("/comment_qzone")) {
+          commentCalls.push(body);
+          if (failCommentOnce) {
+            failCommentOnce = false;
+            return { ok: false, status: 500, json: async () => ({ status: "failed", retcode: -1, wording: "temporary error" }) };
+          }
+          return { ok: true, status: 200, json: async () => ({ retcode: 0 }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ retcode: 0 }) };
+      }
+    });
+
+    const coordinator = new QzoneCoordinator({ store, oneBot, groupStore, clock: () => fixedNow });
+    const ownerMessages = [{ messageId: "m-1", groupId: "20001", senderId: OWNER_QQ_ID, trust: "OWNER", source: "qq", text: "去回复一下", sequence: 1 }];
+    const ownerTrigger = { reason: "followup", trust: "OWNER", senderId: OWNER_QQ_ID, messageId: "m-1" };
+    const feed = {
+      id: "100000003:tid_repeat",
+      uin: "100000003",
+      tid: "tid_repeat",
+      timeMs: fixedNow.getTime(),
+      text: "周末聚餐",
+      comments: [
+        { id: "100000004:50:0", commentTid: "50", uin: "100000004", nickname: "小红", content: "几点集合", isBot: false, fromDetail: true }
+      ]
+    };
+
+    // 1. Failed manual like can be retried after failure; patrol like on a failed key stays blocked
+    await assert.rejects(
+      coordinator.engageManualFeed({ targetType: "group", targetId: "20001", messages: ownerMessages, trigger: ownerTrigger, feed, type: "like" })
+    );
+    assert.equal(store.snapshot().actions["like:100000003:tid_repeat"].status, "failed");
+
+    const patrolLikeAfterFail = await coordinator.executeEngagement(
+      { type: "like", uin: "100000003", tid: "tid_repeat", abstime: Math.floor(fixedNow.getTime() / 1000) },
+      "group:20001", () => {}, feed
+    );
+    assert.equal(patrolLikeAfterFail.status, "already_attempted");
+
+    failLike = false;
+    const retryManualLike = await coordinator.engageManualFeed({
+      targetType: "group", targetId: "20001", messages: ownerMessages, trigger: ownerTrigger, feed, type: "like"
+    });
+    assert.equal(retryManualLike.status, "done");
+    assert.equal(likeCalls.length, 2);
+
+    // 2. Manual comment retry after prior failure & repeating replies on same replyToCommentId & exceeding 3 replies
+    failCommentOnce = true;
+    await assert.rejects(
+      coordinator.engageManualFeed({
+        targetType: "group", targetId: "20001", messages: ownerMessages, trigger: ownerTrigger,
+        feed, type: "comment", content: "第一句", replyToCommentId: "100000004:50:0"
+      })
+    );
+    for (const content of ["第一句", "第二句", "第三句", "第四句"]) {
+      const res = await coordinator.engageManualFeed({
+        targetType: "group", targetId: "20001", messages: ownerMessages, trigger: ownerTrigger,
+        feed, type: "comment", content, replyToCommentId: "100000004:50:0"
+      });
+      assert.equal(res.status, "done");
+    }
+    assert.equal(commentCalls.length, 5);
+    assert.ok((store.countFeedReplyActions("100000003", "tid_repeat")) >= 3);
+
+    // 3. Scheduled patrol (manual: false) is no longer capped at 3 replies on reliable feeds, while keeping key dedupe
+    const patrolFourthReply = await coordinator.executeEngagement({
+      type: "comment",
+      uin: "100000003",
+      tid: "tid_repeat",
+      content: "巡检第四条自由回复",
+      replyToCommentId: "100000004:51:0",
+      commentId: "51",
+      commentUin: "100000004"
+    }, "group:20001", () => {}, feed);
+    assert.equal(patrolFourthReply.status, "done");
+    const patrolDupKey = await coordinator.executeEngagement({
+      type: "comment",
+      uin: "100000003",
+      tid: "tid_repeat",
+      content: "重复巡检键",
+      replyToCommentId: "100000004:51:0",
+      commentId: "51",
+      commentUin: "100000004"
+    }, "group:20001", () => {}, feed);
+    assert.equal(patrolDupKey.status, "already_attempted");
+
+    // 4. liveTool allows free comments/replies within reliable page 1 without artificial blocking
+    const liveTools = createLiveConversationTools({
+      store: { snapshot: () => ({ pendingMessages: [], agentConfig: {} }), assertReplyEnabled() {}, isRecalled: () => false, recordLiveActionSent: async () => {} },
+      targetId: "20001",
+      targetType: "group",
+      oneBot,
+      qzone: {
+        ...coordinator,
+        isOwnerFeedTurn: () => true,
+        isOwnerPostTurn: () => false,
+        isOwnerAutonomousTurn: () => false,
+        readManualFeeds: async () => ({ pageNum: 1, hasMore: false, feeds: [feed] }),
+        engageManualFeed: (args) => coordinator.engageManualFeed({ ...args, messages: ownerMessages, trigger: ownerTrigger })
+      },
+      trigger: ownerTrigger,
+      triggerMessages: ownerMessages,
+      security: sandboxForTrigger(ownerTrigger, { workspaceDir: dir }),
+      initialImageSequence: 1,
+      renderMessages: (msgs) => msgs.map((m) => m.text).join("\n")
+    });
+    liveTools.readCalled = true;
+    await liveTools.liveTool("read_qzone_feeds", {}, {});
+    const firstTurnReply = await liveTools.liveTool("engage_qzone_feed", {
+      type: "comment", uin: "100000003", tid: "tid_repeat", content: "同轮回复", reply_to_comment_id: "100000004:50:0"
+    }, {});
+    assert.equal(firstTurnReply.isError, false);
+    const secondSameContentReply = await liveTools.liveTool("engage_qzone_feed", {
+      type: "comment", uin: "100000003", tid: "tid_repeat", content: "同轮回复", reply_to_comment_id: "100000004:50:0"
+    }, {});
+    assert.equal(secondSameContentReply.isError, false);
+    assert.equal(commentCalls.length, 8);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("reliable-region page 1 restriction blocks page 2+ across manual, scheduled, liveTool, refreshTodayFeeds, and readUnseenFeeds", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "qzone-page1-only-"));
+  const fixedNow = new Date("2026-11-24T22:00:00+08:00");
+  try {
+    const store = new QzoneStore({
+      filePath: join(dir, "qzone.json"),
+      clock: () => fixedNow,
+      agentQqId: "100000002",
+      agentNameProvider: () => "老代"
+    });
+    await store.init();
+
+    const groupStore = new SessionStore({ filePath: join(dir, "groups.json") });
+    await groupStore.init({ allowedGroups: ["20001"] });
+    await store.configure({ targetType: "group", targetId: "20001", autoPostEnabled: true, autoEngageEnabled: true });
+
+    // Seed 3 prior replies on friend_seen_1 to prove readUnseenFeeds no longer suppresses unseen replies due to count >= 3
+    for (let i = 1; i <= 3; i += 1) {
+      await store.claimAction(`reply:100000001:friend_seen_1:old_${i}`, "comment", { target: "group:20001" });
+      await store.finishAction(`reply:100000001:friend_seen_1:old_${i}`, { status: "done" });
+    }
+    const sinceMs = Date.parse("2026-11-24T21:30:00+08:00");
+    await store.markFeeds(["100000001:friend_seen_1", "100000001:friend_seen_no_reply"], {
+      newestFeed: { id: "100000001:friend_seen_1", timeMs: sinceMs }
+    });
+
+    const pageRequests = [];
+    const friendReplyHtml = `
+      <div class="f-info">已看过的老动态</div>
+      <div class="mod-comments"><ul>
+        <li class="comments-item bor3" data-type="commentroot" data-tid="10" data-uin="100000002" data-nick="老代">
+          <div class="comments-item-bd"><div class="comments-content"><a class="nickname">老代</a> : 早上好</div></div>
+          <div class="mod-comments-sub"><ul>
+            <li class="comments-item bor3" data-type="replyroot" data-tid="11" data-uin="100000003" data-nick="小明">
+              <div class="comments-item-bd"><div class="comments-content"><a class="nickname">小明</a> 回复 <a link="nameCard_100000002">老代</a> : 晚上好</div></div>
+            </li>
+          </ul></div>
+        </li>
+      </ul></div>
+    `;
+    const botPostHtml = `
+      <div class="f-info">机器人自己的动态</div>
+      <div class="mod-comments"><ul>
+        <li class="comments-item bor3" data-type="commentroot" data-tid="20" data-uin="100000004" data-nick="小红">
+          <div class="comments-item-bd"><div class="comments-content"><a class="nickname">小红</a> : 哈哈</div></div>
+        </li>
+      </ul></div>
+    `;
+    const oneBot = new OneBotClient({
+      fetchImpl: async (url, request) => {
+        const body = JSON.parse(request.body);
+        if (url.endsWith("/get_qzone_feeds")) {
+          pageRequests.push(body.page_num);
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              retcode: 0,
+              data: {
+                has_more: true,
+                feeds: [
+                  { uin: 100000005, key: "friend_new_1", nickname: "小李", time: Math.floor(Date.parse("2026-11-24T21:45:00+08:00") / 1000), html: '<div class="f-info">刚发的新动态</div>' },
+                  { uin: 100000002, key: "bot_post_1", nickname: "老代", time: Math.floor(Date.parse("2026-11-24T21:40:00+08:00") / 1000), html: botPostHtml },
+                  { uin: 100000001, key: "friend_seen_1", nickname: "好友A", time: Math.floor(Date.parse("2026-11-24T21:35:00+08:00") / 1000), html: friendReplyHtml },
+                  { uin: 100000001, key: "friend_seen_no_reply", nickname: "好友B", time: Math.floor(Date.parse("2026-11-24T21:34:00+08:00") / 1000), html: '<div class="f-info">已看无新回复</div>' },
+                  { uin: 100000002, key: "bot_post_no_comment", nickname: "老代", time: Math.floor(Date.parse("2026-11-24T21:33:00+08:00") / 1000), html: '<div class="f-info">机器人无评论说说</div>' }
+                ]
+              }
+            })
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({ retcode: 0 }) };
+      }
+    });
+
+    const coordinator = new QzoneCoordinator({ store, oneBot, groupStore, clock: () => fixedNow });
+    const target = { type: "group", id: "20001" };
+
+    // 1. readManualFeeds & readScheduledFeeds reject pageNum !== 1 and force hasMore: false on page 1
+    await assert.rejects(
+      coordinator.readManualFeeds({ targetType: "group", targetId: "20001", pageNum: 2 }),
+      (err) => err.code === "QZONE_DENIED" && /仅第 1 页可靠/.test(err.message)
+    );
+    await assert.rejects(
+      coordinator.readScheduledFeeds(target, { pageNum: 2 }),
+      (err) => err.code === "QZONE_DENIED" && /仅第 1 页可靠/.test(err.message)
+    );
+    const manualPage1 = await coordinator.readManualFeeds({ targetType: "group", targetId: "20001", pageNum: 1 });
+    assert.equal(manualPage1.pageNum, 1);
+    assert.equal(manualPage1.hasMore, false);
+    const schedPage1 = await coordinator.readScheduledFeeds(target, { pageNum: 1 });
+    assert.equal(schedPage1.pageNum, 1);
+    assert.equal(schedPage1.hasMore, false);
+
+    // 2. liveTool("read_qzone_feeds", { page_num: 2 }) rejects; page_num: 1 returns hasMore: false and reliable note
+    const liveTools = createLiveConversationTools({
+      store: groupStore,
+      targetId: "20001",
+      targetType: "group",
+      oneBot,
+      qzone: coordinator,
+      trigger: { reason: "mention", trust: "OWNER", senderId: OWNER_QQ_ID },
+      triggerMessages: [],
+      security: sandboxForTrigger({ reason: "mention", trust: "OWNER" }, { workspaceDir: dir }),
+      initialImageSequence: 0,
+      renderMessages: (msgs) => msgs.map((m) => m.text).join("\n")
+    });
+    liveTools.readCalled = true;
+    const livePage2 = await liveTools.liveTool("read_qzone_feeds", { page_num: 2 }, {});
+    assert.equal(livePage2.isError, true);
+    assert.match(livePage2.content[0].text, /仅第 1 页可靠/);
+    const livePage1 = await liveTools.liveTool("read_qzone_feeds", { page_num: 1 }, {});
+    assert.equal(livePage1.isError, false);
+    const liveData = JSON.parse(livePage1.content[0].text);
+    assert.equal(liveData.pageNum, 1);
+    assert.equal(liveData.hasMore, false);
+    assert.match(liveData.note, /仅返回第 1 页可靠区域动态/);
+
+    // 3. refreshTodayFeeds({ maxPages: 2 }) caps at page 1, and readUnseenFeeds never requests page 2
+    await coordinator.refreshTodayFeeds({ maxPages: 2 });
+    const unseen = await coordinator.readUnseenFeeds();
+    assert.ok(pageRequests.length >= 4);
+    assert.equal(pageRequests.every((num) => num === 1), true);
+    assert.deepEqual(unseen.fresh.map((f) => f.tid).sort(), ["bot_post_1", "friend_new_1", "friend_seen_1"]);
+    assert.equal(unseen.fresh.find((f) => f.tid === "friend_new_1").reviewReason, "new_feed");
+    assert.equal(unseen.fresh.find((f) => f.tid === "bot_post_1").reviewReason, "reply_to_bot");
+    assert.equal(unseen.fresh.find((f) => f.tid === "friend_seen_1").reviewReason, "reply_to_bot");
+
+    // 4. qq-mcp-stdio.mjs restricts page_num schema to 1..1
+    const stdioSource = await readFile(new URL("../modules/workbuddy-agent/qq-mcp-stdio.mjs", import.meta.url), "utf8");
+    assert.match(stdioSource, /name:\s*"read_qzone_feeds"[\s\S]*?minimum:\s*1,\s*maximum:\s*1/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

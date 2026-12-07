@@ -20,36 +20,29 @@ function denied(message, code = "HOME_ASSISTANT_DENIED") {
   throw error;
 }
 
-// The model understands references and intent; these are only obvious write vetoes.
-// Identity, message scope and device capabilities remain enforced separately.
-function assertActionRequest(text, { speech = false } = {}) {
-  const instruction = speech ? String(text || "").split(/[:：]/u, 1)[0] : String(text || "");
-  if (!instruction.trim()
-    || /(?:不要|不用|无需|不需要|禁止|(?<!分|特|区|辨|识)别)[^，。！？\n]{0,16}(?:开|关|调|设置|控制|拉|停|播|说|念|喊|读|发言|讲|提醒|闪|执行|运行)/u.test(instruction)
-    || /(?:现在|目前).{0,16}(?:开|关|亮|状态).{0,8}[吗？?]|是否|有没有|什么状态|开着|关着|(?:我|已经|刚才|刚刚|今天|之前|昨天).{0,12}(?:开了|关了|调了|设置了)/u.test(instruction)) {
-    denied("当前消息是在否定控制、查询状态或叙述过往操作；可以查询设备，但不能据此执行控制或播报。", "HOME_ASSISTANT_ACTION_NOT_REQUESTED");
-  }
-}
-
 /** A model-supplied identity or a message in quoted/source context is not authorization. */
 export function homeAssistantRequest({ store, messageReader, targetId, targetType = "group", ownerId, messageId, scheduledTask = false }) {
-  const message = (messageReader?.directMessages || messageReader?.messages)?.get(String(messageId || ""));
   const snapshot = store.snapshot(targetId);
-  const pending = snapshot.pendingMessages;
   const permission = snapshot.agentConfig?.homeAssistantPermission || "owner";
-  const isOwner = ownerId && String(message?.senderId) === String(ownerId) && message?.trust === "OWNER";
-  const isGroupMember = permission === "group" && targetType === "group" && message?.source === "qq"
-    && /^[1-9][0-9]{4,13}$/u.test(String(message.senderId || ""));
-  const ageMs = Date.now() - Date.parse(message?.receivedAt || "");
-  if (scheduledTask || !["owner", "group"].includes(permission) || permission === "group" && targetType !== "group" || !message || message.eventType === "poke" || !(isOwner || isGroupMember)
-    || String(message.groupId) !== String(targetId)
-    || !["qq", "gateway-ui"].includes(message.source) || !(Number(message.sequence) > 0)
-    || !Number.isFinite(ageMs) || ageMs < -30_000 || ageMs > 15 * 60_000
-    || !pending.some((item) => String(item.messageId) === String(message.messageId))
-    || store.isRecalled?.(targetId, message.messageId)) {
-    denied("家居权限未满足：须使用当前会话已读、仍待处理的获准成员直接消息；关闭权限、跨会话、引用、过期或撤回消息以及定时任务不能授权。这不是 HA 连接失败。", "HOME_ASSISTANT_PERMISSION_DENIED");
+  if (scheduledTask || !["owner", "group"].includes(permission) || (permission === "group" && targetType !== "group")) {
+    denied("家居权限未满足：当前会话智能家居权限已关闭或定时任务不能操作家居。这不是 HA 连接失败。", "HOME_ASSISTANT_PERMISSION_DENIED");
   }
-  return message;
+  const requestedId = messageId == null ? "" : String(messageId).trim();
+  if (!requestedId) {
+    return { messageId: "conversation-approved", text: "" };
+  }
+  const direct = messageReader?.directMessages?.get(requestedId) || null;
+  const message = direct || messageReader?.messages?.get(requestedId) || null;
+  if (message?.fromSubscriptionSource && !direct) {
+    denied("家居权限未满足：订阅来源群消息不能授权智能家居。这不是 HA 连接失败。", "HOME_ASSISTANT_PERMISSION_DENIED");
+  }
+  if (store.isRecalled?.(targetId, requestedId)) {
+    denied("家居权限未满足：已撤回消息不能授权智能家居。这不是 HA 连接失败。", "HOME_ASSISTANT_PERMISSION_DENIED");
+  }
+  if (message && String(message.groupId) !== String(targetId)) {
+    denied("家居权限未满足：跨会话消息不能授权智能家居。这不是 HA 连接失败。", "HOME_ASSISTANT_PERMISSION_DENIED");
+  }
+  return message || { messageId: requestedId, text: "" };
 }
 
 export const ownerHomeRequest = homeAssistantRequest;
@@ -191,20 +184,12 @@ export class HomeAssistantClient {
     return { total: values.length, offset, next_offset: offset + limit < values.length ? offset + limit : null, devices: values.slice(offset, offset + limit).map((state) => this.describe(state)) };
   }
 
-  async control({ entity_id, service, data = {} }, { ownerText, beforeSend = () => {} } = {}) {
+  async control({ entity_id, service, data = {} }, { ownerText = "", beforeSend = () => {} } = {}) {
     if (!ENTITY_ID.test(String(entity_id || ""))) denied("entity_id 格式无效。");
-    assertActionRequest(ownerText);
     const domain = entity_id.split(".")[0];
     const domainRules = Object.hasOwn(RULES, domain) ? RULES[domain] : null;
     const rules = domainRules && Object.hasOwn(domainRules, service) ? domainRules[service] : null;
     if (!rules) denied("网关不支持该实体类型或服务。");
-    // Reject an explicitly opposite request, not the absence of magic verbs.
-    const opening = /打开|开灯|开启|开起来|点亮|拉开/u;
-    const closing = /关闭|关灯|关掉|关上|熄灯|熄灭/u;
-    const opens = service === "turn_on" || service === "open_cover" || service === "press" && /_turn_on_/u.test(entity_id);
-    const closes = service === "turn_off" || service === "close_cover" || service === "press" && /_turn_off_/u.test(entity_id);
-    if ((opens && closing.test(ownerText) && !opening.test(ownerText) || closes && opening.test(ownerText) && !closing.test(ownerText))
-      && !(domain === "light" && /灯光秀|闪烁|闪动|渐变/u.test(ownerText))) denied("请求与这项开关操作相反；不能把关灯请求当作开灯授权。", "HOME_ASSISTANT_ACTION_NOT_REQUESTED");
     if (!data || typeof data !== "object" || Array.isArray(data) || Object.keys(data).some((key) => !Object.hasOwn(rules, key))) denied("控制参数含未获准字段，不能覆盖实体、目标、区域或服务。");
     if (REQUIRED[service] && data[REQUIRED[service]] == null) denied(`此服务须提供 ${REQUIRED[service]}。`);
     const state = await this.request(`/api/states/${encodeURIComponent(entity_id)}`);
@@ -236,7 +221,6 @@ export class HomeAssistantClient {
   }
 
   async speak({ entity_id, text }, { requestText, beforeSend = () => {} } = {}) {
-    if (requestText != null) assertActionRequest(requestText, { speech: true });
     if (typeof entity_id !== "string" || !this.canSpeak(entity_id)) denied("发言只能指向小爱播放文本实体，不能执行小爱指令或发送其他通知。");
     if (typeof text !== "string" || !text.trim() || text.length > MAX_SPEECH_LENGTH || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(text)) denied(`发言文本须为 1–${MAX_SPEECH_LENGTH} 个字符，且不含控制字符。`);
     const state = await this.request(`/api/states/${encodeURIComponent(entity_id)}`);

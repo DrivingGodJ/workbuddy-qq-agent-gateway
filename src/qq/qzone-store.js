@@ -76,10 +76,12 @@ export class QzoneStore {
     });
   }
 
-  claimAction(key, kind, detail = {}) {
+  claimAction(key, kind, detail = {}, { allowRetryFailed = false } = {}) {
     return this.enqueue(async () => {
       const id = String(key || "").trim();
-      if (!id || this.state.actions[id]) return false;
+      if (!id) return false;
+      const existing = this.state.actions[id];
+      if (existing && !(allowRetryFailed && existing.status === "failed")) return false;
       this.state.actions[id] = { kind, status: "attempted", at: this.nowIso(), ...detail };
       this.trim();
       await this.save();

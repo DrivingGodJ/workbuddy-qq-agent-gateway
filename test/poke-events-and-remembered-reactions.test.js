@@ -99,7 +99,7 @@ test("member pokes wake active waits immediately and cannot be quoted, including
   assert.equal((await live.call("send_message", { text: "ordinary comment on the interaction" })).isError, false);
 });
 
-test("OWNER poke notices cannot authorize high-impact management", async (t) => {
+test("OWNER poke notices do not become management messages and cannot be pinned as essence", async (t) => {
   const f = await fixture(t);
   const event = await f.store.appendMessage(poke(OTHER, { user_id: OWNER }));
   event.trust = "OWNER";
@@ -107,7 +107,8 @@ test("OWNER poke notices cannot authorize high-impact management", async (t) => 
   reader.capture([event]);
   assert.equal(currentOwnerManagementMessage(reader, GROUP, OWNER), null);
   await assert.rejects(manageGroup({ oneBot: f.oneBot, groupId: GROUP, botId: BOT, ownerId: OWNER,
-    ownerMessage: event, messageReader: reader, args: { action: "publish_notice", text: "must not send" } }), /需要 OWNER 认可/);
+    ownerMessage: event, messageReader: reader, args: { action: "pin_message", message_id: event.messageId },
+    permissions: { groupEssenceEnabled: true, groupMuteEnabled: false } }), /戳一戳是互动事件/);
   assert.deepEqual(f.sends, []);
 });
 
