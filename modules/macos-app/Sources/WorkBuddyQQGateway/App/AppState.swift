@@ -381,6 +381,7 @@ public final class AppState {
            (existing.envFileURL != nil || existing.hasHubLaunchAgent),
            (existing.hasColimaSnowlumaProfile || existing.hasSnowlumaContainer),
            colimaSnapshot?.containerRunning != true {
+            isWaitingForQQAutoLogin = true
             Task { [weak self] in
                 guard let self else { return }
                 self.statusBanner = "正在后台唤醒 Colima 虚拟机与 QQ 容器…"
@@ -389,18 +390,22 @@ public final class AppState {
                     self.colimaSnapshot = await self.supervisor.inspectColimaAndDocker()
                     await self.refreshNow()
                     if self.colimaSnapshot?.containerRunning == true && !self.isQQOneBotOnline {
-                        self.scheduleQQLoginCheckAfterStartup(graceSeconds: 10, autoOpenNoVNC: true)
-                    } else if self.statusBanner?.contains("Colima") == true {
-                        self.statusBanner = nil
+                        self.scheduleQQLoginCheckAfterStartup(graceSeconds: 18, autoOpenNoVNC: true)
+                    } else {
+                        self.isWaitingForQQAutoLogin = false
+                        if self.statusBanner?.contains("Colima") == true {
+                            self.statusBanner = nil
+                        }
                     }
                 } catch {
+                    self.isWaitingForQQAutoLogin = false
                     self.errorBanner = "自动启动 QQ 容器失败：\(error.localizedDescription)"
                 }
             }
         } else if !shouldPromptOnboarding,
                   colimaSnapshot?.containerRunning == true,
                   !isQQOneBotOnline {
-            scheduleQQLoginCheckAfterStartup(graceSeconds: 6, autoOpenNoVNC: true)
+            scheduleQQLoginCheckAfterStartup(graceSeconds: 12, autoOpenNoVNC: true)
         }
 
         Task { [weak self] in
@@ -517,7 +522,7 @@ public final class AppState {
         permissionSummary = await permissions.currentSummary()
     }
 
-    public func scheduleQQLoginCheckAfterStartup(graceSeconds: Int = 10, autoOpenNoVNC: Bool = true) {
+    public func scheduleQQLoginCheckAfterStartup(graceSeconds: Int = 18, autoOpenNoVNC: Bool = true) {
         qqLoginMonitorTask?.cancel()
         if isQQOneBotOnline {
             clearQQLoginPrompt()
@@ -656,7 +661,7 @@ public final class AppState {
         }
 
         consecutiveOfflineQQChecks += 1
-        guard consecutiveOfflineQQChecks >= 2,
+        guard consecutiveOfflineQQChecks >= 3,
               !qqLoginPromptDismissed,
               qqLoginPromptMode == nil,
               !isProbingQQOfflinePrompt else {

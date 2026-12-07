@@ -111,7 +111,7 @@ public sealed partial class MainWindow : Window
         {
             await runtime.ResumeSnowLumaAsync(startEngine: true);
             if (!hasSeenQqOnline && qqWarningAfter == DateTimeOffset.MaxValue)
-                qqWarningAfter = DateTimeOffset.UtcNow.AddSeconds(10);
+                qqWarningAfter = DateTimeOffset.UtcNow.AddSeconds(18);
             UpdateQqStartupBanner();
             if (QqStartupBanner.IsOpen) qqStartupTimer.Start();
             UpdateQqFastProbeTimer();
@@ -134,7 +134,7 @@ public sealed partial class MainWindow : Window
         var seconds = startingEngine ? 0 : Math.Max(0, (int)Math.Ceiling((qqWarningAfter - DateTimeOffset.UtcNow).TotalSeconds));
         QqStartupBanner.IsOpen = !quitting && !manuallyStopped && !qqOnline && settings.Configured
             && !string.IsNullOrWhiteSpace(settings.Image) && (startingEngine || seconds > 0);
-        QqStartupBanner.Message = startingEngine ? "正在启动容器…" : $"剩余约 {seconds} 秒";
+        QqStartupBanner.Message = startingEngine ? "正在启动容器…" : $"正在等待 QQ 自动登录（剩余约 {seconds} 秒）";
         if (!QqStartupBanner.IsOpen) qqStartupTimer.Stop();
         if (!startingEngine && seconds == 0 && !quitting && !qqOnline && !probingQq)
             _ = ProbeQqAsync();
@@ -298,7 +298,7 @@ public sealed partial class MainWindow : Window
     private async void OpenLoginClicked(object sender, RoutedEventArgs e) => await RunUiActionAsync(async () =>
     {
         await ShowLocalWebAsync(GatewayRuntime.VncUri, "QQ 登录桌面");
-        if (!quitting) await ProbeQqAsync(manual: false, bypassGrace: true);
+        if (!quitting) await ProbeQqAsync(manual: false, bypassGrace: false);
     });
     private async void ProbeLoginClicked(object sender, RoutedEventArgs e) => await ProbeQqAsync(true);
     private void DismissLoginBannerClicked(object sender, RoutedEventArgs e)
@@ -402,13 +402,13 @@ public sealed partial class MainWindow : Window
             bool pastGracePeriod = bypassGrace || DateTimeOffset.UtcNow >= qqWarningAfter;
             if (!pastGracePeriod)
                 missedQqChecks = 0;
-            else if (!hasSeenQqOnline)
-                missedQqChecks = Math.Max(missedQqChecks, 1);
-            else if (missedQqChecks < 2)
+            else if (missedQqChecks < 3)
                 missedQqChecks++;
 
+            bool startupTimedOut = !hasSeenQqOnline && pastGracePeriod && missedQqChecks >= 2;
+            bool midSessionDisconnected = hasSeenQqOnline && missedQqChecks >= 3;
             LoginBanner.IsOpen = !qqBannerDismissed && !string.IsNullOrWhiteSpace(settings.Image) &&
-                (manual || (pastGracePeriod && (!hasSeenQqOnline || missedQqChecks >= 2)));
+                (manual || startupTimedOut || midSessionDisconnected);
 
             if (manual)
                 ShowStatus("已刷新，QQ 尚未登录", "检测到 QQ 尚未上线，请打开 QQ 登录桌面确认。", InfoBarSeverity.Warning);

@@ -1579,13 +1579,17 @@ struct GatewayCoreTests {
         #expect(appState.isQQOneBotOnline == true)
         #expect(appState.qqLoginPromptMode == nil)
 
-        // Consecutive offline check #1 should not immediately pop warning banner
+        // Consecutive offline checks #1 and #2 should not immediately pop warning banner
         modeLock.withLock { $0 = "offline" }
         await appState.refreshQQLoginStatus()
         #expect(appState.isQQOneBotOnline == false)
         #expect(appState.qqLoginPromptMode == nil)
 
-        // Consecutive offline check #2 should probe container and raise QR prompt
+        await appState.refreshQQLoginStatus()
+        #expect(appState.isQQOneBotOnline == false)
+        #expect(appState.qqLoginPromptMode == nil)
+
+        // Consecutive offline check #3 should probe container and raise QR prompt
         await appState.refreshQQLoginStatus()
         #expect(appState.qqLoginPromptMode == .needsQRLogin)
 
