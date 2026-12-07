@@ -82,6 +82,23 @@ struct MainSplitView: View {
                 .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
                 .padding(.horizontal, 12)
                 .padding(.top, 8)
+            } else if appState.isWaitingForQQAutoLogin && !appState.isQQOneBotOnline {
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("正在等待 QQ 容器启动并检测自动登录…")
+                        .font(.callout)
+                    Spacer()
+                    Button("立即打开 QQ 登录桌面 (noVNC)") {
+                        appState.embeddedWebSheet = .noVNC
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+                .padding(10)
+                .background(Color.blue.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
             }
 
             ZStack {
@@ -162,8 +179,18 @@ struct MainSplitView: View {
                 Button {
                     Task { await appState.refreshNow(forceMetadata: true) }
                 } label: {
-                    Label("刷新", systemImage: "arrow.clockwise")
+                    if appState.isRefreshingWorkspace {
+                        HStack(spacing: 4) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("刷新中…")
+                        }
+                    } else {
+                        Label("刷新", systemImage: "arrow.clockwise")
+                    }
                 }
+                .disabled(appState.isRefreshingWorkspace)
+                .help("刷新网关会话、容器与 QQ 登录状态")
 
                 if appState.activeSection == .conversations {
                     Button {
@@ -184,7 +211,9 @@ struct MainSplitView: View {
                 .keyboardShortcut(",", modifiers: .command)
             }
         }
-        .sheet(item: $appState.embeddedWebSheet) { kind in
+        .sheet(item: $appState.embeddedWebSheet, onDismiss: {
+            Task { await appState.checkQQLoginStateNow() }
+        }) { kind in
             EmbeddedWebViewSheet(
                 kind: kind,
                 vncPassword: appState.keychain.read(account: .snowlumaVncPassword),

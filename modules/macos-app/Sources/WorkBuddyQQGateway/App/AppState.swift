@@ -153,6 +153,7 @@ public final class AppState {
     public var retryingTargetKeys: Set<String> = []
     public var retryingSubscriptionIds: Set<String> = []
     public var isRefreshingModels: Bool = false
+    public var isRefreshingWorkspace: Bool = false
     public var shouldPromptOnboarding: Bool = false
     public var hasCompletedInitialOnboarding: Bool = false
     public var requiresMandatoryOnboarding: Bool = false
@@ -166,7 +167,7 @@ public final class AppState {
 
     // Core dependencies
     public let keychain = KeychainStore()
-    public let apiClient = GatewayAPIClient()
+    public let apiClient: GatewayAPIClient
     public let eventStream = GatewayEventStream()
     public let detector = DeploymentDetector()
     public let supervisor: RuntimeSupervisor
@@ -188,6 +189,9 @@ public final class AppState {
     private var maintenanceTimerTask: Task<Void, Never>?
     private var qqStatusPollingTask: Task<Void, Never>?
     private var qqLoginMonitorTask: Task<Void, Never>?
+    private var qqLoginMonitorToken = UUID()
+    private var consecutiveOfflineQQChecks: Int = 0
+    private var isProbingQQOfflinePrompt: Bool = false
     private var streamCoalesceTask: Task<Void, Never>?
     private var pendingStreamState: GatewayState?
     private var pendingTargetUpdate: PendingTargetUpdateBatch?
@@ -196,7 +200,8 @@ public final class AppState {
 
     public init(
         userDefaults: UserDefaults = .standard,
-        supervisor: RuntimeSupervisor? = nil
+        supervisor: RuntimeSupervisor? = nil,
+        apiClient: GatewayAPIClient? = nil
     ) {
         self.userDefaults = userDefaults
         self.keepColimaRunningOnQuit = userDefaults.bool(forKey: Self.keepColimaRunningOnQuitKey)
@@ -207,6 +212,7 @@ public final class AppState {
         self.onboardingResumeStepRaw = (1...OnboardingStep.allCases.count).contains(storedResumeStep)
             ? storedResumeStep
             : OnboardingStep.detectMode.rawValue
+        self.apiClient = apiClient ?? GatewayAPIClient()
         self.supervisor = supervisor ?? RuntimeSupervisor(
             detector: detector,
             launchAgents: launchAgents,
@@ -383,8 +389,7 @@ public final class AppState {
                     self.colimaSnapshot = await self.supervisor.inspectColimaAndDocker()
                     await self.refreshNow()
                     if self.colimaSnapshot?.containerRunning == true && !self.isQQOneBotOnline {
-                        self.statusBanner = "QQ 容器已启动，正在检测 QQ 是否自动登录…"
-                        self.scheduleQQLoginCheckAfterStartup(graceSeconds: 22, autoOpenNoVNC: true)
+                        self.scheduleQQLoginCheckAfterStartup(graceSeconds: 10, autoOpenNoVNC: true)
                     } else if self.statusBanner?.contains("Colima") == true {
                         self.statusBanner = nil
                     }
@@ -395,8 +400,7 @@ public final class AppState {
         } else if !shouldPromptOnboarding,
                   colimaSnapshot?.containerRunning == true,
                   !isQQOneBotOnline {
-            statusBanner = "正在检测 QQ 自动登录状态…"
-            scheduleQQLoginCheckAfterStartup(graceSeconds: 15, autoOpenNoVNC: true)
+            scheduleQQLoginCheckAfterStartup(graceSeconds: 6, autoOpenNoVNC: true)
         }
 
         Task { [weak self] in
@@ -473,6 +477,10 @@ public final class AppState {
     }
 
     public func refreshNow(forceMetadata: Bool = false) async {
+        guard !isRefreshingWorkspace else { return }
+        isRefreshingWorkspace = true
+        defer { isRefreshingWorkspace = false }
+
         let revision = streamedStateRevision
         do {
             async let stateTask = apiClient.fetchState(refreshMetadata: forceMetadata)
@@ -493,28 +501,63 @@ public final class AppState {
         launchAgentStatus = await launchAgents.status()
         colimaSnapshot = await supervisor.inspectColimaAndDocker()
         await refreshPermissions()
+
+        if forceMetadata {
+            qqLoginMonitorTask?.cancel()
+            qqLoginMonitorToken = UUID()
+            isWaitingForQQAutoLogin = false
+            qqLoginPromptDismissed = false
+            await checkQQLoginStateNow(announceRefresh: true)
+        } else {
+            await refreshQQLoginStatus()
+        }
     }
 
     public func refreshPermissions() async {
         permissionSummary = await permissions.currentSummary()
     }
 
-    public func scheduleQQLoginCheckAfterStartup(graceSeconds: Int = 22, autoOpenNoVNC: Bool = true) {
+    public func scheduleQQLoginCheckAfterStartup(graceSeconds: Int = 10, autoOpenNoVNC: Bool = true) {
         qqLoginMonitorTask?.cancel()
         if isQQOneBotOnline {
             clearQQLoginPrompt()
             return
         }
 
+        let monitorToken = UUID()
+        qqLoginMonitorToken = monitorToken
+        isWaitingForQQAutoLogin = true
+        if statusBanner?.contains("自动登录") == true || statusBanner?.contains("正在后台唤醒 Colima") == true {
+            statusBanner = nil
+        }
+
+        let clampedGrace = max(0, graceSeconds)
         qqLoginMonitorTask = Task { [weak self] in
             guard let self else { return }
-            self.isWaitingForQQAutoLogin = true
-            do {
-                try await Task.sleep(for: .seconds(graceSeconds))
-            } catch {
-                return
+            defer {
+                if self.qqLoginMonitorToken == monitorToken {
+                    self.isWaitingForQQAutoLogin = false
+                }
             }
-            defer { self.isWaitingForQQAutoLogin = false }
+
+            let deadline = ContinuousClock.now + .seconds(clampedGrace)
+            while !Task.isCancelled && !self.shouldPromptOnboarding && !self.isQQOneBotOnline {
+                await self.refreshQQLoginStatus()
+                if Task.isCancelled || self.shouldPromptOnboarding || self.isQQOneBotOnline {
+                    break
+                }
+                let now = ContinuousClock.now
+                if now >= deadline {
+                    break
+                }
+                let remaining = now.duration(to: deadline)
+                let step = remaining < .milliseconds(1500) ? remaining : .milliseconds(1500)
+                do {
+                    try await Task.sleep(for: step)
+                } catch {
+                    return
+                }
+            }
 
             if Task.isCancelled || self.shouldPromptOnboarding || self.isQQOneBotOnline {
                 return
@@ -542,24 +585,100 @@ public final class AppState {
     }
 
     public func checkQQLoginStateNow() async {
+        await checkQQLoginStateNow(announceRefresh: false)
+    }
+
+    private func checkQQLoginStateNow(announceRefresh: Bool) async {
+        qqLoginMonitorTask?.cancel()
+        qqLoginMonitorToken = UUID()
+        isWaitingForQQAutoLogin = false
+        qqLoginPromptDismissed = false
         await refreshQQLoginStatus()
         if isQQOneBotOnline {
-            let nickname = qqLoginStatus?.login?.nickname ?? "在线"
-            statusBanner = "QQ 小号已上线（\(nickname)）。"
+            let nickname = qqLoginStatus?.login?.nickname.flatMap { $0.isEmpty ? nil : $0 } ?? "在线"
+            statusBanner = announceRefresh
+                ? "已刷新状态，QQ 小号已在线（\(nickname)）。"
+                : "QQ 小号已上线（\(nickname)）。"
             return
         }
         let probe = await supervisor.inspectQQSavedLoginState()
-        guard probe.containerRunning, !isQQOneBotOnline else { return }
-        qqLoginPromptMode = probe.hasSavedLoginProfile ? .needsAutoLoginCheck : .needsQRLogin
-        qqLoginPromptDismissed = false
+        guard !Task.isCancelled else { return }
+        if isQQOneBotOnline {
+            let nickname = qqLoginStatus?.login?.nickname.flatMap { $0.isEmpty ? nil : $0 } ?? "在线"
+            statusBanner = announceRefresh
+                ? "已刷新状态，QQ 小号已在线（\(nickname)）。"
+                : "QQ 小号已上线（\(nickname)）。"
+            return
+        }
+        if statusBanner?.contains("自动登录") == true || statusBanner?.contains("正在后台唤醒 Colima") == true {
+            statusBanner = nil
+        }
+        if probe.containerRunning {
+            qqLoginPromptMode = probe.hasSavedLoginProfile ? .needsAutoLoginCheck : .needsQRLogin
+            qqLoginPromptDismissed = false
+            if announceRefresh {
+                statusBanner = probe.hasSavedLoginProfile
+                    ? "已刷新状态，检测到 QQ 尚未登录（请勾选「自动登录」并登录）。"
+                    : "已刷新状态，检测到 QQ 小号尚未登录（请打开 QQ 登录桌面扫码）。"
+            }
+        } else {
+            qqLoginPromptMode = nil
+            if announceRefresh {
+                statusBanner = "已刷新状态，SnowLuma QQ 容器尚未运行。"
+            }
+        }
     }
 
-    private func syncQQLoginPrompt() {
+    private func syncQQLoginPrompt() async {
         if isQQOneBotOnline {
+            consecutiveOfflineQQChecks = 0
             clearQQLoginPrompt()
-            if statusBanner?.contains("自动登录") == true || statusBanner?.contains("正在后台唤醒 Colima") == true {
+            if statusBanner?.contains("自动登录") == true
+                || statusBanner?.contains("正在后台唤醒 Colima") == true
+                || statusBanner?.contains("尚未登录") == true {
                 statusBanner = nil
             }
+            return
+        }
+
+        let isHubConnected: Bool
+        if case .connected = connectionStatus {
+            isHubConnected = true
+        } else {
+            isHubConnected = false
+        }
+
+        guard !shouldPromptOnboarding,
+              !isWaitingForQQAutoLogin,
+              (colimaSnapshot?.containerRunning == true || isHubConnected) else {
+            consecutiveOfflineQQChecks = 0
+            return
+        }
+
+        consecutiveOfflineQQChecks += 1
+        guard consecutiveOfflineQQChecks >= 2,
+              !qqLoginPromptDismissed,
+              qqLoginPromptMode == nil,
+              !isProbingQQOfflinePrompt else {
+            return
+        }
+
+        isProbingQQOfflinePrompt = true
+        defer { isProbingQQOfflinePrompt = false }
+
+        let probe = await supervisor.inspectQQSavedLoginState()
+        guard !Task.isCancelled,
+              !isQQOneBotOnline,
+              !shouldPromptOnboarding,
+              !isWaitingForQQAutoLogin,
+              !qqLoginPromptDismissed,
+              qqLoginPromptMode == nil else {
+            return
+        }
+        if probe.containerRunning {
+            qqLoginPromptMode = probe.hasSavedLoginProfile ? .needsAutoLoginCheck : .needsQRLogin
+        } else {
+            consecutiveOfflineQQChecks = 0
         }
     }
 
@@ -872,14 +991,14 @@ public final class AppState {
         }
     }
 
-    private func refreshQQLoginStatus() async {
+    func refreshQQLoginStatus() async {
         var status = try? await apiClient.fetchQQLoginStatus()
         if status == nil, case .freshInstall = deploymentMode, onboarding.currentStep == .qqScanAndOneBot {
             status = await onboarding.probeLocalQQLogin()
         }
         guard !Task.isCancelled else { return }
         qqLoginStatus = status
-        syncQQLoginPrompt()
+        await syncQQLoginPrompt()
     }
 
     private var hasPendingStreamUpdates: Bool {

@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 @testable import WorkBuddyQQGateway
 
@@ -1392,4 +1393,328 @@ struct GatewayCoreTests {
         #expect(orchestrator.lastError == nil)
         #expect(orchestrator.commandLogs.contains { $0.contains("v2.189.0") })
     }
+
+    @Test("AppState manual refresh cancels pending wait and updates QQ login prompt & banners")
+    @MainActor
+    func appStateManualRefreshProbesQQAndUpdatesBanners() async throws {
+        let port = 49101
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("swift-qq-refresh-\(UUID().uuidString)", isDirectory: true)
+        let binDir = tempRoot.appendingPathComponent(".local/bin", isDirectory: true)
+        let launchDir = tempRoot.appendingPathComponent("Library/LaunchAgents", isDirectory: true)
+        try fm.createDirectory(at: binDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: launchDir, withIntermediateDirectories: true)
+        defer {
+            MockGatewayURLProtocol.unregister(port: port)
+            try? fm.removeItem(at: tempRoot)
+        }
+
+        for tool in ["colima", "docker"] {
+            let binURL = binDir.appendingPathComponent(tool)
+            try Data("#!/bin/sh\nexit 0\n".utf8).write(to: binURL)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binURL.path)
+        }
+
+        let onlineFlag = OSAllocatedUnfairLock<Bool>(initialState: false)
+        MockGatewayURLProtocol.register(port: port) { url in
+            let abs = url.absoluteString
+            let payload: String
+            if abs.contains("/api/state") {
+                payload = #"{"version":5}"#
+            } else if abs.contains("/api/maintenance") {
+                payload = #"{"ok":true}"#
+            } else if abs.contains("/api/qq/login-status") {
+                if onlineFlag.withLock({ $0 }) {
+                    payload = #"{"ok":true,"login":{"user_id":100000002,"nickname":"测试小号"},"status":{"online":true,"good":true}}"#
+                } else {
+                    payload = #"{"ok":false,"error":"offline"}"#
+                }
+            } else {
+                payload = #"{}"#
+            }
+            return (200, Data(payload.utf8))
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockGatewayURLProtocol.self]
+        let apiClient = GatewayAPIClient(
+            baseURL: URL(string: "http://127.0.0.1:\(port)")!,
+            token: "test-token",
+            session: URLSession(configuration: config)
+        )
+
+        let keychain = KeychainStore(serviceName: "TestQQRefresh-\(UUID().uuidString)")
+        let detector = DeploymentDetector(
+            fileManager: fm,
+            homeDirectory: tempRoot,
+            launchAgentsDirectory: launchDir,
+            keychain: keychain,
+            bundleResourceURL: nil,
+            candidateProjectDirectories: []
+        )
+        let launchAgents = LaunchAgentManager(fileManager: fm, homeDirectory: tempRoot, launchAgentsDirectory: launchDir)
+        let supervisor = RuntimeSupervisor(
+            fileManager: fm,
+            runner: MockQQDetectRunner(containerRunning: true, hasSavedLoginProfile: true),
+            detector: detector,
+            launchAgents: launchAgents,
+            keychain: keychain
+        )
+
+        let suiteName = "WorkBuddyQQGatewayTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let appState = AppState(userDefaults: defaults, supervisor: supervisor, apiClient: apiClient)
+        appState.scheduleQQLoginCheckAfterStartup(graceSeconds: 10, autoOpenNoVNC: false)
+        appState.qqLoginPromptDismissed = true
+        #expect(appState.isWaitingForQQAutoLogin == true)
+
+        await appState.refreshNow(forceMetadata: true)
+
+        #expect(appState.isRefreshingWorkspace == false)
+        #expect(appState.isWaitingForQQAutoLogin == false)
+        #expect(appState.qqLoginPromptDismissed == false)
+        #expect(appState.qqLoginPromptMode == .needsAutoLoginCheck)
+        #expect(appState.statusBanner?.contains("已刷新状态") == true)
+        #expect(appState.statusBanner?.contains("尚未登录") == true)
+
+        onlineFlag.withLock { $0 = true }
+        await appState.refreshNow(forceMetadata: true)
+
+        #expect(appState.isQQOneBotOnline == true)
+        #expect(appState.qqLoginPromptMode == nil)
+        #expect(appState.statusBanner?.contains("已刷新状态") == true)
+        #expect(appState.statusBanner?.contains("测试小号") == true)
+    }
+
+    @Test("AppState detects consecutive runtime QQ drops and exits startup wait early on login")
+    @MainActor
+    func appStateConsecutiveOfflineDetectionAndEarlyExit() async throws {
+        let port = 49102
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("swift-qq-offline-\(UUID().uuidString)", isDirectory: true)
+        let binDir = tempRoot.appendingPathComponent(".local/bin", isDirectory: true)
+        let launchDir = tempRoot.appendingPathComponent("Library/LaunchAgents", isDirectory: true)
+        try fm.createDirectory(at: binDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: launchDir, withIntermediateDirectories: true)
+        defer {
+            MockGatewayURLProtocol.unregister(port: port)
+            try? fm.removeItem(at: tempRoot)
+        }
+
+        for tool in ["colima", "docker"] {
+            let binURL = binDir.appendingPathComponent(tool)
+            try Data("#!/bin/sh\nexit 0\n".utf8).write(to: binURL)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binURL.path)
+        }
+
+        let probeCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let modeLock = OSAllocatedUnfairLock<String>(initialState: "online")
+        MockGatewayURLProtocol.register(port: port) { _ in
+            let currentMode = modeLock.withLock { $0 }
+            let count = probeCount.withLock { val -> Int in
+                val += 1
+                return val
+            }
+            let online: Bool
+            switch currentMode {
+            case "online":
+                online = true
+            case "offline":
+                online = false
+            case "onlineAfterFirstPoll":
+                online = count >= 2
+            default:
+                online = false
+            }
+            let payload = online
+                ? #"{"ok":true,"login":{"user_id":100000002,"nickname":"秒连"},"status":{"online":true,"good":true}}"#
+                : #"{"ok":false,"error":"offline"}"#
+            return (200, Data(payload.utf8))
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockGatewayURLProtocol.self]
+        let apiClient = GatewayAPIClient(
+            baseURL: URL(string: "http://127.0.0.1:\(port)")!,
+            token: "test-token",
+            session: URLSession(configuration: config)
+        )
+
+        let keychain = KeychainStore(serviceName: "TestQQOffline-\(UUID().uuidString)")
+        let detector = DeploymentDetector(
+            fileManager: fm,
+            homeDirectory: tempRoot,
+            launchAgentsDirectory: launchDir,
+            keychain: keychain,
+            bundleResourceURL: nil,
+            candidateProjectDirectories: []
+        )
+        let launchAgents = LaunchAgentManager(fileManager: fm, homeDirectory: tempRoot, launchAgentsDirectory: launchDir)
+        let supervisor = RuntimeSupervisor(
+            fileManager: fm,
+            runner: MockQQDetectRunner(containerRunning: true, hasSavedLoginProfile: false),
+            detector: detector,
+            launchAgents: launchAgents,
+            keychain: keychain
+        )
+
+        let suiteName = "WorkBuddyQQGatewayTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let appState = AppState(userDefaults: defaults, supervisor: supervisor, apiClient: apiClient)
+        appState.colimaSnapshot = ColimaDockerSnapshot(
+            colimaInstalled: true,
+            dockerInstalled: true,
+            colimaRunning: true,
+            containerExists: true,
+            containerRunning: true,
+            statusMessage: "SnowLuma 容器运行正常"
+        )
+
+        // Online baseline
+        await appState.refreshQQLoginStatus()
+        #expect(appState.isQQOneBotOnline == true)
+        #expect(appState.qqLoginPromptMode == nil)
+
+        // Consecutive offline check #1 should not immediately pop warning banner
+        modeLock.withLock { $0 = "offline" }
+        await appState.refreshQQLoginStatus()
+        #expect(appState.isQQOneBotOnline == false)
+        #expect(appState.qqLoginPromptMode == nil)
+
+        // Consecutive offline check #2 should probe container and raise QR prompt
+        await appState.refreshQQLoginStatus()
+        #expect(appState.qqLoginPromptMode == .needsQRLogin)
+
+        // Recovering online clears prompt
+        modeLock.withLock { $0 = "online" }
+        await appState.refreshQQLoginStatus()
+        #expect(appState.isQQOneBotOnline == true)
+        #expect(appState.qqLoginPromptMode == nil)
+        #expect(appState.qqLoginPromptDismissed == false)
+
+        // Reset offline before testing early-exit startup polling
+        modeLock.withLock { $0 = "offline" }
+        await appState.refreshQQLoginStatus()
+        #expect(appState.isQQOneBotOnline == false)
+
+        probeCount.withLock { $0 = 0 }
+        modeLock.withLock { $0 = "onlineAfterFirstPoll" }
+        appState.scheduleQQLoginCheckAfterStartup(graceSeconds: 10, autoOpenNoVNC: true)
+        #expect(appState.isWaitingForQQAutoLogin == true)
+
+        for _ in 0..<120 {
+            if !appState.isWaitingForQQAutoLogin && appState.isQQOneBotOnline {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(appState.isQQOneBotOnline == true)
+        #expect(appState.isWaitingForQQAutoLogin == false)
+        #expect(appState.qqLoginPromptMode == nil)
+        #expect(appState.embeddedWebSheet == nil)
+
+        // Timeout path opens noVNC when still offline after grace window
+        modeLock.withLock { $0 = "offline" }
+        await appState.refreshQQLoginStatus()
+        appState.scheduleQQLoginCheckAfterStartup(graceSeconds: 0, autoOpenNoVNC: true)
+        for _ in 0..<60 {
+            if !appState.isWaitingForQQAutoLogin && appState.qqLoginPromptMode != nil {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(appState.isWaitingForQQAutoLogin == false)
+        #expect(appState.qqLoginPromptMode == .needsQRLogin)
+        #expect(appState.embeddedWebSheet == .noVNC)
+    }
+}
+
+private actor MockQQDetectRunner: CommandRunning {
+    let containerRunning: Bool
+    let hasSavedLoginProfile: Bool
+
+    init(containerRunning: Bool, hasSavedLoginProfile: Bool) {
+        self.containerRunning = containerRunning
+        self.hasSavedLoginProfile = hasSavedLoginProfile
+    }
+
+    func run(
+        executable: String,
+        arguments: [String],
+        currentDirectory: URL?,
+        extraEnv: [String: String],
+        timeoutSeconds: TimeInterval?
+    ) async throws -> CommandResult {
+        if arguments.contains("inspect") {
+            return CommandResult(
+                exitCode: containerRunning ? 0 : 1,
+                stdout: containerRunning ? "true\n" : "false\n",
+                stderr: ""
+            )
+        }
+        if arguments.contains("exec") {
+            guard containerRunning else {
+                return CommandResult(exitCode: 1, stdout: "", stderr: "container not running")
+            }
+            return CommandResult(
+                exitCode: 0,
+                stdout: hasSavedLoginProfile ? "saved\n" : "fresh\n",
+                stderr: ""
+            )
+        }
+        return CommandResult(exitCode: 0, stdout: "", stderr: "")
+    }
+}
+
+private final class MockGatewayURLProtocol: URLProtocol, @unchecked Sendable {
+    typealias Handler = @Sendable (URL) throws -> (Int, Data)
+    private static let handlers = OSAllocatedUnfairLock<[Int: Handler]>(initialState: [:])
+
+    static func register(port: Int, handler: @escaping Handler) {
+        handlers.withLock { $0[port] = handler }
+    }
+
+    static func unregister(port: Int) {
+        handlers.withLock { $0.removeValue(forKey: port) }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        true
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        guard let url = request.url, let port = url.port else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        let handler = Self.handlers.withLock { $0[port] }
+        guard let handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
+            return
+        }
+        do {
+            let (statusCode, data) = try handler(url)
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: statusCode,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
 }

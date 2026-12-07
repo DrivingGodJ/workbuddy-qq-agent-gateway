@@ -978,9 +978,11 @@ public sealed partial class MainWindow
         toolbar.Children.Add(Button("完成", () => { window.Close(); return Task.CompletedTask; }));
         content.Children.Add(toolbar);
         content.Children.Add(status);
+        var closed = new TaskCompletionSource();
+        window.Closed += (_, _) => closed.TrySetResult();
         DesktopPageChrome.SetContent(window, content, 550, 320);
         window.Activate();
-        return Task.CompletedTask;
+        return closed.Task;
     }
 
     private static void Copy(string value)

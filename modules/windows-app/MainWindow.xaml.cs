@@ -15,12 +15,15 @@ public sealed partial class MainWindow : Window
     private readonly GatewayRuntime runtime;
     private readonly DispatcherTimer monitor = new() { Interval = TimeSpan.FromSeconds(12) };
     private readonly DispatcherTimer qqStartupTimer = new() { Interval = TimeSpan.FromSeconds(1) };
+    private readonly DispatcherTimer qqFastProbeTimer = new() { Interval = TimeSpan.FromSeconds(2) };
     private TrayIcon? tray;
     private bool workspaceReady, dialogOpen, starting, checking, quitting, manuallyStopped;
     private string? lastConnectError;
     private bool qqBannerDismissed;
     private DateTimeOffset qqWarningAfter = DateTimeOffset.MaxValue;
     private int missedQqChecks;
+    private bool probingQq, hasSeenQqOnline, refreshing;
+    private Task? activeQqProbe;
     private bool updatingDispatchSwitch, savingDispatch;
     private int monitorTicks;
     private string activeTab = "conversationsTabButton";
@@ -46,6 +49,7 @@ public sealed partial class MainWindow : Window
         AppWindow.Closing += OnClosing;
         monitor.Tick += async (_, _) => await MonitorAsync();
         qqStartupTimer.Tick += (_, _) => UpdateQqStartupBanner();
+        qqFastProbeTimer.Tick += async (_, _) => await ProbeQqAsync();
         LoginBanner.Closed += (_, e) =>
         {
             if (e.Reason == InfoBarCloseReason.CloseButton) qqBannerDismissed = true;
@@ -106,16 +110,19 @@ public sealed partial class MainWindow : Window
         try
         {
             await runtime.ResumeSnowLumaAsync(startEngine: true);
-            qqWarningAfter = DateTimeOffset.UtcNow.AddSeconds(25);
+            if (!hasSeenQqOnline && qqWarningAfter == DateTimeOffset.MaxValue)
+                qqWarningAfter = DateTimeOffset.UtcNow.AddSeconds(10);
             UpdateQqStartupBanner();
             if (QqStartupBanner.IsOpen) qqStartupTimer.Start();
+            UpdateQqFastProbeTimer();
             if (!quitting) await ProbeQqAsync();
         }
         catch (Exception error)
         {
             if (quitting) return;
-            qqWarningAfter = DateTimeOffset.UtcNow;
+            if (qqWarningAfter > DateTimeOffset.UtcNow) qqWarningAfter = DateTimeOffset.UtcNow;
             UpdateQqStartupBanner();
+            UpdateQqFastProbeTimer();
             WindowsDependencySetup.Log(Path.Combine(GatewayRuntime.LogsDirectory, "docker-lifecycle.log"), error.Message);
             ShowStatus("SnowLuma 自动启动失败", error.Message, InfoBarSeverity.Warning);
         }
@@ -129,6 +136,21 @@ public sealed partial class MainWindow : Window
             && !string.IsNullOrWhiteSpace(settings.Image) && (startingEngine || seconds > 0);
         QqStartupBanner.Message = startingEngine ? "正在启动容器…" : $"剩余约 {seconds} 秒";
         if (!QqStartupBanner.IsOpen) qqStartupTimer.Stop();
+        if (!startingEngine && seconds == 0 && !quitting && !qqOnline && !probingQq)
+            _ = ProbeQqAsync();
+    }
+
+    private void UpdateQqFastProbeTimer()
+    {
+        bool shouldRun = !qqOnline && settings.Configured && runtime.Running && !quitting && !manuallyStopped;
+        if (shouldRun)
+        {
+            if (!qqFastProbeTimer.IsEnabled) qqFastProbeTimer.Start();
+        }
+        else if (qqFastProbeTimer.IsEnabled)
+        {
+            qqFastProbeTimer.Stop();
+        }
     }
 
     private void ShowSetup()
@@ -170,6 +192,7 @@ public sealed partial class MainWindow : Window
             SetupBanner.IsOpen = false;
             StatusBanner.IsOpen = false;
             _ = RefreshIntegrationAvailabilityAsync();
+            UpdateQqFastProbeTimer();
             await ProbeQqAsync();
         }
         catch (Exception error)
@@ -242,14 +265,41 @@ public sealed partial class MainWindow : Window
 
     private async void RefreshClicked(object sender, RoutedEventArgs e)
     {
-        if (runtime.Running) await RefreshWorkspaceAsync(true);
-        else if (settings.Configured) { manuallyStopped = false; await ConnectAsync(); }
+        if (refreshing || quitting) return;
+        refreshing = true;
+        RefreshButton.IsEnabled = false;
+        RefreshButton.Label = "刷新中";
+        try
+        {
+            if (runtime.Running)
+            {
+                await RefreshWorkspaceAsync(true);
+                _ = RefreshIntegrationAvailabilityAsync();
+                await ProbeQqAsync(manual: true);
+            }
+            else if (settings.Configured)
+            {
+                manuallyStopped = false;
+                await ConnectAsync();
+                if (runtime.Running && !quitting) await ProbeQqAsync(manual: true);
+            }
+        }
+        finally
+        {
+            refreshing = false;
+            RefreshButton.IsEnabled = true;
+            RefreshButton.Label = "刷新";
+        }
     }
 
     private async void PreferencesClicked(object sender, RoutedEventArgs e) => await RunUiActionAsync(() => OpenSettingsAsync(0));
     private async void OnboardingClicked(object sender, RoutedEventArgs e) => await RunUiActionAsync(OpenOnboardingAsync);
     private void DismissSetupBannerClicked(object sender, RoutedEventArgs e) => SetupBanner.IsOpen = false;
-    private async void OpenLoginClicked(object sender, RoutedEventArgs e) => await RunUiActionAsync(() => ShowLocalWebAsync(GatewayRuntime.VncUri, "QQ 登录桌面"));
+    private async void OpenLoginClicked(object sender, RoutedEventArgs e) => await RunUiActionAsync(async () =>
+    {
+        await ShowLocalWebAsync(GatewayRuntime.VncUri, "QQ 登录桌面");
+        if (!quitting) await ProbeQqAsync(manual: false, bypassGrace: true);
+    });
     private async void ProbeLoginClicked(object sender, RoutedEventArgs e) => await ProbeQqAsync(true);
     private void DismissLoginBannerClicked(object sender, RoutedEventArgs e)
     {
@@ -280,33 +330,98 @@ public sealed partial class MainWindow : Window
         {
             checking = false;
             UpdateConnectionPill();
+            UpdateQqFastProbeTimer();
             UpdateServiceStatusBar();
         }
     }
 
-    private async Task ProbeQqAsync(bool manual = false)
+    private Task ProbeQqAsync(bool manual = false, bool bypassGrace = false)
     {
-        if (!settings.Configured || !runtime.Running || quitting) return;
+        if (!settings.Configured || !runtime.Running || quitting) return Task.CompletedTask;
+        if (activeQqProbe is { IsCompleted: false } current)
+        {
+            if (!manual && !bypassGrace) return Task.CompletedTask;
+            return RunAfterActiveProbeAsync(current, manual, bypassGrace);
+        }
+        var task = ProbeQqCoreAsync(manual, bypassGrace);
+        activeQqProbe = task;
+        return task;
+    }
+
+    private async Task RunAfterActiveProbeAsync(Task previous, bool manual, bool bypassGrace)
+    {
+        try { await previous; } catch { }
+        if (quitting || !settings.Configured || !runtime.Running) return;
+        if (activeQqProbe is { IsCompleted: false } current)
+        {
+            try { await current; } catch { }
+            if (quitting || !settings.Configured || !runtime.Running) return;
+        }
+        var task = ProbeQqCoreAsync(manual, bypassGrace);
+        activeQqProbe = task;
+        await task;
+    }
+
+    private async Task ProbeQqCoreAsync(bool manual, bool bypassGrace)
+    {
+        probingQq = true;
         try
         {
+            if (manual || bypassGrace)
+            {
+                if (qqWarningAfter > DateTimeOffset.UtcNow) qqWarningAfter = DateTimeOffset.UtcNow;
+                qqBannerDismissed = false;
+                UpdateQqStartupBanner();
+            }
+
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
             var login = await runtime.ApiAsync("/api/qq/login-status", cancellation: deadline.Token);
             var online = login.TryGetProperty("ok", out var flag) && flag.ValueKind == JsonValueKind.True;
             qqOnline = online;
+
+            if (online)
+            {
+                hasSeenQqOnline = true;
+                missedQqChecks = 0;
+                qqBannerDismissed = false;
+                if (qqWarningAfter > DateTimeOffset.UtcNow) qqWarningAfter = DateTimeOffset.UtcNow;
+                LoginBanner.IsOpen = false;
+                UpdateQqStartupBanner();
+                UpdateQqFastProbeTimer();
+                UpdateServiceStatusBar();
+                QueueRender();
+                if (manual) ShowStatus("已刷新，QQ 已上线", "OneBot 已连通。", InfoBarSeverity.Success);
+                return;
+            }
+
             UpdateQqStartupBanner();
+            UpdateQqFastProbeTimer();
+            UpdateServiceStatusBar();
             QueueRender();
-            if (manual) qqBannerDismissed = false;
-            bool pastGracePeriod = DateTimeOffset.UtcNow >= qqWarningAfter;
-            if (online || !pastGracePeriod) missedQqChecks = 0;
-            else if (missedQqChecks < 2) missedQqChecks++;
-            LoginBanner.IsOpen = !online && (manual || missedQqChecks >= 2) &&
-                !qqBannerDismissed && !string.IsNullOrWhiteSpace(settings.Image);
-            if (online) qqBannerDismissed = false;
-            if (manual && online) ShowStatus("QQ 已上线", "OneBot 已连通。", InfoBarSeverity.Success);
+
+            bool pastGracePeriod = bypassGrace || DateTimeOffset.UtcNow >= qqWarningAfter;
+            if (!pastGracePeriod)
+                missedQqChecks = 0;
+            else if (!hasSeenQqOnline)
+                missedQqChecks = Math.Max(missedQqChecks, 1);
+            else if (missedQqChecks < 2)
+                missedQqChecks++;
+
+            LoginBanner.IsOpen = !qqBannerDismissed && !string.IsNullOrWhiteSpace(settings.Image) &&
+                (manual || (pastGracePeriod && (!hasSeenQqOnline || missedQqChecks >= 2)));
+
+            if (manual)
+                ShowStatus("已刷新，QQ 尚未登录", "检测到 QQ 尚未上线，请打开 QQ 登录桌面确认。", InfoBarSeverity.Warning);
         }
         catch (Exception error)
         {
             if (manual) ShowStatus("QQ 状态检测失败", error.Message, InfoBarSeverity.Warning);
+        }
+        finally
+        {
+            probingQq = false;
+            UpdateQqFastProbeTimer();
+            UpdateServiceStatusBar();
         }
     }
 
@@ -329,6 +444,7 @@ public sealed partial class MainWindow : Window
         quitting = true;
         monitor.Stop();
         qqStartupTimer.Stop();
+        qqFastProbeTimer.Stop();
         liveEvents?.Cancel();
         await Task.Yield();
         Window? exitWindow = null;
@@ -395,6 +511,8 @@ public sealed partial class MainWindow : Window
         if (desktopDisposed) return;
         desktopDisposed = true;
         monitor.Stop();
+        qqStartupTimer.Stop();
+        qqFastProbeTimer.Stop();
         liveEvents?.Cancel();
         tray?.Dispose();
         runtime.Dispose();

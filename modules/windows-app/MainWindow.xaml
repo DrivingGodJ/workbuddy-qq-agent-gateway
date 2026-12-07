@@ -49,7 +49,7 @@
                     </StackPanel>
                 </Button>
             </AppBarElementContainer>
-            <AppBarButton Icon="Refresh" Label="刷新" Click="RefreshClicked" />
+            <AppBarButton x:Name="RefreshButton" Icon="Refresh" Label="刷新" Click="RefreshClicked" />
             <AppBarButton x:Name="InspectorButton" Icon="View" Label="收起操作栏" Click="InspectorClicked" IsEnabled="False" />
             <AppBarButton Icon="Setting" Label="设置" Click="PreferencesClicked" />
         </CommandBar>
@@ -65,7 +65,11 @@
             </StackPanel>
         </InfoBar>
         <StackPanel Grid.Row="2" Margin="14,0,14,0">
-            <InfoBar x:Name="QqStartupBanner" IsClosable="False" Title="正在等待 QQ 启动" />
+            <InfoBar x:Name="QqStartupBanner" IsClosable="False" Title="正在等待 QQ 启动">
+                <InfoBar.ActionButton>
+                    <Button Content="立即打开 QQ 登录桌面" Click="OpenLoginClicked" />
+                </InfoBar.ActionButton>
+            </InfoBar>
             <InfoBar x:Name="LoginBanner" Severity="Warning" Title="QQ 小号尚未登录">
                 <InfoBar.ActionButton>
                     <Button Content="打开 QQ 登录桌面 (noVNC)" Click="OpenLoginClicked" Style="{StaticResource AccentButtonStyle}" />
