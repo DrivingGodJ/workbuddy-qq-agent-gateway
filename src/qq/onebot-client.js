@@ -549,11 +549,31 @@ export class OneBotClient {
     });
   }
 
-  async commentQzone({ uin, tid, content, commentId = "", commentUin = "", replyUin = "", replyName = "" }) {
+  async getQzoneMsgDetail({ uin = "", tid, pos = 0, num = 20 } = {}) {
+    const feedTid = String(tid || "").trim();
+    if (!feedTid) throw new Error("Qzone tid is required");
+    const payload = {
+      tid: feedTid,
+      pos: Math.max(0, Math.floor(Number(pos) || 0)),
+      num: Math.max(1, Math.min(50, Math.floor(Number(num) || 20)))
+    };
+    const targetUin = String(uin || "").trim();
+    if (/^\d{5,14}$/.test(targetUin)) payload.target_uin = targetUin;
+    const result = await this.requestQzone("/get_qzone_msg_detail", payload);
+    return result.data && typeof result.data === "object" ? result.data : {};
+  }
+
+  async commentQzone({ uin, tid, content, commentId = "", commentUin = "", replyUin = "", replyName = "", isNestedReply = null, targetNickname = "" }) {
     const targetUin = requireNumericQqId(uin, "user id");
     const feedTid = String(tid || "");
     const text = String(content || "");
-    const replyCommentId = String(commentId || "").trim();
+    const replyCommentId = String(commentId ?? "").trim();
+    const normalizedCommentUin = String(commentUin ?? "").trim();
+    const normalizedReplyUin = String(replyUin ?? "").trim();
+    const normalizedReplyName = String(replyName ?? "").trim();
+    const fallbackTargetName = String(targetNickname || normalizedReplyName || "").trim();
+    const fallbackContent = fallbackTargetName ? `回复 ${fallbackTargetName}：${text}` : text;
+
     if (!replyCommentId) {
       return this.requestQzone("/comment_qzone", {
         target_uin: targetUin,
@@ -561,23 +581,33 @@ export class OneBotClient {
         content: text
       });
     }
+    if (!/^\d{5,14}$/.test(normalizedCommentUin)) {
+      return this.requestQzone("/comment_qzone", {
+        target_uin: targetUin,
+        tid: feedTid,
+        content: fallbackContent
+      });
+    }
+
     const payload = {
       target_uin: targetUin,
       tid: feedTid,
       content: text,
-      comment_id: replyCommentId
+      comment_id: replyCommentId,
+      comment_uin: Number(normalizedCommentUin)
     };
-    const normalizedCommentUin = String(commentUin || "").trim();
-    if (/^\d{5,14}$/.test(normalizedCommentUin)) payload.comment_uin = Number(normalizedCommentUin);
-    const normalizedReplyUin = String(replyUin || "").trim();
-    if (/^\d{5,14}$/.test(normalizedReplyUin)) payload.reply_uin = Number(normalizedReplyUin);
-    const normalizedReplyName = String(replyName || "").trim();
-    if (normalizedReplyName) payload.reply_name = normalizedReplyName;
+    const includeNestedTarget = isNestedReply !== false
+      && /^\d{5,14}$/.test(normalizedReplyUin)
+      && Boolean(normalizedReplyName);
+    if (includeNestedTarget) {
+      payload.reply_uin = Number(normalizedReplyUin);
+      payload.reply_name = normalizedReplyName;
+    }
+
     try {
       return await this.requestQzone("/comment_qzone", payload);
     } catch (error) {
       if (!isQzoneCommentParamError(error)) throw error;
-      const fallbackContent = normalizedReplyName ? `回复 ${normalizedReplyName}：${text}` : text;
       return this.requestQzone("/comment_qzone", {
         target_uin: targetUin,
         tid: feedTid,

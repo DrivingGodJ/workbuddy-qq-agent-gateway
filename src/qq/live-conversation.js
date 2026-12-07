@@ -653,12 +653,17 @@ export function createLiveConversationTools({
           });
           const hasAnyImages = feeds.some((item) => item.hasImages);
           const hasNewReplies = feeds.some((item) => Array.isArray(item.newRepliesToBot) && item.newRepliesToBot.length > 0);
+          const hasComments = feeds.some((item) => Array.isArray(item.comments) && item.comments.length > 0);
           return answer(JSON.stringify({ pageNum: page.pageNum, hasMore: page.hasMore,
             note: [
               scheduledTask ? "仅可操作本轮真实读到的动态；聊天 pending 不会因本次读取而清理。"
                 : "仅当前轮可点赞或评论这些真实动态；普通翻阅不推进定时巡检断点。第 2 页以后可能不可靠。",
               hasAnyImages ? "对 imageCount > 0 的动态可调用 read_qzone_feed_images(uin, tid) 按需查看配图。" : "",
-              hasNewReplies ? "含 newRepliesToBot 的动态包含对你评论的回复或对你动态的新评论，按需回复时调用 engage_qzone_feed 可传 reply_to_comment_id。" : ""
+              hasNewReplies
+                ? "含 newRepliesToBot 的动态包含对你评论的回复或对你动态的新评论，按需回复具体评论时调用 engage_qzone_feed 可传 reply_to_comment_id。"
+                : hasComments
+                  ? "回复某条具体评论（楼中楼）时，调用 engage_qzone_feed 并传对应 comments[].id 作为 reply_to_comment_id；不传则评论整条动态。"
+                  : ""
             ].filter(Boolean).join(" "),
             feeds }));
         }
@@ -733,7 +738,7 @@ export function createLiveConversationTools({
           return answer("QQ 空间拒绝了这条评论（-10004 参数错误），网关已记录失败。可以继续处理其他动态，请勿重试这条评论。", true);
         }
         if (result.status !== "done") return answer(`这条动态的同类操作此前已尝试（${result.priorStatus}），本轮不重复发送；请在 QQ 空间核对。`);
-        const summary = `[QQ 空间${result.action === "like" ? "已点赞" : "已评论"}：${result.uin}/${result.tid}]`;
+        const summary = `[QQ 空间${result.action === "like" ? "已点赞" : result.replyToCommentId ? "已回复评论" : "已评论"}：${result.uin}/${result.tid}]`;
         if (!scheduledTask) await store.recordLiveActionSent(targetId, { kind: "qzone_engagement", summary,
           observedSequence: context.lastReadSequence, chatReply: false });
         context.actionCount += 1;

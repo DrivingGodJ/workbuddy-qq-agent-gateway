@@ -167,8 +167,9 @@ export class QzoneCoordinator {
     this.setManualActivity(targetType, targetId, "checking");
     try {
       const page = await this.oneBot.getQzoneFeedPage(pageNum, count);
-      this.assertManualTargetActive(targetType, targetId);
       const feeds = normalizeFeeds(page.feeds, { agentQqId: this.botQqId }).slice(0, count);
+      if (pageNum === 1) await this.enrichFeedsWithDetailComments(feeds);
+      this.assertManualTargetActive(targetType, targetId);
       await this.store.recordScannedFeeds?.(feeds, { markScannedToday: true });
       this.setManualActivity(targetType, targetId, "reading", { total: feeds.length });
       return { pageNum, hasMore: page.hasMore, feeds };
@@ -210,6 +211,62 @@ export class QzoneCoordinator {
     return result;
   }
 
+  async enrichFeedsWithDetailComments(feeds, { maxFeeds = 8 } = {}) {
+    if (typeof this.oneBot?.getQzoneMsgDetail !== "function") return feeds;
+    const list = Array.isArray(feeds) ? feeds : [];
+    let fetched = 0;
+    for (const feed of list) {
+      if (!feed || fetched >= maxFeeds) break;
+      if (!Array.isArray(feed.comments) || feed.comments.length === 0) continue;
+      fetched += 1;
+      try {
+        const detail = await this.oneBot.getQzoneMsgDetail({ uin: feed.uin, tid: feed.tid, pos: 0, num: 20 });
+        const normalized = normalizeQzoneDetailComments(detail, {
+          agentQqId: this.botQqId,
+          isBotPost: Boolean(feed.isBotPost)
+        });
+        if (normalized.length > 0) feed.comments = normalized;
+      } catch {
+        // Keep HTML-parsed comments if detail lookup fails or endpoint is absent.
+      }
+    }
+    return feeds;
+  }
+
+  async resolveCommentAction(action, feed = null) {
+    if (action?.type !== "comment" || !action.replyToCommentId || action.fromDetail) return action;
+    if (typeof this.oneBot?.getQzoneMsgDetail !== "function") return action;
+    try {
+      const detail = await this.oneBot.getQzoneMsgDetail({ uin: action.uin, tid: action.tid, pos: 0, num: 50 });
+      const detailComments = normalizeQzoneDetailComments(detail, {
+        agentQqId: this.botQqId,
+        isBotPost: Boolean(feed?.isBotPost)
+      });
+      if (detailComments.length === 0) return action;
+      const origComments = Array.isArray(feed?.comments) ? feed.comments : [];
+      const origTarget = origComments.find((c) => !c?.isBot && String(c?.id || "") === String(action.replyToCommentId));
+      const normContent = (v) => String(v || "").replace(/^回复\s+[^：:]+[：:]\s*/u, "").replace(/\s+/gu, " ").trim();
+      const origText = normContent(origTarget?.content || "");
+      const matched = detailComments.find((c) => !c.isBot && String(c.id || "") === String(action.replyToCommentId))
+        || (origTarget?.commentTid && String(origTarget.commentTid).trim()
+          ? detailComments.find((c) => !c.isBot && String(c.commentTid || "").trim() === String(origTarget.commentTid).trim() && c.uin === origTarget.uin)
+          : null)
+        || (origTarget?.uin
+          ? detailComments.find((c) => !c.isBot && c.uin === origTarget.uin && origText && normContent(c.content) === origText)
+          : null);
+      if (!matched) return action;
+      return buildReplyActionFromTarget(matched, detailComments, {
+        type: action.type,
+        uin: action.uin,
+        tid: action.tid,
+        content: action.content,
+        replyToCommentId: action.replyToCommentId
+      });
+    } catch {
+      return action;
+    }
+  }
+
   async executeEngagement(action, target, assertActive, feed = null) {
     const unavailableKey = `unavailable:${action.uin}:${action.tid}`;
     if (this.store.hasAction(unavailableKey)) {
@@ -227,22 +284,32 @@ export class QzoneCoordinator {
     }
     try {
       assertActive();
-      if (action.type === "like") await this.oneBot.likeQzone(action);
-      else await this.oneBot.commentQzone(action);
-      const message = action.type === "like"
-        ? `已点赞 ${action.uin} 的动态 ${action.tid}`
-        : action.replyToCommentId
-          ? `已回复 ${action.uin} 动态 ${action.tid} 的评论 ${action.replyToCommentId}`
-          : `已评论 ${action.uin} 的动态 ${action.tid}`;
+      const resolvedAction = action.type === "comment"
+        ? await this.resolveCommentAction(action, feed)
+        : action;
+      if (resolvedAction.type === "like") await this.oneBot.likeQzone(resolvedAction);
+      else await this.oneBot.commentQzone(resolvedAction);
+      const message = resolvedAction.type === "like"
+        ? `已点赞 ${resolvedAction.uin} 的动态 ${resolvedAction.tid}`
+        : resolvedAction.replyToCommentId
+          ? `已回复 ${resolvedAction.uin} 动态 ${resolvedAction.tid} 的评论 ${resolvedAction.replyToCommentId}`
+          : `已评论 ${resolvedAction.uin} 的动态 ${resolvedAction.tid}`;
       await this.store.finishAction(key, { status: "done", message });
+      const recordedTargetName = resolvedAction.targetNickname || resolvedAction.replyName;
       await this.store.recordBotEngagement?.({
-        uin: action.uin,
-        tid: action.tid,
-        type: action.type,
-        content: action.replyName ? `回复 ${action.replyName}：${action.content}` : (action.content || ""),
+        uin: resolvedAction.uin,
+        tid: resolvedAction.tid,
+        type: resolvedAction.type,
+        content: recordedTargetName ? `回复 ${recordedTargetName}：${resolvedAction.content}` : (resolvedAction.content || ""),
         feed
       });
-      return { status: "done", action: action.type, uin: action.uin, tid: action.tid };
+      return {
+        status: "done",
+        action: resolvedAction.type,
+        uin: resolvedAction.uin,
+        tid: resolvedAction.tid,
+        ...(resolvedAction.replyToCommentId ? { replyToCommentId: resolvedAction.replyToCommentId } : {})
+      };
     } catch (error) {
       if (isDeletedQzoneFeedError(error)) {
         await this.store.finishAction(key, { status: "unavailable", message: `动态已删除或不可访问：${action.uin}/${action.tid}` });
@@ -600,8 +667,9 @@ export class QzoneCoordinator {
       throw new Error("page_num 须为 1–3，count 须为 1–50");
     }
     const page = await this.oneBot.getQzoneFeedPage(pageNum, count);
-    this.assertTargetActive(target);
     const feeds = normalizeFeeds(page.feeds, { agentQqId: this.botQqId }).slice(0, count);
+    if (pageNum === 1) await this.enrichFeedsWithDetailComments(feeds);
+    this.assertTargetActive(target);
     await this.store.recordScannedFeeds?.(feeds, { markScannedToday: true });
     return { pageNum, hasMore: page.hasMore, feeds };
   }
@@ -694,6 +762,7 @@ export class QzoneCoordinator {
     for (;;) {
       const page = await this.oneBot.getQzoneFeedPage(pageNum, FEED_PAGE_SIZE);
       const feeds = normalizeFeeds(page.feeds, { agentQqId: botQqId });
+      if (pageNum === 1) await this.enrichFeedsWithDetailComments(feeds);
       if (pageNum === 1) newestFeed = feeds.reduce((latest, feed) => !latest || feed.timeMs > latest.timeMs ? feed : latest, null);
       if (initialBaseline) {
         observedIds.push(...feeds.map((feed) => feed.id));
@@ -849,26 +918,17 @@ export function parseEngagementDecisions(value, feeds) {
       if (replyToCommentId) {
         const comments = Array.isArray(feed.comments) ? feed.comments : [];
         const replyTarget = comments.find((comment) => (
+          !comment?.isBot && String(comment?.id || "") === replyToCommentId
+        )) || comments.find((comment) => (
           !comment?.isBot
-          && (String(comment?.id || "") === replyToCommentId || (comment?.commentTid && String(comment.commentTid) === replyToCommentId))
+          && comment?.commentTid != null
+          && String(comment.commentTid).trim() !== ""
+          && String(comment.commentTid).trim() === replyToCommentId
         ));
         if (!replyTarget) continue;
         const key = `reply:${uin}:${tid}:${replyTarget.id}`;
         if (seen.has(key)) continue;
-        const parentComment = replyTarget.parentCommentId
-          ? comments.find((comment) => String(comment?.id || "") === String(replyTarget.parentCommentId))
-          : null;
-        results.push({
-          type,
-          uin,
-          tid,
-          content,
-          replyToCommentId: replyTarget.id,
-          commentId: parentComment?.commentTid || replyTarget.commentTid || replyTarget.id,
-          commentUin: replyTarget.parentUin || parentComment?.uin || replyTarget.uin,
-          replyUin: replyTarget.uin,
-          replyName: replyTarget.nickname
-        });
+        results.push(buildReplyActionFromTarget(replyTarget, comments, { type, uin, tid, content }));
         seen.add(key);
       } else {
         const key = `comment:${uin}:${tid}`;
@@ -1018,6 +1078,127 @@ export function parseQzoneFeedHtml(rawHtml = "", { agentQqId = AGENT_QQ_ID } = {
     comments,
     hasHtmlCard
   };
+}
+
+function buildReplyActionFromTarget(replyTarget, comments, { type, uin, tid, content, replyToCommentId = "" }) {
+  const parentComment = replyTarget.parentCommentId
+    ? comments.find((comment) => String(comment?.id || "") === String(replyTarget.parentCommentId))
+    : null;
+  const isNestedReply = Boolean(replyTarget.isReply || replyTarget.parentCommentId || replyTarget.parentCommentTid);
+  const rawParentTid = String(parentComment?.commentTid ?? replyTarget.parentCommentTid ?? "").trim();
+  const rawSelfTid = String(replyTarget.commentTid ?? "").trim();
+  const commentId = isNestedReply
+    ? (rawParentTid || (replyTarget.fromDetail ? "" : (rawSelfTid || replyTarget.id)))
+    : (rawSelfTid || (replyTarget.fromDetail ? "" : ""));
+  const commentUin = isNestedReply
+    ? String(replyTarget.parentUin || parentComment?.uin || replyTarget.uin || "").trim()
+    : String(replyTarget.uin || "").trim();
+  const targetNickname = String(replyTarget.nickname || "").trim();
+  return {
+    type,
+    uin,
+    tid,
+    content,
+    replyToCommentId: String(replyToCommentId || replyTarget.id || "").trim(),
+    commentId,
+    commentUin,
+    replyUin: isNestedReply ? String(replyTarget.uin || "").trim() : "",
+    replyName: isNestedReply ? targetNickname : "",
+    targetNickname,
+    isNestedReply,
+    fromDetail: Boolean(replyTarget.fromDetail)
+  };
+}
+
+function formatQzoneDetailTime(value) {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return "";
+    if (!/^\d{9,13}$/.test(trimmed)) return trimmed.slice(0, 40);
+    value = Number(trimmed);
+  }
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) return "";
+  const ms = num > 1e11 ? num : num * 1000;
+  const parts = shanghaiParts(new Date(ms));
+  return `${parts.hour}:${parts.minute}`;
+}
+
+export function normalizeQzoneDetailComments(detail, { agentQqId = AGENT_QQ_ID, isBotPost = false } = {}) {
+  const botId = String(agentQqId || "").trim();
+  const rawComments = Array.isArray(detail?.comments) ? detail.comments : [];
+  const comments = [];
+  const atMentionPattern = /^@\{uin:(\d{5,14}),nick:([^,}]+)(?:,[^}]*)?\}\s*/u;
+
+  for (let topIndex = 0; topIndex < rawComments.length; topIndex += 1) {
+    const c = rawComments[topIndex];
+    if (!c || typeof c !== "object") continue;
+    const commentTid = String(c.comment_id ?? c.id ?? "").trim();
+    const uin = String(c.uin ?? "").trim();
+    if (!/^\d{5,14}$/.test(uin) && !commentTid) continue;
+    const nickname = decodeHtmlEntities(stripHtml(c.name || c.nickname || uin)).slice(0, 60) || uin;
+    const content = decodeHtmlEntities(stripHtml(c.content || "")).slice(0, 300);
+    const isBot = Boolean(botId && uin === botId);
+    const topId = `${uin || "0"}:${commentTid || "0"}:d${topIndex}`;
+    comments.push({
+      id: topId,
+      commentTid,
+      uin,
+      nickname,
+      content,
+      timeText: formatQzoneDetailTime(c.time),
+      isBot,
+      isReply: false,
+      replyToUin: "",
+      replyToNickname: "",
+      parentCommentId: "",
+      parentCommentTid: "",
+      parentUin: "",
+      fromDetail: true,
+      repliesToBot: Boolean(!isBot && isBotPost)
+    });
+
+    const subReplies = Array.isArray(c.replies) ? c.replies : [];
+    for (let subIndex = 0; subIndex < subReplies.length; subIndex += 1) {
+      const r = subReplies[subIndex];
+      if (!r || typeof r !== "object") continue;
+      const replyTid = String(r.comment_id ?? r.id ?? "").trim();
+      const replyUin = String(r.uin ?? "").trim();
+      if (!/^\d{5,14}$/.test(replyUin) && !replyTid) continue;
+      const replyNick = decodeHtmlEntities(stripHtml(r.name || r.nickname || replyUin)).slice(0, 60) || replyUin;
+      const rawReplyContent = decodeHtmlEntities(stripHtml(r.content || ""));
+      const mentionMatch = rawReplyContent.match(atMentionPattern);
+      const mentionedUin = mentionMatch ? mentionMatch[1] : "";
+      const mentionedNick = mentionMatch ? mentionMatch[2].trim().slice(0, 60) : "";
+      const cleanedContent = (mentionMatch
+        ? `回复 ${mentionedNick || replyNick}：${rawReplyContent.slice(mentionMatch[0].length).trim()}`
+        : rawReplyContent).slice(0, 300);
+      const rIsBot = Boolean(botId && replyUin === botId);
+      const parentTid = String(r.parent_comment_id ?? commentTid ?? "").trim();
+      const parentUin = String(r.parent_comment_uin ?? uin ?? "").trim();
+      const repliesToBot = Boolean(!rIsBot && botId && (
+        isBotPost || (mentionedUin ? mentionedUin === botId : (isBot || parentUin === botId))
+      ));
+      comments.push({
+        id: `${replyUin || "0"}:${replyTid || "0"}:d${topIndex}_${subIndex}`,
+        commentTid: replyTid,
+        uin: replyUin,
+        nickname: replyNick,
+        content: cleanedContent,
+        timeText: formatQzoneDetailTime(r.time),
+        isBot: rIsBot,
+        isReply: true,
+        replyToUin: mentionedUin || parentUin,
+        replyToNickname: mentionedNick || nickname,
+        parentCommentId: topId,
+        parentCommentTid: parentTid,
+        parentUin,
+        fromDetail: true,
+        repliesToBot
+      });
+    }
+  }
+  return comments;
 }
 
 export function normalizeFeeds(rawFeeds = [], { agentQqId = AGENT_QQ_ID } = {}) {

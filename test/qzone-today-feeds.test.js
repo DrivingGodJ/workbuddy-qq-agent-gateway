@@ -5,8 +5,9 @@ import { join } from "node:path";
 import test from "node:test";
 import { createLiveConversationTools } from "../src/qq/live-conversation.js";
 import { OneBotClient } from "../src/qq/onebot-client.js";
-import { QzoneCoordinator, normalizeFeeds, parseEngagementDecisions, parseQzoneFeedHtml } from "../src/qq/qzone-coordinator.js";
+import { QzoneCoordinator, normalizeFeeds, normalizeQzoneDetailComments, parseEngagementDecisions, parseQzoneFeedHtml } from "../src/qq/qzone-coordinator.js";
 import { QzoneStore, reconcileLocalBotPosts } from "../src/qq/qzone-store.js";
+import { OWNER_QQ_ID } from "../src/security/policy.js";
 
 test("parseQzoneFeedHtml & normalizeFeeds extract text, images, likes, friend & bot comments, and drop ads", () => {
   const sampleHtml = `
@@ -518,6 +519,208 @@ test("parseQzoneFeedHtml detects replies to bot comments, readUnseenFeeds restri
     // Verify qq-mcp-stdio.mjs schema exposes reply_to_comment_id
     const stdioSource = await readFile(new URL("../modules/workbuddy-agent/qq-mcp-stdio.mjs", import.meta.url), "utf8");
     assert.match(stdioSource, /reply_to_comment_id/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("get_qzone_msg_detail enrichment & JIT lookup enable top-level (with comment_id '0') and nested thread replies", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "qzone-detail-"));
+  const fixedNow = new Date("2026-11-24T19:00:00+08:00");
+  try {
+    // 1. Unit test normalizeQzoneDetailComments with comment_id "0" and @{uin:...} mention
+    const detailData = {
+      tid: "feed_tid_detail",
+      comment_num: 2,
+      comments: [
+        {
+          comment_id: "0",
+          uin: "100000003",
+          name: "小明",
+          time: Math.floor(Date.parse("2026-11-24T18:40:00+08:00") / 1000),
+          content: "晚饭吃的啥",
+          replies: [
+            {
+              comment_id: "5",
+              uin: "100000002",
+              name: "老代",
+              time: Math.floor(Date.parse("2026-11-24T18:42:00+08:00") / 1000),
+              content: "@{uin:100000003,nick:小明,auto:1} 吃的牛肉面",
+              parent_comment_id: "0",
+              parent_comment_uin: "100000003"
+            },
+            {
+              comment_id: "6",
+              uin: "100000004",
+              name: "小红",
+              time: Math.floor(Date.parse("2026-11-24T18:45:00+08:00") / 1000),
+              content: "@{uin:100000002,nick:老代,auto:1} 加个卤蛋没",
+              parent_comment_id: "0",
+              parent_comment_uin: "100000003"
+            }
+          ]
+        }
+      ]
+    };
+    const normalizedDetail = normalizeQzoneDetailComments(detailData, { agentQqId: "100000002" });
+    assert.equal(normalizedDetail.length, 3);
+    assert.equal(normalizedDetail[0].commentTid, "0");
+    assert.equal(normalizedDetail[0].isReply, false);
+    assert.equal(normalizedDetail[1].isBot, true);
+    assert.equal(normalizedDetail[2].commentTid, "6");
+    assert.equal(normalizedDetail[2].isReply, true);
+    assert.equal(normalizedDetail[2].parentCommentTid, "0");
+    assert.equal(normalizedDetail[2].parentUin, "100000003");
+    assert.equal(normalizedDetail[2].repliesToBot, true);
+    assert.equal(normalizedDetail[2].content, "回复 老代：加个卤蛋没");
+
+    // 2. Manual read page 1 enriches HTML missing data-tid via /get_qzone_msg_detail
+    const htmlWithoutTid = `
+      <div class="f-info">分享晚霞</div>
+      <div class="mod-comments"><ul>
+        <li class="comments-item bor3" data-uin="100000003" data-nick="小明">
+          <div class="comments-item-bd"><div class="comments-content"><a class="nickname">小明</a> : 晚饭吃的啥</div></div>
+        </li>
+      </ul></div>
+    `;
+    const commentCalls = [];
+    const detailCalls = [];
+    const oneBot = new OneBotClient({
+      fetchImpl: async (url, request) => {
+        const body = JSON.parse(request.body);
+        if (url.endsWith("/get_qzone_feeds")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              retcode: 0,
+              data: {
+                has_more: false,
+                feeds: [
+                  {
+                    uin: 100000001,
+                    key: "feed_tid_detail",
+                    nickname: "好友A",
+                    time: Math.floor(Date.parse("2026-11-24T18:30:00+08:00") / 1000),
+                    html: htmlWithoutTid
+                  }
+                ]
+              }
+            })
+          };
+        }
+        if (url.endsWith("/get_qzone_msg_detail")) {
+          detailCalls.push(body);
+          return { ok: true, status: 200, json: async () => ({ retcode: 0, data: detailData }) };
+        }
+        if (url.endsWith("/comment_qzone")) {
+          commentCalls.push(body);
+          return { ok: true, status: 200, json: async () => ({ retcode: 0 }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ retcode: 0 }) };
+      }
+    });
+
+    const store = new QzoneStore({
+      filePath: join(dir, "qzone.json"),
+      clock: () => fixedNow,
+      agentQqId: "100000002",
+      agentNameProvider: () => "老代"
+    });
+    await store.init();
+    const coordinator = new QzoneCoordinator({
+      store,
+      oneBot,
+      clock: () => fixedNow,
+      privateStore: { listGroups: () => [{ groupId: "100000001", replyEnabled: true }] }
+    });
+    const ownerMessages = [{ messageId: "m1", senderId: OWNER_QQ_ID, text: "看看空间动态" }];
+    const ownerTrigger = { reason: "mention", trust: "OWNER", messageId: "m1" };
+
+    const page1 = await coordinator.readManualFeeds({
+      targetType: "private",
+      targetId: "100000001",
+      messages: ownerMessages,
+      trigger: ownerTrigger,
+      pageNum: 1
+    });
+    assert.equal(detailCalls.length, 1);
+    assert.equal(detailCalls[0].tid, "feed_tid_detail");
+    const feed = page1.feeds[0];
+    assert.equal(feed.comments.length, 3);
+    assert.equal(feed.comments[0].fromDetail, true);
+
+    // Top-level reply must send comment_id "0" + comment_uin, WITHOUT reply_uin/reply_name
+    const topActionRes = await coordinator.engageManualFeed({
+      targetType: "private",
+      targetId: "100000001",
+      messages: ownerMessages,
+      trigger: ownerTrigger,
+      feed,
+      type: "comment",
+      content: "香喷喷",
+      replyToCommentId: feed.comments[0].id
+    });
+    assert.equal(topActionRes.status, "done");
+    assert.equal(commentCalls.length, 1);
+    assert.equal(commentCalls[0].comment_id, "0");
+    assert.equal(commentCalls[0].comment_uin, 100000003);
+    assert.equal("reply_uin" in commentCalls[0], false);
+    assert.equal("reply_name" in commentCalls[0], false);
+
+    // Nested reply must send parent's comment_id/comment_uin + reply_uin/reply_name
+    const nestedActionRes = await coordinator.engageManualFeed({
+      targetType: "private",
+      targetId: "100000001",
+      messages: ownerMessages,
+      trigger: ownerTrigger,
+      feed,
+      type: "comment",
+      content: "必须加",
+      replyToCommentId: feed.comments[2].id
+    });
+    assert.equal(nestedActionRes.status, "done");
+    assert.equal(commentCalls.length, 2);
+    assert.equal(commentCalls[1].comment_id, "0");
+    assert.equal(commentCalls[1].comment_uin, 100000003);
+    assert.equal(commentCalls[1].reply_uin, 100000004);
+    assert.equal(commentCalls[1].reply_name, "小红");
+
+    // 3. JIT detail resolution in executeEngagement when feed came from HTML without detail (e.g. page >= 2)
+    const htmlOnlyFeed = normalizeFeeds([{
+      uin: 100000001,
+      key: "feed_tid_detail",
+      nickname: "好友A",
+      time: Math.floor(Date.parse("2026-11-24T18:30:00+08:00") / 1000),
+      html: htmlWithoutTid
+    }], { agentQqId: "100000002" })[0];
+    assert.equal(Boolean(htmlOnlyFeed.comments[0].fromDetail), false);
+    const [jitDecision] = parseEngagementDecisions(JSON.stringify({
+      actions: [{ type: "comment", uin: "100000001", tid: "feed_tid_detail", content: "JIT补全测试", replyToCommentId: htmlOnlyFeed.comments[0].id }]
+    }), [htmlOnlyFeed]);
+    // Simulate first-time action on a fresh key by resetting claim via a unique replyToCommentId lookup or direct commentQzone fallback check
+    jitDecision.replyToCommentId = `${htmlOnlyFeed.comments[0].id}:jit`;
+    const origComment = htmlOnlyFeed.comments[0];
+    htmlOnlyFeed.comments[0] = { ...origComment, id: jitDecision.replyToCommentId };
+    const jitRes = await coordinator.executeEngagement(jitDecision, "group:20001", () => {}, htmlOnlyFeed);
+    assert.equal(jitRes.status, "done");
+    assert.equal(commentCalls.length, 3);
+    assert.equal(commentCalls[2].comment_id, "0");
+    assert.equal(commentCalls[2].comment_uin, 100000003);
+    assert.equal("reply_uin" in commentCalls[2], false);
+
+    // 4. Unpaired comment_id (without valid comment_uin) avoids -10004 and formats clean fallback
+    await oneBot.commentQzone({
+      uin: "100000001",
+      tid: "feed_tid_detail",
+      content: "兜底测试",
+      commentId: "9",
+      commentUin: "",
+      targetNickname: "小明"
+    });
+    assert.equal(commentCalls.length, 4);
+    assert.equal(commentCalls[3].comment_id, undefined);
+    assert.equal(commentCalls[3].content, "回复 小明：兜底测试");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
