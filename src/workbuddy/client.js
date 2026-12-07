@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { setTimeout as pause } from "node:timers/promises";
 import { existsSync } from "node:fs";
@@ -55,6 +55,83 @@ const isWindows = process.platform === "win32";
 const windowsEnvironment = ["SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "USERPROFILE",
   "LOCALAPPDATA", "APPDATA", "TEMP", "TMP", "HOMEDRIVE", "HOMEPATH", "PROGRAMFILES", "PROGRAMDATA"];
 const DEFAULT_VENV_PYTHON = path.join(MODULE_ROOT, ".venv", ...(isWindows ? ["Scripts", "python.exe"] : ["bin", "python"]));
+const IDEMPOTENT_CONTROL_METHODS = new Set([
+  "thread/resume",
+  "model/list",
+  "thread/loaded/list",
+  "engine/status",
+]);
+
+const activeBridgeChildren = new Set();
+let parentExitHookRegistered = false;
+
+function terminateBridgeTree(child, signal = "SIGTERM", { force = false, sync = false } = {}) {
+  if (!child) return;
+  const pid = Number.isInteger(child.pid) && child.pid > 0 ? child.pid : null;
+  if (!isWindows) {
+    if (pid !== null) {
+      try {
+        process.kill(-pid, signal);
+        return;
+      } catch {
+        // Process group may already be gone or child was not detached; fall back below.
+      }
+    }
+    if (child.exitCode == null && !child.killed) {
+      try { child.kill?.(signal); } catch { /* ignore */ }
+    }
+    return;
+  }
+
+  if (force && pid !== null) {
+    try {
+      if (sync) {
+        spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], {
+          stdio: "ignore",
+          windowsHide: true,
+          timeout: 1500,
+        });
+        return;
+      }
+      const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      killer.on("error", () => {
+        if (child.exitCode == null && !child.killed) {
+          try { child.kill?.("SIGKILL"); } catch { /* ignore */ }
+        }
+      });
+      killer.unref?.();
+      return;
+    } catch {
+      // Fall back to direct child termination below.
+    }
+  }
+  if (child.exitCode == null && !child.killed) {
+    try { child.kill?.(signal); } catch { /* ignore */ }
+  }
+}
+
+function trackBridgeChildForExit(child) {
+  if (!child || !(Number.isInteger(child.pid) && child.pid > 0)) return;
+  activeBridgeChildren.add(child);
+  const cleanup = () => activeBridgeChildren.delete(child);
+  child.once?.("exit", cleanup);
+  child.once?.("close", cleanup);
+  if (!parentExitHookRegistered) {
+    parentExitHookRegistered = true;
+    process.on("exit", () => {
+      for (const liveChild of activeBridgeChildren) {
+        terminateBridgeTree(liveChild, "SIGTERM", { force: isWindows, sync: true });
+      }
+    });
+  }
+}
+
+function isBridgeTimeoutError(error) {
+  return error?.code === "WORKBUDDY_BRIDGE_TIMEOUT" || /\btimed out\b/i.test(String(error?.message || ""));
+}
 
 /**
  * 网关早期持久化的会话里可能还留着旧模型命名（如 gpt-5.x / o3）。
@@ -340,7 +417,9 @@ export class WorkBuddyClient {
       cwd: this.cwd,
       env: this.childEnv(),
       stdio: ["pipe", "pipe", "pipe"],
+      ...(isWindows ? { windowsHide: true } : { detached: true }),
     });
+    trackBridgeChildForExit(child);
     this.child = child;
     this.attachChildListeners(child);
     try {
@@ -352,7 +431,7 @@ export class WorkBuddyClient {
     } catch (error) {
       if (this.child === child) this.handleProcessFailure(error, child);
       else if (child.exitCode == null && !child.killed) {
-        try { child.kill("SIGTERM"); } catch { /* ignore */ }
+        this.killBridgeProcess(child, "SIGTERM", { force: isWindows });
       }
       throw error;
     }
@@ -389,12 +468,22 @@ export class WorkBuddyClient {
     return this.engineStatus();
   }
 
+  killBridgeProcess(child, signal = "SIGTERM", options = {}) {
+    terminateBridgeTree(child, signal, options);
+  }
+
   async requestWithAutoRestart(method, params, timeoutMs = 120_000) {
     await this.ensureProcess();
+    const attemptChild = this.child;
     try {
       return await this.request(method, params, timeoutMs);
     } catch (error) {
-      if (error?.code !== "WORKBUDDY_BRIDGE_DISCONNECTED") throw error;
+      const isDisconnect = error?.code === "WORKBUDDY_BRIDGE_DISCONNECTED";
+      const isIdempotentTimeout = IDEMPOTENT_CONTROL_METHODS.has(method) && isBridgeTimeoutError(error);
+      if (!isDisconnect && !isIdempotentTimeout) throw error;
+      if (isIdempotentTimeout && attemptChild && this.child === attemptChild) {
+        this.handleProcessFailure(makeBridgeDisconnectedError(error, method), attemptChild, { force: true });
+      }
       await this.ensureProcess();
       return await this.request(method, params, timeoutMs);
     }
@@ -624,16 +713,37 @@ export class WorkBuddyClient {
       // If the bridge cannot confirm cleanup, retire it before allowing another
       // turn. Every target's pending messages and confirmed sends remain durable.
       const child = this.child;
-      if (child && child.exitCode == null) {
+      if (child && this.child === child) {
+        this.child = null;
+        this.initialized = false;
+      }
+      const retiredError = makeBridgeDisconnectedError(
+        new Error("WorkBuddy bridge retired after turn timeout"),
+        this.lastRequestMethod
+      );
+      const pending = [...this.pendingRequests.values()];
+      this.pendingRequests.clear();
+      for (const entry of pending) {
+        clearTimeout(entry.timeout);
+        entry.reject(retiredError);
+      }
+      for (const other of [...this.activeByTurn.values()]) {
+        if (other !== active) this.finishTurn(other, retiredError);
+      }
+      if (child && child.exitCode == null && !child.killed) {
         await new Promise((resolve) => {
-          const force = setTimeout(() => child.kill("SIGKILL"), 5000);
+          const force = setTimeout(() => {
+            this.killBridgeProcess(child, "SIGKILL", { force: true });
+          }, 5000);
           const giveUp = setTimeout(resolve, 10_000);
+          force.unref?.();
+          giveUp.unref?.();
           child.once("close", () => {
             clearTimeout(force);
             clearTimeout(giveUp);
             resolve();
           });
-          child.kill("SIGTERM");
+          this.killBridgeProcess(child, "SIGTERM", { force: isWindows });
         });
       }
     }
@@ -724,7 +834,9 @@ export class WorkBuddyClient {
     const child = this.child;
     this.child = null;
     this.initialized = false;
-    try { child?.kill?.("SIGTERM"); } catch { /* ignore */ }
+    if (child) {
+      this.killBridgeProcess(child, "SIGTERM", { force: isWindows && child.exitCode == null });
+    }
     if (this.mcpGateway) await new Promise((resolve) => this.mcpGateway.close(resolve));
     this.mcpGateway = null;
     this.mcpEndpoint = null;
@@ -741,7 +853,9 @@ export class WorkBuddyClient {
       const id = String(this.nextRequestId++);
       const timeout = setTimeout(() => {
         this.pendingRequests.delete(id);
-        reject(new Error(`WorkBuddy bridge request timed out: ${method}`));
+        const error = new Error(`WorkBuddy bridge request timed out: ${method}`);
+        error.code = "WORKBUDDY_BRIDGE_TIMEOUT";
+        reject(error);
       }, timeoutMs);
       this.pendingRequests.set(id, { resolve, reject, timeout });
       const payload = `${JSON.stringify({ jsonrpc: "2.0", id: Number(id), method, params })}\n`;
@@ -946,13 +1060,21 @@ export class WorkBuddyClient {
     else active.resolve(value);
   }
 
-  handleProcessFailure(error, child = null) {
+  handleProcessFailure(error, child = null, { force = false } = {}) {
     if (child && this.child !== child) return;
     const failedChild = child || this.child;
     this.child = null;
     this.initialized = false;
-    if (failedChild && failedChild.exitCode == null && !failedChild.killed) {
-      try { failedChild.kill("SIGTERM"); } catch { /* ignore */ }
+    if (failedChild) {
+      const stillAlive = failedChild.exitCode == null && !failedChild.killed;
+      this.killBridgeProcess(failedChild, force ? "SIGKILL" : "SIGTERM", { force: force || (isWindows && stillAlive) });
+      if (!force && !isWindows && stillAlive) {
+        const escalate = setTimeout(() => {
+          this.killBridgeProcess(failedChild, "SIGKILL", { force: true });
+        }, 5000);
+        escalate.unref?.();
+        failedChild.once?.("close", () => clearTimeout(escalate));
+      }
     }
     const entries = [...this.pendingRequests.values()];
     this.pendingRequests.clear();

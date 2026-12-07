@@ -34,7 +34,12 @@ import { normalizeOneBotGroupMessage, normalizeOneBotGroupPoke, normalizeOneBotP
 import { OneBotClient } from "./qq/onebot-client.js";
 import { PrivateWorker } from "./qq/private-worker.js";
 import { AGENT_QQ_ID, OWNER_QQ_ID, getAgentName, parseOwnerControlCommand } from "./security/policy.js";
-import { SessionStore } from "./storage/session-store.js";
+import {
+  SessionStore,
+  isAuthTurnError,
+  isRecoverableTurnError,
+  rateLimitResumeAt
+} from "./storage/session-store.js";
 import { MetadataCache } from "./storage/metadata-cache.js";
 import { AgentDispatchStore } from "./storage/agent-dispatch-store.js";
 import { eventMetadata } from "./security/event-metadata.js";
@@ -377,6 +382,7 @@ const triggerManager = new TriggerManager({
 const privateTriggerManager = new TriggerManager({
   store: privateStore,
   allowedGroups: null,
+  periodicMinutes: periodicTriggerMinutes,
   targetType: "private",
   humanPacing,
   botNameResolver: () => getAgentName()
@@ -489,6 +495,7 @@ await stickerCuration.init();
 triggerManager.setWorker(worker);
 privateTriggerManager.setWorker(privateWorker);
 triggerManager.start();
+privateTriggerManager.start();
 
 let lanControl = null;
 
@@ -1563,7 +1570,7 @@ async function handlePrivateMessage(payload) {
   const stored = await privateStore.appendMessage(message);
   if (!stored) return { status: "ignored", reason: "Message was recalled" };
   if (targetAllowlist.isRemoved("private",message.senderId) || removingTargets.has(`private:${message.senderId}`)) return {status:"ignored",reason:"Conversation was removed"};
-  recordEvent({ type: "private-message", userId: stored.senderId, message: stored, at: new Date().toISOString() });
+  recordEvent({ type: "private-message", userId: stored.senderId, message: stored, isNewTarget: !known, at: new Date().toISOString() });
   const control = parseOwnerControlCommand(stored);
   if (control) await privateTriggerManager.request(stored.senderId, "control", stored);
   else {
@@ -1767,50 +1774,81 @@ async function checkSharedContextFollowups() {
   }
 }
 
+function publicGroupView(group, live = worker.live.get(group.groupId)) {
+  const view = toPublicGroupState(group, live, groupMetadata[group.groupId]);
+  return {
+    ...view,
+    contextQueue: sharedContexts.snapshot("group", group.groupId),
+    diagnostics: agent.diagnostics?.snapshot(group.threadId) || null,
+    qzoneActivity: qzone.activityFor("group", group.groupId),
+    speakerGreetingActivity: speakerGreetings.activityFor("group", group.groupId),
+    targetType: "group",
+    targetId: group.groupId,
+    conversationType: "AGENT_CHAT_GROUP",
+    threadLock: threadReservations.stateFor("group", group.groupId, group.threadId),
+    subscriptions: subscriptionStore.listSubscriptions({ targetType: "group", targetId: group.groupId })
+  };
+}
+
+function publicPrivateView(conversation, live = privateWorker.live.get(conversation.groupId)) {
+  const metadata = privateMetadata[conversation.groupId] || {};
+  const view = toPublicGroupState(conversation, live, { groupName: metadata.displayName || null });
+  const contextLink = contextLinkView(conversation.groupId);
+  const threadId = contextLink ? contextLink.threadId : conversation.threadId;
+  const effectiveAgentConfig = contextLink ? {
+    ...conversation.agentConfig,
+    ...Object.fromEntries(["model", "reasoningEffort", "contextTokenLimit"].map((key) => [key, store.snapshot(contextLink.groupId).agentConfig?.[key]]))
+  } : conversation.agentConfig;
+  return {
+    ...view,
+    threadId, contextLink, effectiveAgentConfig,
+    threadCreatedAt: contextLink ? store.snapshot(contextLink.groupId).threadCreatedAt : conversation.threadCreatedAt,
+    contextQueue: sharedContexts.snapshot("private", conversation.groupId),
+    diagnostics: agent.diagnostics?.snapshot(threadId) || null,
+    qzoneActivity: qzone.activityFor("private", conversation.groupId),
+    speakerGreetingActivity: speakerGreetings.activityFor("private", conversation.groupId),
+    userId: conversation.groupId,
+    displayName: metadata.displayName || null,
+    targetType: "private",
+    targetId: conversation.groupId,
+    conversationType: "PRIVATE_AGENT_CHAT",
+    threadLock: threadReservations.stateFor("private", conversation.groupId, threadId),
+    subscriptions: subscriptionStore.listSubscriptions({ targetType: "private", targetId: conversation.groupId })
+  };
+}
+
+function publicActiveState() {
+  const agentActive = agent.activeGroups();
+  return {
+    activeTargets: [...new Set([...agentActive, ...worker.running.keys(), ...[...privateWorker.running.keys()].map((id) => `private:${id}`)])],
+    activeGroups: [...new Set([...agentActive.filter((id) => !id.startsWith("private:")), ...worker.running.keys()])]
+  };
+}
+
+function publicTargetView(targetType, targetId) {
+  const id = String(targetId || "");
+  if (!id || removingTargets.has(`${targetType}:${id}`)) return null;
+  if (targetType === "private") {
+    if (targetAllowlist.isRemoved("private", id)) return null;
+    const conversation = privateStore.listGroups().find((item) => item.groupId === id);
+    return conversation ? publicPrivateView(conversation) : null;
+  }
+  if (!allowedGroups.includes(id)) return null;
+  const group = store.listGroups().find((item) => item.groupId === id);
+  return group ? publicGroupView(group) : null;
+}
+
 function publicState() {
   const liveByGroup = worker.publicLiveState();
   const liveByPrivate = privateWorker.publicLiveState();
-  const groups = Object.fromEntries(store.listGroups().filter((group) => allowedGroups.includes(group.groupId)).map((group) => {
-    const view = toPublicGroupState(group, liveByGroup[group.groupId], groupMetadata[group.groupId]);
-    return [group.groupId, {
-      ...view,
-      contextQueue: sharedContexts.snapshot("group", group.groupId),
-      diagnostics: agent.diagnostics?.snapshot(group.threadId) || null,
-      qzoneActivity: qzone.activityFor("group", group.groupId),
-      speakerGreetingActivity: speakerGreetings.activityFor("group", group.groupId),
-      targetType: "group",
-      targetId: group.groupId,
-      conversationType: "AGENT_CHAT_GROUP",
-      threadLock: threadReservations.stateFor("group", group.groupId, group.threadId),
-      subscriptions: subscriptionStore.listSubscriptions({ targetType: "group", targetId: group.groupId })
-    }];
-  }));
-  const privateChats = Object.fromEntries(privateStore.listGroups().filter((item) => !targetAllowlist.isRemoved("private",item.groupId)).map((conversation) => {
-    const metadata = privateMetadata[conversation.groupId] || {};
-    const view = toPublicGroupState(conversation, liveByPrivate[conversation.groupId], { groupName: metadata.displayName || null });
-    const contextLink = contextLinkView(conversation.groupId);
-    const threadId = contextLink ? contextLink.threadId : conversation.threadId;
-    const effectiveAgentConfig = contextLink ? {
-      ...conversation.agentConfig,
-      ...Object.fromEntries(["model", "reasoningEffort", "contextTokenLimit"].map((key) => [key, store.snapshot(contextLink.groupId).agentConfig?.[key]]))
-    } : conversation.agentConfig;
-    return [conversation.groupId, {
-      ...view,
-      threadId, contextLink, effectiveAgentConfig,
-      threadCreatedAt: contextLink ? store.snapshot(contextLink.groupId).threadCreatedAt : conversation.threadCreatedAt,
-      contextQueue: sharedContexts.snapshot("private", conversation.groupId),
-      diagnostics: agent.diagnostics?.snapshot(threadId) || null,
-      qzoneActivity: qzone.activityFor("private", conversation.groupId),
-      speakerGreetingActivity: speakerGreetings.activityFor("private", conversation.groupId),
-      userId: conversation.groupId,
-      displayName: metadata.displayName || null,
-      targetType: "private",
-      targetId: conversation.groupId,
-      conversationType: "PRIVATE_AGENT_CHAT",
-      threadLock: threadReservations.stateFor("private", conversation.groupId, threadId),
-      subscriptions: subscriptionStore.listSubscriptions({ targetType: "private", targetId: conversation.groupId })
-    }];
-  }));
+  const groups = Object.fromEntries(store.listGroups().filter((group) => allowedGroups.includes(group.groupId)).map((group) => [
+    group.groupId,
+    publicGroupView(group, liveByGroup[group.groupId])
+  ]));
+  const privateChats = Object.fromEntries(privateStore.listGroups().filter((item) => !targetAllowlist.isRemoved("private", item.groupId)).map((conversation) => [
+    conversation.groupId,
+    publicPrivateView(conversation, liveByPrivate[conversation.groupId])
+  ]));
   const targetViews = Object.fromEntries([
     ...Object.values(groups).map((view) => [`group:${view.targetId}`, view]),
     ...Object.values(privateChats).map((view) => [`private:${view.targetId}`, view])
@@ -1860,8 +1898,7 @@ function publicState() {
       availableSourceGroups,
       stickers: { ...stickerManager.publicState(), labeling: stickerLabelingState(), curation: stickerCuration.snapshot() },
       qzone: { ...qzoneStore.publicState(), scheduleTimes: qzoneScheduleTimes },
-      activeTargets: [...new Set([...agent.activeGroups(), ...worker.running.keys(), ...[...privateWorker.running.keys()].map((id) => `private:${id}`)])],
-      activeGroups: [...new Set([...agent.activeGroups().filter((id) => !id.startsWith("private:")), ...worker.running.keys()])],
+      ...publicActiveState(),
       events: recentEvents
     }
   };
@@ -1944,8 +1981,18 @@ async function resumeAgentDispatch() {
 }
 
 function recoverConversation(conversation, manager) {
-  if (conversation.pendingTrigger || conversation.replyFollowup) manager.kick(conversation.groupId);
-  else if (!conversation.lastError && conversation.pendingMessages.length) manager.reconsiderPending(conversation.groupId).catch(console.warn);
+  if (conversation.replyEnabled === false) return;
+  if (conversation.pendingTrigger || conversation.replyFollowup) {
+    manager.kick(conversation.groupId);
+    return;
+  }
+  if (!conversation.pendingMessages?.length) return;
+  const hasRecoverableError = !conversation.lastError
+    || Boolean(conversation.resumeError && !isAuthTurnError({ message: conversation.resumeError }) && rateLimitResumeAt(conversation.resumeError) == null)
+    || isRecoverableTurnError({ message: conversation.lastError });
+  if (hasRecoverableError) {
+    manager.reconsiderPending(conversation.groupId).catch(console.warn);
+  }
 }
 
 async function refreshGroupMetadata({ force = false } = {}) {
@@ -2305,26 +2352,94 @@ function referencedMedia() {
   return [...store.referencedImages(), ...privateStore.referencedImages(), ...pendingAttachments, ...sourceMedia];
 }
 
+const TARGET_UPDATE_EVENTS = new Set([
+  "message",
+  "private-message",
+  "poke",
+  "message-recalled",
+  "private-message-recalled",
+  "own-message-recalled",
+  "thread-created",
+  "private-thread-created",
+  "turn-started",
+  "turn-completed",
+  "turn-failed",
+  "error",
+  "private-turn-started",
+  "private-turn-completed",
+  "private-turn-failed",
+  "private-error",
+  "agent-recovering",
+  "agent-finished",
+  "messages-read",
+  "messages-processed",
+  "conversation-queued",
+  "conversation-waiting",
+  "conversation-stopped",
+  "conversation-completed",
+  "recall-cancelled",
+  "private-recall-cancelled",
+  "send-tool-recovery",
+  "private-send-tool-recovery",
+  "delivery-completed",
+  "private-delivery-completed",
+  "file-upload-started",
+  "group-management",
+  "home-assistant-action",
+  "control",
+  "instruction-refresh-started",
+  "instruction-refresh-completed",
+  "instruction-refresh-error",
+  "superseded-thread-deleted",
+  "superseded-thread-delete-failed",
+  "persona-error"
+]);
+
+function eventTargetKey(event = {}) {
+  if (event.targetType && event.targetId) {
+    return `${event.targetType === "private" ? "private" : "group"}:${event.targetId}`;
+  }
+  const id = String(event.userId || event.groupId || "");
+  if (!id) return null;
+  if (event.userId) return `private:${id}`;
+  return id.startsWith("private:") ? id : `group:${id}`;
+}
+
 function publishTargetUpdate(keys) {
-  const snapshot = publicState();
-  const targets = Object.fromEntries(keys.flatMap((key) => {
-    const [kind, id] = key.split(":");
-    const target = (kind === "private" ? snapshot.qq.privateChats : snapshot.qq.groups)[id];
-    return target ? [[key, target]] : [];
-  }));
-  broadcast({ type: "target-update", targets, activeTargets: snapshot.qq.activeTargets, activeGroups: snapshot.qq.activeGroups });
+  const targets = {};
+  for (const key of keys) {
+    const separator = String(key).indexOf(":");
+    if (separator <= 0) continue;
+    const kind = key.slice(0, separator);
+    const id = key.slice(separator + 1);
+    const target = publicTargetView(kind, id);
+    if (target) targets[key] = target;
+  }
+  if (!Object.keys(targets).length) return;
+  const { activeTargets, activeGroups } = publicActiveState();
+  broadcast({ type: "target-update", targets, activeTargets, activeGroups });
 }
 
 function recordEvent(event) {
   if (["delta", "private-delta", "agent-progress"].includes(event.type)) {
-    const id = String(event.userId || event.groupId || "");
-    const key = event.userId ? `private:${id}` : id.startsWith("private:") ? id : `group:${id}`;
-    targetUpdateStream.queue(key);
+    const key = eventTargetKey(event);
+    if (key) targetUpdateStream.queue(key);
     return;
   }
   const metadata = eventMetadata(event);
   recentEvents.unshift(metadata);
   recentEvents.splice(100);
+  if (TARGET_UPDATE_EVENTS.has(event.type) && !event.isNewTarget) {
+    const key = eventTargetKey(event);
+    if (key) {
+      const separator = key.indexOf(":");
+      if (separator > 0 && publicTargetView(key.slice(0, separator), key.slice(separator + 1))) {
+        targetUpdateStream.keys?.delete(key);
+        publishTargetUpdate([key]);
+        return;
+      }
+    }
+  }
   broadcast({ type: "event", event: metadata, state: publicState() });
 }
 

@@ -1,3 +1,4 @@
+import os
 import SwiftUI
 
 struct StatusPill: View {
@@ -102,23 +103,41 @@ struct InfoBannerView: View {
 }
 
 enum DateFormatting {
-    static func shortTime(_ isoOrMs: String?) -> String {
-        guard let isoOrMs, !isoOrMs.isEmpty else { return "—" }
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = iso.date(from: isoOrMs) ?? ISO8601DateFormatter().date(from: isoOrMs) {
+    private struct Formatters: @unchecked Sendable {
+        let isoFractional: ISO8601DateFormatter
+        let isoStandard: ISO8601DateFormatter
+        let shortDisplay: DateFormatter
+
+        init() {
+            let isoFrac = ISO8601DateFormatter()
+            isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            self.isoFractional = isoFrac
+
+            self.isoStandard = ISO8601DateFormatter()
+
             let fmt = DateFormatter()
             fmt.dateFormat = "MM-dd HH:mm:ss"
-            return fmt.string(from: date)
+            self.shortDisplay = fmt
         }
-        return isoOrMs
+    }
+
+    private static let lock = OSAllocatedUnfairLock(initialState: Formatters())
+
+    static func shortTime(_ isoOrMs: String?) -> String {
+        guard let isoOrMs, !isoOrMs.isEmpty else { return "—" }
+        return lock.withLock { formatters in
+            if let date = formatters.isoFractional.date(from: isoOrMs) ?? formatters.isoStandard.date(from: isoOrMs) {
+                return formatters.shortDisplay.string(from: date)
+            }
+            return isoOrMs
+        }
     }
 
     static func shortTimestampMs(_ ms: Double?) -> String {
         guard let ms, ms > 0 else { return "尚无" }
         let date = Date(timeIntervalSince1970: ms / 1000.0)
-        let fmt = DateFormatter()
-        fmt.dateFormat = "MM-dd HH:mm:ss"
-        return fmt.string(from: date)
+        return lock.withLock { formatters in
+            formatters.shortDisplay.string(from: date)
+        }
     }
 }

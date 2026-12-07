@@ -15,6 +15,7 @@ import { createLiveConversationTools } from "./live-conversation.js";
 import { DEFAULT_HUMAN_PACING } from "./human-pacing.js";
 import { sharedContextLabel } from "./shared-context-reader.js";
 import { conversationReadSequence } from "../groups/group-state.js";
+import { FailureRetryScheduler, handleWorkerTurnFailure } from "../groups/trigger-manager.js";
 import { runConversationTurn } from "./conversation-turn.js";
 import { ensureWorkspaceMemoryFile } from "./workspace-bootstrap.js";
 import { ConversationFollowup } from "./conversation-followup.js";
@@ -29,7 +30,7 @@ import {
 } from "../security/subscription-policy.js";
 
 export class PrivateWorker {
-  constructor({ store, agent, oneBot, mediaManager, mediaDownloader = null, fileManager = null, stickerManager = null, stickerLabeler = null, triggerManager, subscriptionStore = null, automationClient = null, homeAssistant = null, persona = null, targetNameResolver = () => null, groupMemberDirectory = null, workspaceRoot = null, defaultCwd = null, taskGate = null, canRun = () => true, onEvent = () => {}, followupDurationMs, humanPacing = false, pacingConfig = DEFAULT_HUMAN_PACING } = {}) {
+  constructor({ store, agent, oneBot, mediaManager, mediaDownloader = null, fileManager = null, stickerManager = null, stickerLabeler = null, triggerManager, subscriptionStore = null, automationClient = null, homeAssistant = null, persona = null, targetNameResolver = () => null, groupMemberDirectory = null, workspaceRoot = null, defaultCwd = null, taskGate = null, canRun = () => true, onEvent = () => {}, followupDurationMs, humanPacing = false, pacingConfig = DEFAULT_HUMAN_PACING, retryBaseDelayMs = 2_000, retryMaxDelayMs = 30_000, maxFailureRetries = 3 } = {}) {
     this.store = store;
     this.agent = agent;
     this.oneBot = oneBot;
@@ -59,6 +60,16 @@ export class PrivateWorker {
     this.waitingChat = new Map();
     this.olderChatPermits = new Set();
     this.live = new Map();
+    this.failureRetries = new FailureRetryScheduler({
+      store: this.store,
+      triggerManager: this.triggerManager,
+      canRun: (id) => this.canRun(id),
+      isRunning: (id) => this.running.has(String(id)),
+      kick: (id) => this.kick(id),
+      baseDelayMs: retryBaseDelayMs,
+      maxDelayMs: retryMaxDelayMs,
+      maxRetries: maxFailureRetries
+    });
     this.followup = new ConversationFollowup({ store, targetType: "private", durationMs: followupDurationMs,
       humanPacing: this.humanPacing, pacingConfig: this.pacingConfig, botNameResolver: () => getAgentName(),
       canRun: (id) => this.canRun(id), blocked: () => Boolean(this.taskGate?.blocked),
@@ -148,6 +159,7 @@ export class PrivateWorker {
       this.waitingChat.set(id, waiting);
       return waiting;
     }
+    this.failureRetries.clearTimer(id);
     const release = this.taskGate?.tryEnter();
     this.followup.start(id);
     const run = this.runLoop(id).finally(() => {
@@ -211,21 +223,21 @@ export class PrivateWorker {
         else if (work.kind === "delivery") await this.retryDelivery(userId, work);
         else await this.runAgent(userId, work);
       } catch (error) {
-        const recalled = this.store.snapshot(userId).processing?.invalidatedByRecall === true;
-        await this.store.failWork(userId, error, error.delivery ? { delivery: error.delivery } : {});
-        if (recalled || error.code === "RECALLED_INPUT") {
-          this.setLive(userId, { status: "cancelled", error: null });
-          this.onEvent({ type: "private-recall-cancelled", userId, at: new Date().toISOString() });
-          return;
-        }
-        if (this.store.snapshot(userId).replyEnabled === false || error.code === "REPLY_DISABLED") {
-          this.setLive(userId, { status: "paused", error: null });
-          return;
-        }
-        this.setLive(userId, { status: error.code === "CANCELLED" ? "cancelled" : "error", error: error.message });
-        this.onEvent({ type: "private-error", userId, error: error.message, at: new Date().toISOString() });
+        await handleWorkerTurnFailure({
+          id: userId,
+          error,
+          store: this.store,
+          failureRetries: this.failureRetries,
+          canRun: (id) => this.canRun(id),
+          setLive: (id, patch) => this.setLive(id, patch),
+          onEvent: this.onEvent,
+          idField: "userId",
+          recallEventType: "private-recall-cancelled",
+          errorEventType: "private-error"
+        });
         return;
       }
+      this.failureRetries.clear(userId);
       if (this.stickerLabels.hasCommitBarrier(userId)) {
         if (this.store.snapshot(userId).replyFollowup) this.followup.publishQueued(userId);
         return;
@@ -262,6 +274,7 @@ export class PrivateWorker {
       return this.runQzoneTurnLocal(id, prompt, { trigger, qqToolContext });
     }
     if (this.taskGate?.blocked) { await this.taskGate.wait(); return this.runQzoneTurnLocal(id, prompt, { trigger, qqToolContext }); }
+    this.failureRetries.clearTimer(id);
     const release = this.taskGate?.tryEnter();
     const run = this.performQzoneTurn(id, prompt, trigger, qqToolContext).finally(() => {
       this.running.delete(id);
@@ -898,6 +911,7 @@ export class PrivateWorker {
   }
 
   async cancel(userId) {
+    this.failureRetries.clear(userId);
     const waiting = this.running.has(String(userId)) || this.sharedContexts?.busy("private", userId);
     await this.followup.cancel(userId);
     this.sharedContexts?.cancelTarget("private", userId);

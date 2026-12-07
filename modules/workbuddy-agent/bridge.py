@@ -40,6 +40,7 @@ import mimetypes
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -497,13 +498,37 @@ def _scan_shell_tokens(text: str) -> list[tuple[str, bool, bool]]:
             i += 1
             continue
 
-        if ch in ("|", "&"):
+        if ch == "|":
             flush()
-            if i + 1 < n and text[i + 1] == ch:
-                tokens.append((ch + ch, False, True))
+            if i + 1 < n and text[i + 1] in ("|", "&"):
+                tokens.append((ch + text[i + 1], False, True))
                 i += 2
             else:
                 tokens.append((ch, False, True))
+                i += 1
+            continue
+
+        if ch == "&":
+            # Keep fd/stream redirections like 2>&1, 1>&2, >&1, <&0 attached as
+            # non-separator tokens so the following fd/target is not treated as a command.
+            if buf and buf[-1] in (">", "<"):
+                buf.append(ch)
+                i += 1
+                continue
+            flush()
+            if i + 1 < n and text[i + 1] == "&":
+                tokens.append(("&&", False, True))
+                i += 2
+            elif i + 1 < n and text[i + 1] == ">":
+                if i + 2 < n and text[i + 2] == ">":
+                    buf.extend(("&", ">", ">"))
+                    i += 3
+                else:
+                    buf.extend(("&", ">"))
+                    i += 2
+            else:
+                tokens.append(("&", False, True))
+                i += 1
             continue
 
         buf.append(ch)
@@ -565,7 +590,7 @@ def _extract_path_candidate(token: str) -> str:
     if "=" in s and not s.startswith(("=", "/", "~", "\\")) and not re.match(r"^[A-Za-z]:[\\/]", s):
         _, rhs = s.split("=", 1)
         s = rhs.strip().strip("'\"")
-    s = re.sub(r"^(?:\d*>>?|<<?|<&|>&)\s*", "", s)
+    s = re.sub(r"^(?:\d*(?:>&|<&|>>?|<<?)|&>>?)\s*", "", s)
     return s.strip().strip("'\"")
 
 
@@ -822,6 +847,7 @@ class Bridge:
         self.force_cancel_wait_seconds = 2.0
         # thread_id -> SDK session_id 的落盘映射：桥/网关重启后还能续接会话
         self._session_map: Dict[str, str] = self._load_session_map()
+        self._active_clients: Dict[int, Any] = {}
 
     # ---------------- 生命周期 ----------------
 
@@ -1029,36 +1055,174 @@ class Bridge:
         log(f"已把 SDK 会话 {sdk_session_id} 复制到当前工作区会话库（原记录保留）")
 
     @staticmethod
-    async def _disconnect_client(client: Any) -> bool:
-        """Disconnect an SDK client and force-stop its CLI if SDK cleanup stalls."""
+    def _client_process(client: Any) -> Any:
         transport = getattr(client, "_transport", None)
-        process = getattr(transport, "_process", None)
-        disconnected = False
+        return getattr(transport, "_process", None) or getattr(client, "_process", None)
+
+    @staticmethod
+    async def _close_transport_fallback(transport: Any) -> None:
+        if transport is None:
+            return
+        close_fn = getattr(transport, "close", None)
+        if not callable(close_fn):
+            return
         try:
-            await asyncio.wait_for(client.disconnect(), timeout=8.0)
-            disconnected = True
+            await asyncio.wait_for(close_fn(), timeout=3.0)
+        except Exception:
+            pass
+
+    @staticmethod
+    async def _terminate_process(process: Any) -> bool:
+        if process is None:
+            return False
+        if getattr(process, "returncode", None) is not None:
+            return True
+        try:
+            process.terminate()
+        except ProcessLookupError:
+            return True
         except Exception as exc:
-            log(f"client disconnect 异常，改为终止 CLI: {exc}")
-        if process is not None and getattr(process, "returncode", None) is None:
+            log(f"终止 CLI 进程异常: {exc}")
+        try:
+            await asyncio.wait_for(process.wait(), timeout=5.0)
+            return True
+        except Exception:
             try:
-                process.terminate()
+                process.kill()
             except ProcessLookupError:
                 return True
+            except Exception as exc:
+                log(f"强杀 CLI 进程异常: {exc}")
             try:
                 await asyncio.wait_for(process.wait(), timeout=5.0)
                 return True
-            except Exception:
+            except Exception as exc:
+                log(f"无法确认失效 CLI 已退出: {exc}")
+                return False
+
+    async def _connect_client(self, client: Any) -> None:
+        """Connect and disconnect a client on the same owner task to satisfy AnyIO cancel scopes."""
+        loop = asyncio.get_running_loop()
+        ready: asyncio.Future[None] = loop.create_future()
+        close_event = asyncio.Event()
+        self._active_clients[id(client)] = client
+
+        async def lifecycle() -> None:
+            try:
+                await client.connect()
+            except BaseException as exc:
+                self._active_clients.pop(id(client), None)
+                if not ready.done():
+                    ready.set_exception(exc)
+                return
+            if not ready.done():
+                ready.set_result(None)
+            try:
+                await close_event.wait()
+            except asyncio.CancelledError:
+                if not close_event.is_set():
+                    proc = self._client_process(client)
+                    if proc is not None and getattr(proc, "returncode", None) is None:
+                        try:
+                            proc.terminate()
+                        except Exception:
+                            pass
+                    return
+                raise
+            finally:
+                self._active_clients.pop(id(client), None)
+                if close_event.is_set():
+                    disconnect_fn = getattr(client, "disconnect", None)
+                    if callable(disconnect_fn):
+                        await disconnect_fn()
+
+        owner_task = asyncio.create_task(lifecycle())
+        setattr(client, "_wb_lifecycle", (close_event, owner_task))
+        try:
+            await ready
+        except BaseException:
+            self._active_clients.pop(id(client), None)
+            if ready.done() and not ready.cancelled() and ready.exception() is None:
+                await self._disconnect_client(client)
+            else:
+                close_event.set()
+                if not owner_task.done():
+                    owner_task.cancel()
+                await asyncio.gather(owner_task, return_exceptions=True)
+            raise
+
+    def terminate_all_children_sync(self) -> int:
+        """Synchronously terminate all tracked CLI subprocesses (safe from signal handlers)."""
+        clients_by_id: Dict[int, Any] = dict(self._active_clients)
+        for session in list(self.sessions.values()):
+            if session.client is not None:
+                clients_by_id.setdefault(id(session.client), session.client)
+        terminated = 0
+        for client in clients_by_id.values():
+            proc = self._client_process(client)
+            if proc is not None and getattr(proc, "returncode", None) is None:
                 try:
-                    process.kill()
+                    proc.terminate()
+                    terminated += 1
                 except ProcessLookupError:
-                    return True
-                try:
-                    await asyncio.wait_for(process.wait(), timeout=5.0)
-                    return True
+                    pass
                 except Exception as exc:
-                    log(f"无法确认失效 CLI 已退出: {exc}")
-                    return False
-        return disconnected or (process is not None and process.returncode is not None)
+                    log(f"信号清理终止 CLI 异常: {exc}")
+        return terminated
+
+    @classmethod
+    async def _disconnect_client(cls, client: Any) -> bool:
+        """Disconnect an SDK client and force-stop its CLI if SDK cleanup stalls."""
+        if client is None:
+            return False
+        transport = getattr(client, "_transport", None)
+        process = cls._client_process(client)
+        disconnected = False
+
+        lifecycle = getattr(client, "_wb_lifecycle", None)
+        if lifecycle is not None:
+            close_event, owner_task = lifecycle
+            try:
+                delattr(client, "_wb_lifecycle")
+            except Exception:
+                pass
+            close_event.set()
+            if owner_task is asyncio.current_task():
+                try:
+                    await asyncio.wait_for(client.disconnect(), timeout=8.0)
+                    disconnected = True
+                except Exception as exc:
+                    log(f"client disconnect 异常，改为终止 CLI: {exc}")
+            else:
+                done, _ = await asyncio.wait({owner_task}, timeout=8.0)
+                if owner_task in done:
+                    if not owner_task.cancelled():
+                        exc = owner_task.exception()
+                        if exc is None:
+                            disconnected = True
+                        else:
+                            log(f"client disconnect 异常，改为终止 CLI: {exc}")
+                    else:
+                        log("client disconnect 所在任务已取消，改为终止 CLI")
+                else:
+                    owner_task.cancel()
+                    await asyncio.wait({owner_task}, timeout=1.0)
+                    log("client disconnect 超时，改为终止 CLI")
+        else:
+            try:
+                await asyncio.wait_for(client.disconnect(), timeout=8.0)
+                disconnected = True
+            except Exception as exc:
+                log(f"client disconnect 异常，改为终止 CLI: {exc}")
+
+        if not disconnected and transport is not None:
+            await cls._close_transport_fallback(transport)
+
+        if process is None:
+            process = cls._client_process(client)
+        if process is not None and getattr(process, "returncode", None) is None:
+            return await cls._terminate_process(process)
+        return disconnected or (process is not None and getattr(process, "returncode", None) is not None)
 
     @staticmethod
     def _is_transport_failure(exc: BaseException) -> bool:
@@ -1231,7 +1395,7 @@ class Bridge:
         repair_client = CodeBuddySDKClient(options=options)
         repaired_sdk_id = None
         try:
-            await repair_client.connect()
+            await self._connect_client(repair_client)
             await repair_client.query(
                 "这是旧会话模式迁移。只调用 ExitPlanMode 退出残留 Plan 状态并恢复 Agent。"
                 "不要发送消息。不要读取或修改文件。不要执行其他动作。"
@@ -1391,7 +1555,7 @@ class Bridge:
             # （从 ResultMessage.session_id 拿），不是桥这边的 thread_id。
             opts.resume = resume
         client = CodeBuddySDKClient(options=opts)
-        await client.connect()
+        await self._connect_client(client)
         session.client = client
         return client
 
@@ -2179,10 +2343,17 @@ class Bridge:
             turn.cancelled = True
             if turn.task:
                 turn.task.cancel()
-        for session in self.sessions.values():
+        seen_clients: set[int] = set()
+        for session in list(self.sessions.values()):
             if session.client is not None:
+                seen_clients.add(id(session.client))
                 await self._disconnect_client(session.client)
+                session.client = None
             session.closed = True
+        for client_id, client in list(self._active_clients.items()):
+            if client_id not in seen_clients:
+                seen_clients.add(client_id)
+                await self._disconnect_client(client)
         self.sessions.clear()
         return {"ok": True}
 
@@ -2209,6 +2380,8 @@ class Bridge:
 
 async def serve() -> None:
     bridge = Bridge()
+    loop = asyncio.get_running_loop()
+    stop_event = asyncio.Event()
     if os.name == "nt":
         sys.stdout.reconfigure(encoding="utf-8", newline="\n")
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
@@ -2217,49 +2390,104 @@ async def serve() -> None:
             # Windows subprocess pipes may not support overlapped IO on the inherited handle.
             return await asyncio.to_thread(sys.stdin.buffer.readline)
     else:
-        loop = asyncio.get_running_loop()
         reader = asyncio.StreamReader()
         await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
         read_line = reader.readline
 
-    tasks = set()
-    while True:
-        line = await read_line()
-        if not line:
-            break
-        text = line.decode("utf-8", errors="replace").strip()
-        if not text:
-            continue
-        try:
-            message = json.loads(text)
-        except Exception:
-            log(f"无法解析的输入行: {text[:200]}")
-            continue
+    def handle_termination_signal(signum: int) -> None:
+        log(f"收到退出信号 {signum}，清理子进程并退出")
+        bridge.terminate_all_children_sync()
+        stop_event.set()
 
-        request_id = message.get("id")
-        method = str(message.get("method") or "")
-        params = message.get("params") or {}
-
-        async def run(req_id=request_id, m=method, p=params) -> None:
+    installed_posix_signals: list[int] = []
+    installed_sync_signals: list[tuple[int, Any]] = []
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, sig_name, None)
+        if sig is None:
+            continue
+        if os.name != "nt":
             try:
-                result = await bridge.dispatch(m, p)
-                if req_id is not None:
-                    emit({"jsonrpc": "2.0", "id": req_id, "result": result})
-            except Exception as exc:
-                log(f"{m} 失败: {exc}")
-                if req_id is not None:
-                    emit({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "error": {"message": str(exc)},
-                    })
+                loop.add_signal_handler(sig, handle_termination_signal, sig)
+                installed_posix_signals.append(sig)
+                continue
+            except (NotImplementedError, RuntimeError):
+                pass
+        try:
+            prev = signal.getsignal(sig)
+            signal.signal(
+                sig,
+                lambda signum, _frame: (
+                    bridge.terminate_all_children_sync(),
+                    loop.call_soon_threadsafe(stop_event.set),
+                ),
+            )
+            installed_sync_signals.append((sig, prev))
+        except (ValueError, OSError):
+            pass
 
-        # 并发处理；turn/start 自身立刻返回，轮次在后台任务里跑
-        task = asyncio.create_task(run())
-        tasks.add(task)
-        task.add_done_callback(tasks.discard)
+    tasks = set()
+    try:
+        while not stop_event.is_set():
+            read_task = asyncio.create_task(read_line())
+            stop_task = asyncio.create_task(stop_event.wait())
+            done, pending = await asyncio.wait(
+                {read_task, stop_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for p in pending:
+                p.cancel()
+            if stop_task in done:
+                break
+            line = read_task.result()
+            if not line:
+                break
+            text = line.decode("utf-8", errors="replace").strip()
+            if not text:
+                continue
+            try:
+                message = json.loads(text)
+            except Exception:
+                log(f"无法解析的输入行: {text[:200]}")
+                continue
 
-    await bridge.shutdown({})
+            request_id = message.get("id")
+            method = str(message.get("method") or "")
+            params = message.get("params") or {}
+
+            async def run(req_id=request_id, m=method, p=params) -> None:
+                try:
+                    result = await bridge.dispatch(m, p)
+                    if req_id is not None:
+                        emit({"jsonrpc": "2.0", "id": req_id, "result": result})
+                except Exception as exc:
+                    log(f"{m} 失败: {exc}")
+                    if req_id is not None:
+                        emit({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {"message": str(exc)},
+                        })
+
+            # 并发处理；turn/start 自身立刻返回，轮次在后台任务里跑
+            task = asyncio.create_task(run())
+            tasks.add(task)
+            task.add_done_callback(tasks.discard)
+    finally:
+        for sig in installed_posix_signals:
+            try:
+                loop.remove_signal_handler(sig)
+            except Exception:
+                pass
+        for sig, prev in installed_sync_signals:
+            try:
+                signal.signal(sig, prev)
+            except Exception:
+                pass
+        try:
+            await asyncio.wait_for(bridge.shutdown({}), timeout=4.0)
+        except Exception as exc:
+            log(f"关闭桥接时清理异常: {exc}")
+        bridge.terminate_all_children_sync()
 
 
 if __name__ == "__main__":

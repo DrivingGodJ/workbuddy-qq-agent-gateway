@@ -178,11 +178,20 @@ public final class AppState {
     public let personaPortability = PersonaPortabilityService()
     public let onboarding: OnboardingOrchestrator
 
+    private struct PendingTargetUpdateBatch {
+        var targets: [String: ConversationTarget] = [:]
+        var activeTargets: [String]?
+        var activeGroups: [String]?
+    }
+
     private let userDefaults: UserDefaults
     private var maintenanceTimerTask: Task<Void, Never>?
     private var qqStatusPollingTask: Task<Void, Never>?
     private var qqLoginMonitorTask: Task<Void, Never>?
-    private var streamedStateRevision: UInt64 = 0
+    private var streamCoalesceTask: Task<Void, Never>?
+    private var pendingStreamState: GatewayState?
+    private var pendingTargetUpdate: PendingTargetUpdateBatch?
+    private(set) var streamedStateRevision: UInt64 = 0
     private var started = false
 
     public init(
@@ -441,6 +450,7 @@ public final class AppState {
     }
 
     public func connectStreamsAndRefresh() async {
+        resetPendingStreamUpdates()
         let baseURL = URL(string: "http://127.0.0.1:\(runtimePaths.hubPort)")!
         let token = keychain.read(account: .hubApiToken) ?? ""
         await apiClient.configure(baseURL: baseURL, token: token)
@@ -468,7 +478,7 @@ public final class AppState {
             async let stateTask = apiClient.fetchState(refreshMetadata: forceMetadata)
             async let maintTask = apiClient.fetchMaintenance()
             let (newState, newMaint) = try await (stateTask, maintTask)
-            if streamedStateRevision == revision {
+            if streamedStateRevision == revision && !hasPendingStreamUpdates {
                 applyState(newState)
             }
             maintenance = newMaint
@@ -814,6 +824,7 @@ public final class AppState {
         maintenanceTimerTask?.cancel()
         qqStatusPollingTask?.cancel()
         qqLoginMonitorTask?.cancel()
+        resetPendingStreamUpdates()
         powerManager.stopKeepAwake()
         await eventStream.stop()
         let effectiveStopColima = stopColima ?? !keepColimaRunningOnQuit
@@ -871,38 +882,120 @@ public final class AppState {
         syncQQLoginPrompt()
     }
 
-    private func handleStreamPayload(_ payload: GatewayStreamPayload) {
+    private var hasPendingStreamUpdates: Bool {
+        streamCoalesceTask != nil || pendingStreamState != nil || pendingTargetUpdate != nil
+    }
+
+    private func resetPendingStreamUpdates() {
+        streamCoalesceTask?.cancel()
+        streamCoalesceTask = nil
+        pendingStreamState = nil
+        pendingTargetUpdate = nil
+    }
+
+    func handleStreamPayload(_ payload: GatewayStreamPayload) {
         switch payload {
         case .snapshot(let state):
-            streamedStateRevision &+= 1
+            resetPendingStreamUpdates()
             applyState(state)
         case .targetUpdate(let targets, let activeTargets, let activeGroups):
-            guard var current = gatewayState else { return }
-            streamedStateRevision &+= 1
-            var qq = current.qq ?? QQStatePayload()
-            var groups = qq.groups ?? [:]
-            var privates = qq.privateChats ?? [:]
+            guard gatewayState != nil || pendingStreamState != nil else { return }
+            var batch = pendingTargetUpdate ?? PendingTargetUpdateBatch()
             for (key, target) in targets {
-                if key.hasPrefix("private:") {
-                    privates[target.targetId] = target
-                } else {
-                    groups[target.targetId] = target
-                }
+                batch.targets[key] = target
             }
-            qq.groups = groups
-            qq.privateChats = privates
-            if let activeTargets { qq.activeTargets = activeTargets }
-            if let activeGroups { qq.activeGroups = activeGroups }
-            current.qq = qq
-            gatewayState = current
+            if let activeTargets {
+                batch.activeTargets = activeTargets
+            }
+            if let activeGroups {
+                batch.activeGroups = activeGroups
+            }
+            pendingTargetUpdate = batch
+            scheduleStreamFlushIfNeeded()
         case .event(_, let state), .stateRefresh(_, let state):
-            streamedStateRevision &+= 1
-            applyState(state)
+            if gatewayState == nil {
+                resetPendingStreamUpdates()
+                applyState(state)
+            } else {
+                pendingStreamState = state
+                pendingTargetUpdate = nil
+                scheduleStreamFlushIfNeeded()
+            }
         }
     }
 
+    private func scheduleStreamFlushIfNeeded() {
+        guard streamCoalesceTask == nil else { return }
+        streamCoalesceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(60))
+            guard !Task.isCancelled, let self else { return }
+            self.flushPendingStreamUpdates()
+        }
+    }
+
+    func flushPendingStreamUpdates() {
+        streamCoalesceTask = nil
+        if let fullState = pendingStreamState {
+            pendingStreamState = nil
+            applyState(fullState)
+        }
+        if let batch = pendingTargetUpdate {
+            pendingTargetUpdate = nil
+            applyTargetUpdate(
+                targets: batch.targets,
+                activeTargets: batch.activeTargets,
+                activeGroups: batch.activeGroups
+            )
+        }
+    }
+
+    private func applyTargetUpdate(
+        targets: [String: ConversationTarget],
+        activeTargets: [String]?,
+        activeGroups: [String]?
+    ) {
+        guard var current = gatewayState else { return }
+        var qq = current.qq ?? QQStatePayload()
+        var groups = qq.groups ?? [:]
+        var privates = qq.privateChats ?? [:]
+        var changed = false
+
+        for (key, target) in targets {
+            if key.hasPrefix("private:") {
+                if privates[target.targetId] != target {
+                    privates[target.targetId] = target
+                    changed = true
+                }
+            } else {
+                if groups[target.targetId] != target {
+                    groups[target.targetId] = target
+                    changed = true
+                }
+            }
+        }
+
+        if let activeTargets, qq.activeTargets != activeTargets {
+            qq.activeTargets = activeTargets
+            changed = true
+        }
+        if let activeGroups, qq.activeGroups != activeGroups {
+            qq.activeGroups = activeGroups
+            changed = true
+        }
+
+        guard changed else { return }
+        qq.groups = groups
+        qq.privateChats = privates
+        current.qq = qq
+        streamedStateRevision &+= 1
+        gatewayState = current
+    }
+
     private func applyState(_ state: GatewayState) {
-        gatewayState = state
+        if gatewayState != state {
+            streamedStateRevision &+= 1
+            gatewayState = state
+        }
         if selectedTarget == nil {
             if let firstGroup = sortedGroups.first {
                 selectedTarget = .group(firstGroup.targetId)

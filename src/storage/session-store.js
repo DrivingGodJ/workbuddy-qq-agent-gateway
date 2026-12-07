@@ -22,6 +22,61 @@ export function rateLimitResumeAt(error) {
   return Number.isFinite(timestamp) ? timestamp + 5_000 : null;
 }
 
+export function isAuthTurnError(error) {
+  const code = String(error?.code || "");
+  if (["WORKBUDDY_AUTH_ERROR", "AUTH_REQUIRED", "UNAUTHENTICATED"].includes(code)) return true;
+  const message = String(error?.message || error || "");
+  return /未登录|请先登录|登录已失效|authentication failed|not logged in|unauthorized/i.test(message);
+}
+
+export function isBridgeOrTimeoutError(error) {
+  const code = String(error?.code || "");
+  if ([
+    "WORKBUDDY_BRIDGE_DISCONNECTED",
+    "WORKBUDDY_IDLE_TIMEOUT",
+    "WORKBUDDY_COMPACTION_TIMEOUT",
+    "WORKBUDDY_TRANSIENT_UPSTREAM",
+    "WORKBUDDY_BRIDGE_TIMEOUT",
+    "THREAD_RESUME_FAILED"
+  ].includes(code)) return true;
+  if (error?.name === "WorkBuddyResumeError") return true;
+  const message = String(error?.message || error || "");
+  return /bridge disconnected|timed out|EPIPE|ETIMEDOUT|ECONNRESET|ECONNREFUSED/i.test(message);
+}
+
+export function isRecoverableTurnError(error) {
+  if (!error) return false;
+  const code = String(error?.code || "");
+  if (["RECALLED_INPUT", "REPLY_DISABLED", "CANCELLED"].includes(code)) return false;
+  if (error?.name === "WorkBuddyTurnCancelledError") return false;
+  if (isAuthTurnError(error)) return false;
+  if (rateLimitResumeAt(error) != null) return false;
+  return isBridgeOrTimeoutError(error) || error?.safeToRetry === true;
+}
+
+function rollbackUnconfirmedTurnReads(group, processing) {
+  if (Number(group.liveSession?.lastSentSequence || 0) > 0 || group.failedDelivery) return;
+  const hasBaseline = Array.isArray(processing?.priorReadSequences);
+  const priorReadSet = new Set((processing?.priorReadSequences || []).map(Number));
+  const priorLastRead = Math.max(0, Number(processing?.priorReadSequence || 0));
+  let rolledBack = false;
+  for (const message of group.pendingMessages) {
+    if (message.readAt && (!hasBaseline || !priorReadSet.has(Number(message.sequence)))) {
+      delete message.readAt;
+      rolledBack = true;
+    }
+  }
+  if (group.liveSession && Number(group.liveSession.lastReadSequence || 0) > priorLastRead) {
+    group.liveSession.lastReadSequence = priorLastRead;
+  }
+  if (rolledBack) {
+    const deferred = Number(group.deferredThroughSequence || 0);
+    if (Number(group.periodicCheckedThroughSequence || 0) > deferred) {
+      group.periodicCheckedThroughSequence = deferred;
+    }
+  }
+}
+
 export class SessionStore {
   constructor({ filePath, clock = () => new Date(), defaultAgentConfig = null } = {}) {
     this.filePath = filePath;
@@ -53,8 +108,12 @@ export class SessionStore {
         && ["message_count", "scheduled"].includes(group.pendingTrigger?.reason)) group.pendingTrigger = null;
       if (group.busy || group.processing) {
         group.replyFollowup = null;
-        const interruptedAuto = !group.failedDelivery && group.processing?.trigger?.reason === "subscription_auto";
-        const interruptedStickerLabel = !group.failedDelivery && group.processing?.kind === "sticker_label";
+        const interruptedProcessing = group.processing;
+        const interruptedAuto = !group.failedDelivery && interruptedProcessing?.trigger?.reason === "subscription_auto";
+        const interruptedStickerLabel = !group.failedDelivery && interruptedProcessing?.kind === "sticker_label";
+        if (interruptedProcessing?.kind === "agent" && Array.isArray(interruptedProcessing.priorReadSequences)) {
+          rollbackUnconfirmedTurnReads(group, interruptedProcessing);
+        }
         group.busy = false;
         group.processing = null;
         if (!interruptedStickerLabel) {
@@ -493,7 +552,11 @@ export class SessionStore {
       cutoffSequence,
       processingUntilMessageId: messages.at(-1)?.messageId || null,
       trigger,
-      startedAt: this.nowIso()
+      startedAt: this.nowIso(),
+      priorReadSequence: Math.max(0, Number(group.liveSession?.lastReadSequence || 0)),
+      priorReadSequences: group.pendingMessages
+        .filter((message) => Boolean(message.readAt))
+        .map((message) => Number(message.sequence))
     };
     await this.save();
     return { kind: "agent", trigger: structuredClone(trigger), messages: structuredClone(messages), delivery: null };
@@ -805,7 +868,7 @@ export class SessionStore {
     return processed;
   }
 
-  async failWork(groupId, error, { delivery = null } = {}) {
+  async failWork(groupId, error, { delivery = null, rollbackReadAt = false } = {}) {
     const group = this.ensureGroup(groupId);
     const processing = group.processing;
     group.busy = false;
@@ -813,6 +876,7 @@ export class SessionStore {
     group.replyFollowup = null;
     const recalled = processing?.invalidatedByRecall === true || error?.code === "RECALLED_INPUT";
     const paused = group.replyEnabled === false || error?.code === "REPLY_DISABLED" || recalled;
+    const cancelled = error?.code === "CANCELLED" || error?.name === "WorkBuddyTurnCancelledError";
     group.lastError = paused ? null : String(error?.message || error).slice(0, 2000);
     if (paused && !recalled && processing?.trigger && !group.pendingTrigger) {
       group.pendingTrigger = structuredClone(processing.trigger);
@@ -832,6 +896,9 @@ export class SessionStore {
       });
     } else if (group.failedDelivery) {
       group.failedDelivery.failedAt = this.nowIso();
+    } else if (!paused && !cancelled && !isAuthTurnError(error)
+      && (rollbackReadAt === true || isBridgeOrTimeoutError(error))) {
+      rollbackUnconfirmedTurnReads(group, processing);
     }
     await this.save();
   }

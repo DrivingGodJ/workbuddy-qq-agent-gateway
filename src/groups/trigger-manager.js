@@ -1,4 +1,145 @@
 import { DEFAULT_HUMAN_PACING, computeBurstDebounceMs } from "../qq/human-pacing.js";
+import { isAuthTurnError, isRecoverableTurnError } from "../storage/session-store.js";
+
+function latestUnreadPending(group) {
+  const deferred = Number(group?.deferredThroughSequence || 0);
+  return [...(group?.pendingMessages || [])].reverse().find((message) =>
+    !message.readAt && !message.isSelf && Number(message.sequence) > deferred) || null;
+}
+
+/**
+ * Bounded exponential-backoff retry scheduler for recoverable worker failures.
+ * Caps consecutive automatic retries per target before falling back to periodic sweep.
+ */
+export class FailureRetryScheduler {
+  constructor({
+    store,
+    triggerManager,
+    canRun = () => true,
+    isRunning = () => false,
+    kick = () => {},
+    baseDelayMs = 2_000,
+    maxDelayMs = 30_000,
+    maxRetries = 3
+  } = {}) {
+    this.store = store;
+    this.triggerManager = triggerManager;
+    this.canRun = canRun;
+    this.isRunning = isRunning;
+    this.kick = kick;
+    this.baseDelayMs = Math.max(1, Number(baseDelayMs) || 2_000);
+    this.maxDelayMs = Math.max(this.baseDelayMs, Number(maxDelayMs) || 30_000);
+    this.maxRetries = Math.max(0, Math.floor(Number(maxRetries ?? 3)));
+    this.counts = new Map();
+    this.timers = new Map();
+  }
+
+  clearTimer(targetId) {
+    const id = String(targetId);
+    const timer = this.timers.get(id);
+    if (timer) clearTimeout(timer);
+    this.timers.delete(id);
+  }
+
+  clear(targetId) {
+    const id = String(targetId);
+    this.clearTimer(id);
+    this.counts.delete(id);
+  }
+
+  clearAll() {
+    for (const id of [...this.timers.keys()]) this.clearTimer(id);
+    this.counts.clear();
+  }
+
+  schedule(targetId) {
+    const id = String(targetId);
+    if (!this.canRun(id) || this.timers.has(id)) return false;
+    if ((this.store.rateLimitUntil?.(id) || 0) > Date.now()) return false;
+    const attempt = this.counts.get(id) || 0;
+    if (attempt >= this.maxRetries) return false;
+    const snap = this.store.snapshot(id);
+    if (!snap.pendingTrigger && !snap.failedDelivery && !latestUnreadPending(snap)) {
+      return false;
+    }
+    const delayMs = Math.min(this.maxDelayMs, this.baseDelayMs * (2 ** attempt));
+    this.counts.set(id, attempt + 1);
+    const timer = setTimeout(() => {
+      this.timers.delete(id);
+      this.execute(id).catch((error) => {
+        console.warn(`Post-failure retry failed for ${id}: ${error.message}`);
+      });
+    }, delayMs);
+    timer.unref?.();
+    this.timers.set(id, timer);
+    return true;
+  }
+
+  async execute(targetId) {
+    const id = String(targetId);
+    if (!this.canRun(id) || this.isRunning(id)) return;
+    if ((this.store.rateLimitUntil?.(id) || 0) > Date.now()) return;
+    const snap = this.store.snapshot(id);
+    if (snap.pendingTrigger) {
+      this.kick(id);
+      return;
+    }
+    if (snap.failedDelivery) {
+      await this.triggerManager?.request?.(id, "retry", {});
+      return;
+    }
+    const triggered = await this.triggerManager?.reconsiderPending?.(id);
+    if (triggered) return;
+    const latest = this.store.snapshot(id);
+    if (latest.pendingTrigger) {
+      this.kick(id);
+      return;
+    }
+    const unread = latestUnreadPending(latest);
+    if (unread) {
+      await this.triggerManager?.request?.(id, "retry", unread);
+    }
+  }
+}
+
+export async function handleWorkerTurnFailure({
+  id,
+  error,
+  store,
+  failureRetries,
+  canRun,
+  setLive,
+  onEvent,
+  idField,
+  recallEventType,
+  errorEventType
+}) {
+  const before = store.snapshot(id);
+  const recalled = before.processing?.invalidatedByRecall === true || error?.code === "RECALLED_INPUT";
+  const paused = before.replyEnabled === false || error?.code === "REPLY_DISABLED";
+  const cancelled = error?.code === "CANCELLED" || error?.name === "WorkBuddyTurnCancelledError";
+  const canRollbackRead = !recalled && !paused && !cancelled && !isAuthTurnError(error);
+  await store.failWork(id, error, {
+    ...(error?.delivery ? { delivery: error.delivery } : {}),
+    rollbackReadAt: canRollbackRead
+  });
+  if (recalled) {
+    failureRetries.clear(id);
+    setLive(id, { status: "cancelled", error: null });
+    onEvent({ type: recallEventType, [idField]: id, at: new Date().toISOString() });
+    return;
+  }
+  if (store.snapshot(id).replyEnabled === false || error?.code === "REPLY_DISABLED") {
+    failureRetries.clear(id);
+    setLive(id, { status: "paused", error: null });
+    return;
+  }
+  setLive(id, { status: cancelled ? "cancelled" : "error", error: error.message });
+  onEvent({ type: errorEventType, [idField]: id, error: error.message, at: new Date().toISOString() });
+  if (canRollbackRead && isRecoverableTurnError(error) && canRun(id)) {
+    failureRetries.schedule(id);
+  }
+}
 
 export class TriggerManager {
   constructor({
@@ -129,7 +270,7 @@ export class TriggerManager {
     // In particular, an old OWNER mention must not replace a new member followup.
     const latestWake = [...group.pendingMessages].reverse().find((message) =>
       !message.readAt && Number(message.sequence) > Number(group.deferredThroughSequence || 0)
-      && message.mentionedBot);
+      && (this.targetType === "private" ? !message.isSelf : message.mentionedBot));
     if (latestWake) return this.request(groupId, latestWake.eventType === "poke" ? "poke" : "mention", latestWake);
     return null;
   }
@@ -156,7 +297,13 @@ export class TriggerManager {
     this.nextCheckAt += (Math.floor((now - this.nextCheckAt) / this.periodicMs) + 1) * this.periodicMs;
     for (const group of this.store.listGroups()) {
       if (!this.isAllowed(group.groupId)) continue;
-      const trigger = await this.store.requestPeriodicTrigger(group.groupId, this.startupPendingSequence.get(String(group.groupId)) || 0);
+      if (group.replyEnabled === false) continue;
+      if ((this.store.rateLimitUntil?.(group.groupId) || 0) > now) continue;
+      if (group.lastError && isAuthTurnError({ message: group.lastError })) continue;
+      const startupSequence = this.targetType === "private"
+        ? 0
+        : (this.startupPendingSequence.get(String(group.groupId)) || 0);
+      const trigger = await this.store.requestPeriodicTrigger(group.groupId, startupSequence);
       if (trigger) this.kick(group.groupId);
     }
   }

@@ -788,6 +788,144 @@ class BridgeRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 res = await can_use_tool(tool_name, payload, None)
                 self.assertIsInstance(res, PermissionResultDeny, f"Expected deny in dontAsk for {tool_name}")
 
+    def test_scan_shell_tokens_handles_pipes_ampersands_and_redirections_without_hanging(self) -> None:
+        # Single pipe, single &, &&, ||, |&, and fd/stream redirections must all terminate quickly.
+        cases = [
+            ("echo a | head -1", [("echo", False, False), ("a", False, False), ("|", False, True), ("head", False, False), ("-1", False, False)]),
+            ("sleep 1 & echo b", [("sleep", False, False), ("1", False, False), ("&", False, True), ("echo", False, False), ("b", False, False)]),
+            ("a && b || c", [("a", False, False), ("&&", False, True), ("b", False, False), ("||", False, True), ("c", False, False)]),
+            ("cmd1 |& cmd2", [("cmd1", False, False), ("|&", False, True), ("cmd2", False, False)]),
+            ("cmd 2>&1", [("cmd", False, False), ("2>&1", False, False)]),
+            ("cmd 1>&2", [("cmd", False, False), ("1>&2", False, False)]),
+            ("cmd >&1", [("cmd", False, False), (">&1", False, False)]),
+            ("cmd &>out.txt", [("cmd", False, False), ("&>out.txt", False, False)]),
+            ("cmd &>>out.txt", [("cmd", False, False), ("&>>out.txt", False, False)]),
+            (
+                'python3 -c "import sys; print(sys.version)" 2>&1 | head -1',
+                [
+                    ("python3", False, False),
+                    ("-c", False, False),
+                    ("import sys; print(sys.version)", True, False),
+                    ("2>&1", False, False),
+                    ("|", False, True),
+                    ("head", False, False),
+                    ("-1", False, False),
+                ],
+            ),
+        ]
+        for command, expected in cases:
+            with self.subTest(command=command):
+                tokens = BRIDGE_MODULE._scan_shell_tokens(command)
+                self.assertEqual(tokens, expected)
+                # Redirections must never emit a bare '&' separator that promotes '1' to command position.
+                if "2>&1" in command or "1>&2" in command or ">&1" in command:
+                    self.assertFalse(any(tok == "&" and sep for tok, _q, sep in tokens))
+
+    async def test_workspace_write_allows_safe_piped_redirections_and_blocks_traversal_immediately(self) -> None:
+        from codebuddy_agent_sdk import PermissionResultAllow, PermissionResultDeny
+        with tempfile.TemporaryDirectory() as ws_dir:
+            bridge = BRIDGE_MODULE.Bridge()
+            session = BRIDGE_MODULE.Session("thread-ws-redir", ws_dir)
+            session.permission_mode = "acceptEdits"
+            fake = FakeClient()
+            fake.connect = AsyncMock()
+            with patch("codebuddy_agent_sdk.CodeBuddySDKClient", return_value=fake) as factory:
+                await bridge._make_client(session)
+            can_use_tool = factory.call_args.kwargs["options"].can_use_tool
+
+            for safe_cmd in [
+                'python3 -c "import sys; print(sys.version)" 2>&1 | head -1',
+                "python3 script.py 1>&2",
+                "python3 script.py > out.txt 2>&1",
+                "python3 script.py &> out.txt",
+                "python3 script.py |& head -5",
+            ]:
+                res = await can_use_tool("Bash", {"command": safe_cmd}, None)
+                self.assertIsInstance(res, PermissionResultAllow, f"Expected allow for: {safe_cmd}")
+
+            for blocked_cmd in [
+                'tail -30 "../logs/chat-hub.err.log" 2>&1',
+                "python3 script.py 2>&/etc/passwd",
+                "python3 script.py >&/etc/passwd",
+                "python3 script.py &>/etc/passwd",
+                "python3 script.py &>>/etc/passwd",
+                "echo ok 2>&1 | env",
+            ]:
+                res = await can_use_tool("Bash", {"command": blocked_cmd}, None)
+                self.assertIsInstance(res, PermissionResultDeny, f"Expected deny for: {blocked_cmd}")
+
+    async def test_connect_and_disconnect_share_owner_task_and_cancel_scope_errors_still_kill_cli(self) -> None:
+        from types import SimpleNamespace
+
+        bridge = BRIDGE_MODULE.Bridge()
+        session = BRIDGE_MODULE.Session("thread-owner-task", "/tmp")
+        tasks_seen = {}
+
+        class TaskCheckingClient:
+            def __init__(self) -> None:
+                self.disconnected = False
+                self._transport = SimpleNamespace(_process=None)
+
+            async def connect(self) -> None:
+                tasks_seen["connect"] = asyncio.current_task()
+
+            async def disconnect(self) -> None:
+                tasks_seen["disconnect"] = asyncio.current_task()
+                if tasks_seen["disconnect"] is not tasks_seen["connect"]:
+                    raise RuntimeError("Attempted to exit cancel scope in a different task than it was entered in")
+                self.disconnected = True
+
+        client = TaskCheckingClient()
+        with patch("codebuddy_agent_sdk.CodeBuddySDKClient", return_value=client):
+            # Connect from task A, disconnect from task B.
+            await asyncio.create_task(bridge._make_client(session))
+            ok = await asyncio.create_task(bridge._disconnect_client(client))
+
+        self.assertTrue(ok)
+        self.assertTrue(client.disconnected)
+        self.assertIs(tasks_seen["connect"], tasks_seen["disconnect"])
+
+        # Fallback: an unmanaged client raising AnyIO cancel-scope error still closes transport and terminates CLI.
+        class FakeProcess:
+            def __init__(self) -> None:
+                self.returncode = None
+                self.terminated = False
+
+            def terminate(self) -> None:
+                self.terminated = True
+                self.returncode = -15
+
+            async def wait(self) -> int:
+                return -15
+
+        proc = FakeProcess()
+        transport = SimpleNamespace(_process=proc, closed=False)
+
+        async def close_transport() -> None:
+            transport.closed = True
+
+        transport.close = close_transport
+
+        class BrokenScopeClient:
+            def __init__(self) -> None:
+                self._transport = transport
+
+            async def disconnect(self) -> None:
+                raise RuntimeError("Attempted to exit cancel scope in a different task than it was entered in")
+
+        broken = BrokenScopeClient()
+        self.assertTrue(await bridge._disconnect_client(broken))
+        self.assertTrue(transport.closed)
+        self.assertTrue(proc.terminated)
+
+        # Signal cleanup terminates all tracked active CLI processes synchronously.
+        proc2 = FakeProcess()
+        session2 = BRIDGE_MODULE.Session("thread-signal-clean", "/tmp")
+        session2.client = SimpleNamespace(_transport=SimpleNamespace(_process=proc2))
+        bridge.sessions[session2.thread_id] = session2
+        self.assertEqual(bridge.terminate_all_children_sync(), 1)
+        self.assertTrue(proc2.terminated)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1010,4 +1010,123 @@ struct GatewayCoreTests {
         state3.prepareOnboardingForDisplay(isManualRerun: true)
         #expect(state3.onboarding.currentStep == .detectMode)
     }
+
+    @Test("DateFormatting caches formatters and formats ISO-8601 and epoch ms timestamps")
+    func dateFormattingBehavior() {
+        #expect(DateFormatting.shortTime(nil) == "—")
+        #expect(DateFormatting.shortTime("") == "—")
+        #expect(DateFormatting.shortTime("not-a-timestamp") == "not-a-timestamp")
+
+        let fractional = DateFormatting.shortTime("2026-12-06T12:34:56.789Z")
+        let standard = DateFormatting.shortTime("2026-12-06T12:34:56Z")
+        #expect(fractional == standard)
+        #expect(fractional.count == 14)
+
+        #expect(DateFormatting.shortTimestampMs(nil) == "尚无")
+        #expect(DateFormatting.shortTimestampMs(0) == "尚无")
+        #expect(DateFormatting.shortTimestampMs(1_765_024_496_000).count == 14)
+    }
+
+    @Test("GatewayEventStream decodes event frames with targets fallback when state is omitted")
+    func gatewayStreamEventTargetsFallback() throws {
+        let line = #"data: {"type":"event","event":{"type":"message","groupId":"10001"},"targets":{"group:10001":{"groupId":"10001","targetType":"group","targetId":"10001","replyEnabled":true,"activeReply":{"running":true,"text":"新消息"}}},"activeTargets":["group:10001"]}"#
+        let payload = try #require(GatewayEventStream.payload(fromDataLine: line))
+        guard case .targetUpdate(let targets, let activeTargets, _) = payload else {
+            Issue.record("Expected targetUpdate fallback for target-scoped event frame")
+            return
+        }
+        #expect(targets["group:10001"]?.activeReply?.text == "新消息")
+        #expect(activeTargets == ["group:10001"])
+    }
+
+    @Test("AppState coalesces rapid SSE target updates and skips no-op updates")
+    @MainActor
+    func appStateCoalescesStreamUpdatesAndSkipsNoOps() async throws {
+        let suiteName = "WorkBuddyQQGatewayTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let appState = AppState(userDefaults: defaults)
+        let snapshotJSON = """
+        {
+          "version": 5,
+          "qq": {
+            "groups": {
+              "10001": {
+                "groupId": "10001",
+                "replyEnabled": true,
+                "targetType": "group",
+                "targetId": "10001",
+                "activeReply": { "running": true, "text": "init" }
+              }
+            },
+            "privateChats": {
+              "20002": {
+                "groupId": "20002",
+                "replyEnabled": true,
+                "targetType": "private",
+                "targetId": "20002",
+                "activeReply": { "running": false, "text": "" }
+              }
+            },
+            "activeTargets": ["group:10001"]
+          }
+        }
+        """
+        let initialState = try JSONDecoder().decode(GatewayState.self, from: Data(snapshotJSON.utf8))
+        appState.handleStreamPayload(.snapshot(initialState))
+        #expect(appState.gatewayState?.qq?.groups?["10001"]?.activeReply?.text == "init")
+        let revAfterSnapshot = appState.streamedStateRevision
+
+        let groupChunk1 = try JSONDecoder().decode(
+            ConversationTarget.self,
+            from: Data(#"{"groupId":"10001","replyEnabled":true,"targetType":"group","targetId":"10001","activeReply":{"running":true,"text":"chunk1"}}"#.utf8)
+        )
+        let privateChunk = try JSONDecoder().decode(
+            ConversationTarget.self,
+            from: Data(#"{"groupId":"20002","replyEnabled":true,"targetType":"private","targetId":"20002","activeReply":{"running":true,"text":"dm1"}}"#.utf8)
+        )
+        let groupChunk2 = try JSONDecoder().decode(
+            ConversationTarget.self,
+            from: Data(#"{"groupId":"10001","replyEnabled":true,"targetType":"group","targetId":"10001","activeReply":{"running":true,"text":"chunk2"}}"#.utf8)
+        )
+
+        appState.handleStreamPayload(.targetUpdate(
+            targets: ["group:10001": groupChunk1],
+            activeTargets: ["group:10001"],
+            activeGroups: nil
+        ))
+        appState.handleStreamPayload(.targetUpdate(
+            targets: ["private:20002": privateChunk],
+            activeTargets: ["group:10001", "private:20002"],
+            activeGroups: nil
+        ))
+        appState.handleStreamPayload(.targetUpdate(
+            targets: ["group:10001": groupChunk2],
+            activeTargets: ["group:10001", "private:20002"],
+            activeGroups: nil
+        ))
+
+        // Queued into the 60ms coalescing batch rather than mutated synchronously on every frame.
+        #expect(appState.streamedStateRevision == revAfterSnapshot)
+
+        for _ in 0..<50 {
+            if appState.streamedStateRevision > revAfterSnapshot { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        #expect(appState.streamedStateRevision == revAfterSnapshot + 1)
+        #expect(appState.gatewayState?.qq?.groups?["10001"]?.activeReply?.text == "chunk2")
+        #expect(appState.gatewayState?.qq?.privateChats?["20002"]?.activeReply?.text == "dm1")
+        #expect(appState.gatewayState?.qq?.activeTargets == ["group:10001", "private:20002"])
+
+        let revAfterMerge = appState.streamedStateRevision
+        appState.handleStreamPayload(.targetUpdate(
+            targets: ["group:10001": groupChunk2],
+            activeTargets: ["group:10001", "private:20002"],
+            activeGroups: nil
+        ))
+        try await Task.sleep(for: .milliseconds(120))
+        #expect(appState.streamedStateRevision == revAfterMerge)
+    }
 }

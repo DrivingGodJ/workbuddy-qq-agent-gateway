@@ -234,3 +234,137 @@ test("WorkBuddyClient survives async EPIPE on child.stdin, cleans up stale bridg
   assert.deepEqual(catalog.data, [{ model: "hy4std" }]);
   assert.equal(client.child, freshChild);
 });
+
+test("requestWithAutoRestart retires hung bridge and retries once on idempotent control RPC timeout", async () => {
+  for (const method of ["thread/resume", "model/list", "thread/loaded/list", "engine/status"]) {
+    const client = new WorkBuddyClient({ recoveryDelayMs: 5, idleTimeoutMs: 10_000 });
+    const hungChild = fakeBridgeChild();
+    const freshChild = fakeBridgeChild();
+    let startCount = 0;
+    let calls = 0;
+
+    client.child = hungChild;
+    client.initialized = true;
+    client.ensureProcess = async () => {
+      if (client.isChildAlive()) return;
+      startCount += 1;
+      client.child = freshChild;
+      client.initialized = true;
+    };
+    client.request = async (reqMethod) => {
+      calls += 1;
+      if (calls === 1) {
+        const err = new Error(`WorkBuddy bridge request timed out: ${reqMethod}`);
+        err.code = "WORKBUDDY_BRIDGE_TIMEOUT";
+        throw err;
+      }
+      return { ok: true, method: reqMethod };
+    };
+
+    const result = await client.requestWithAutoRestart(method, { threadId: "t1" }, 50);
+    assert.equal(result.ok, true);
+    assert.equal(calls, 2);
+    assert.equal(startCount, 1);
+    assert.equal(hungChild.killed, true);
+    assert.equal(client.child, freshChild);
+  }
+
+  // Non-idempotent turn/start timeouts must NOT be blindly retried.
+  const client = new WorkBuddyClient({ recoveryDelayMs: 5, idleTimeoutMs: 10_000 });
+  const hungChild = fakeBridgeChild();
+  let startCount = 0;
+  let calls = 0;
+  client.child = hungChild;
+  client.initialized = true;
+  client.ensureProcess = async () => {
+    if (client.isChildAlive()) return;
+    startCount += 1;
+  };
+  client.request = async (reqMethod) => {
+    calls += 1;
+    const err = new Error(`WorkBuddy bridge request timed out: ${reqMethod}`);
+    err.code = "WORKBUDDY_BRIDGE_TIMEOUT";
+    throw err;
+  };
+  await assert.rejects(
+    client.requestWithAutoRestart("turn/start", { threadId: "t1" }, 50),
+    /timed out/
+  );
+  assert.equal(calls, 1);
+  assert.equal(startCount, 0);
+});
+
+test("timeoutTurn retires this.child before killing so concurrent requests fail fast without EPIPE clobbering IDLE_TIMEOUT", async () => {
+  const client = new WorkBuddyClient({ recoveryDelayMs: 5, idleTimeoutMs: 10_000 });
+  const hungChild = fakeBridgeChild();
+  let childAtKillTime = "not-called";
+  let initializedAtKillTime = "not-called";
+  let stdinWritesAfterInterrupt = 0;
+  const origWrite = hungChild.stdin.write;
+  let interruptSent = false;
+
+  hungChild.stdin.write = (payload, cb) => {
+    const parsed = JSON.parse(String(payload).trim());
+    if (parsed.method === "turn/start") {
+      cb?.();
+      queueMicrotask(() => {
+        client.handleMessage({ id: parsed.id, result: { turn: { id: "turn-hung", toolTracking: true } } });
+      });
+      return true;
+    }
+    if (parsed.method === "turn/interrupt") {
+      interruptSent = true;
+      // Simulate hung bridge ignoring turn/interrupt until timeout/rejection.
+      queueMicrotask(() => {
+        const pending = [...client.pendingRequests.values()][0];
+        if (pending) {
+          client.pendingRequests.clear();
+          clearTimeout(pending.timeout);
+          const err = new Error("WorkBuddy bridge request timed out: turn/interrupt");
+          err.code = "WORKBUDDY_BRIDGE_TIMEOUT";
+          pending.reject(err);
+        }
+      });
+      return true;
+    }
+    if (interruptSent) stdinWritesAfterInterrupt += 1;
+    return origWrite(payload, cb);
+  };
+  hungChild.kill = () => {
+    childAtKillTime = client.child;
+    initializedAtKillTime = client.initialized;
+    hungChild.killed = true;
+    setTimeout(() => hungChild.emit("close", null, "SIGTERM"), 15);
+  };
+
+  client.child = hungChild;
+  client.attachChildListeners(hungChild);
+  client.initialized = true;
+  client.ensureProcess = async () => {};
+
+  const turnPromise = client.runTurn({
+    groupId: "group-hung",
+    threadId: "thread-hung",
+    prompt: "test",
+    prefetchQqMessages: false,
+    qqToolContext: { actionCount: 0, readCalled: true },
+  }).catch((e) => e);
+
+  const active = await until(() => client.activeByTurn.get("turn-hung"));
+  const timeoutPromise = client.timeoutTurn(active, reason);
+
+  // Concurrent control request while hungChild is retiring must NOT write to dying stdin.
+  await until(() => hungChild.killed);
+  assert.equal(childAtKillTime, null);
+  assert.equal(initializedAtKillTime, false);
+  await assert.rejects(
+    client.request("thread/resume", { threadId: "other-thread" }, 1000),
+    (err) => err?.code === "WORKBUDDY_BRIDGE_DISCONNECTED"
+  );
+  assert.equal(stdinWritesAfterInterrupt, 0);
+
+  await timeoutPromise;
+  const turnError = await turnPromise;
+  assert.equal(turnError.code, "WORKBUDDY_IDLE_TIMEOUT");
+  assert.equal(turnError.safeToRetry, false);
+});

@@ -4,18 +4,6 @@ struct ConversationView: View {
     let target: ConversationTarget
     @Bindable var appState: AppState
 
-    @State private var draftMessage = ""
-    @State private var autoScrollPinned = true
-    @State private var showJumpToLatest = false
-
-    private var timelineMessages: [ConversationMessage] {
-        target.messageTimeline ?? target.pendingMessages ?? []
-    }
-
-    private var isRunning: Bool {
-        target.activeReply?.running == true || target.busy == true
-    }
-
     private var shouldShowErrorUI: Bool {
         target.hasAnyConversationError && target.activeReply?.running != true
     }
@@ -32,143 +20,18 @@ struct ConversationView: View {
         appState.isTargetBusy(target) || isRetryingTarget || isAnySubscriptionRetrying
     }
 
-    private var activityDescription: String {
-        if let active = target.activeReply {
-            if active.waiting == true {
-                return "正在等待后续消息…"
-            }
-            if active.uploading == true {
-                return "正在上传文件或图片…"
-            }
-            if active.running == true {
-                switch target.diagnostics?.stage {
-                case "tool":
-                    return "正在执行工具：\(target.diagnostics?.toolName ?? "Agent 工具")"
-                case "compacting":
-                    return "正在自动压缩上下文…"
-                case "recovering":
-                    return "上游瞬时波动，正在恢复本轮…"
-                case "text", "response":
-                    return "正在生成回复…"
-                default:
-                    return "正在思考…"
-                }
-            }
-        }
-        if let trigger = target.pendingTrigger?.reason {
-            return "待触发（\(trigger)）"
-        }
-        if target.hasSubscriptionErrors {
-            return target.failedSubscriptions.count == 1
-                ? "消息订阅执行失败（可重试）"
-                : "\(target.failedSubscriptions.count) 个消息订阅执行失败（可重试）"
-        }
-        if target.hasAnyConversationError {
-            return "消息处理出错（可重试）"
-        }
-        if (target.pendingCount ?? 0) > 0 {
-            return "有 \(target.pendingCount ?? 0) 条消息等待处理"
-        }
-        return "等待消息"
-    }
-
     var body: some View {
         VStack(spacing: 0) {
-            conversationHeader
+            ConversationHeaderView(target: target, appState: appState)
             Divider()
 
-            ZStack(alignment: .bottomTrailing) {
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 10) {
-                            if let lastReply = target.lastCompletedReply,
-                               let text = lastReply.text, !text.isEmpty {
-                                LastCompletedReplyCard(agentName: appState.agentName, reply: lastReply)
-                            }
-
-                            if timelineMessages.isEmpty && target.activeReply?.running != true && !shouldShowErrorUI {
-                                ContentUnavailableView(
-                                    "当前暂无待处理消息",
-                                    systemImage: "tray",
-                                    description: Text("新到达的 QQ 消息会实时显示在此处；可在下方以 OWNER 身份直接发送指令。")
-                                )
-                                .padding(.top, 40)
-                            } else if !timelineMessages.isEmpty {
-                                ForEach(timelineMessages) { msg in
-                                    MessageBubbleCard(message: msg, agentName: appState.agentName)
-                                        .id(msg.id)
-                                }
-                            }
-
-                            if let active = target.activeReply,
-                               (active.running == true || active.uploading == true || !(active.text ?? "").isEmpty) {
-                                ActiveReplyCard(agentName: appState.agentName, active: active, statusText: activityDescription)
-                                    .id("active-reply-anchor")
-                            }
-
-                            if shouldShowErrorUI {
-                                ConversationFailureCard(
-                                    target: target,
-                                    appState: appState,
-                                    isRetryingTarget: isRetryingTarget,
-                                    isRetryDisabled: isRetryDisabled
-                                )
-                                .id("conversation-failure-card")
-                            }
-
-                            Color.clear
-                                .frame(height: 1)
-                                .id("bottom-anchor")
-                                .onAppear {
-                                    autoScrollPinned = true
-                                    showJumpToLatest = false
-                                }
-                                .onDisappear {
-                                    autoScrollPinned = false
-                                    showJumpToLatest = true
-                                }
-                        }
-                        .padding(16)
-                    }
-                    .onChange(of: timelineMessages.count) { _, _ in
-                        if autoScrollPinned {
-                            withAnimation { proxy.scrollTo("bottom-anchor", anchor: .bottom) }
-                        } else {
-                            showJumpToLatest = true
-                        }
-                    }
-                    .onChange(of: target.activeReply?.text) { _, _ in
-                        if autoScrollPinned {
-                            proxy.scrollTo("bottom-anchor", anchor: .bottom)
-                        }
-                    }
-                    .onChange(of: shouldShowErrorUI) { _, isVisible in
-                        if isVisible && autoScrollPinned {
-                            withAnimation { proxy.scrollTo("bottom-anchor", anchor: .bottom) }
-                        }
-                    }
-                    .overlay(alignment: .bottomTrailing) {
-                        if showJumpToLatest {
-                            Button {
-                                autoScrollPinned = true
-                                showJumpToLatest = false
-                                withAnimation {
-                                    proxy.scrollTo("bottom-anchor", anchor: .bottom)
-                                }
-                            } label: {
-                                Label("回到最新消息", systemImage: "arrow.down.circle.fill")
-                                    .font(.callout.weight(.medium))
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 6)
-                                    .background(.regularMaterial, in: Capsule())
-                                    .shadow(radius: 3)
-                            }
-                            .buttonStyle(.plain)
-                            .padding(16)
-                        }
-                    }
-                }
-            }
+            ConversationTimelineView(
+                target: target,
+                appState: appState,
+                shouldShowErrorUI: shouldShowErrorUI,
+                isRetryingTarget: isRetryingTarget,
+                isRetryDisabled: isRetryDisabled
+            )
 
             if shouldShowErrorUI {
                 ConversationErrorRetryBanner(
@@ -183,11 +46,64 @@ struct ConversationView: View {
             }
 
             Divider()
-            composerBar
+            ConversationComposerBar(targetTitle: target.resolvedTitle, appState: appState)
         }
     }
+}
 
-    private var conversationHeader: some View {
+private func conversationActivityDescription(for target: ConversationTarget) -> String {
+    if let active = target.activeReply {
+        if active.waiting == true {
+            return "正在等待后续消息…"
+        }
+        if active.uploading == true {
+            return "正在上传文件或图片…"
+        }
+        if active.running == true {
+            switch target.diagnostics?.stage {
+            case "tool":
+                return "正在执行工具：\(target.diagnostics?.toolName ?? "Agent 工具")"
+            case "compacting":
+                return "正在自动压缩上下文…"
+            case "recovering":
+                return "上游瞬时波动，正在恢复本轮…"
+            case "text", "response":
+                return "正在生成回复…"
+            default:
+                return "正在思考…"
+            }
+        }
+    }
+    if let trigger = target.pendingTrigger?.reason {
+        return "待触发（\(trigger)）"
+    }
+    if target.hasSubscriptionErrors {
+        return target.failedSubscriptions.count == 1
+            ? "消息订阅执行失败（可重试）"
+            : "\(target.failedSubscriptions.count) 个消息订阅执行失败（可重试）"
+    }
+    if target.hasAnyConversationError {
+        return "消息处理出错（可重试）"
+    }
+    if (target.pendingCount ?? 0) > 0 {
+        return "有 \(target.pendingCount ?? 0) 条消息等待处理"
+    }
+    return "等待消息"
+}
+
+private struct ConversationHeaderView: View {
+    let target: ConversationTarget
+    let appState: AppState
+
+    private var isRunning: Bool {
+        target.activeReply?.running == true || target.busy == true
+    }
+
+    private var shouldShowErrorUI: Bool {
+        target.hasAnyConversationError && target.activeReply?.running != true
+    }
+
+    var body: some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
@@ -212,7 +128,7 @@ struct ConversationView: View {
                             .font(.caption2)
                             .foregroundStyle(.red)
                     }
-                    Text(activityDescription)
+                    Text(conversationActivityDescription(for: target))
                         .font(.caption)
                         .foregroundStyle(shouldShowErrorUI ? .red : .secondary)
                 }
@@ -225,7 +141,7 @@ struct ConversationView: View {
                 isOn: Binding(
                     get: { target.replyEnabled },
                     set: { newValue in
-                        Task { await appState.toggleReplyEnabled(newValue) }
+                        Task { await appState.toggleReplyEnabled(newValue, target: target) }
                     }
                 )
             )
@@ -265,8 +181,186 @@ struct ConversationView: View {
         .padding(.vertical, 10)
         .background(.bar)
     }
+}
 
-    private var composerBar: some View {
+private struct ConversationTimelineView: View {
+    let target: ConversationTarget
+    @Bindable var appState: AppState
+    let shouldShowErrorUI: Bool
+    let isRetryingTarget: Bool
+    let isRetryDisabled: Bool
+
+    @State private var autoScrollPinned = true
+    @State private var showJumpToLatest = false
+    @State private var lastAutoScrollAt: Date = .distantPast
+
+    private var timelineMessages: [ConversationMessage] {
+        target.messageTimeline ?? target.pendingMessages ?? []
+    }
+
+    private var isActiveReplyVisible: Bool {
+        if let active = target.activeReply {
+            return active.running == true || active.uploading == true || !(active.text ?? "").isEmpty
+        }
+        return false
+    }
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            timelineContainer(proxy: proxy)
+                .onChange(of: timelineMessages.count) { _, _ in
+                    if autoScrollPinned {
+                        scrollToBottom(proxy: proxy, animated: true)
+                    } else if #available(macOS 15.0, *) {
+                        if !showJumpToLatest {
+                            showJumpToLatest = true
+                        }
+                    }
+                }
+                .onChange(of: target.activeReply?.text) { _, _ in
+                    if autoScrollPinned {
+                        scrollToBottomThrottled(proxy: proxy)
+                    }
+                }
+                .onChange(of: shouldShowErrorUI) { _, isVisible in
+                    if isVisible && autoScrollPinned {
+                        scrollToBottom(proxy: proxy, animated: true)
+                    }
+                }
+        }
+    }
+
+    @ViewBuilder
+    private func timelineContainer(proxy: ScrollViewProxy) -> some View {
+        if #available(macOS 15.0, *) {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    timelineContent
+                }
+                .padding(16)
+            }
+            .onScrollGeometryChange(for: Bool.self) { geo in
+                let distanceToBottom = geo.contentSize.height - (geo.contentOffset.y + geo.containerSize.height)
+                return distanceToBottom <= 44
+            } action: { oldAtBottom, newAtBottom in
+                guard oldAtBottom != newAtBottom else { return }
+                if autoScrollPinned != newAtBottom {
+                    autoScrollPinned = newAtBottom
+                }
+                let shouldShow = !newAtBottom
+                if showJumpToLatest != shouldShow {
+                    showJumpToLatest = shouldShow
+                }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if showJumpToLatest {
+                    jumpToLatestButton(proxy: proxy)
+                }
+            }
+        } else {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    timelineContent
+                }
+                .padding(16)
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if !timelineMessages.isEmpty || isActiveReplyVisible {
+                    jumpToLatestButton(proxy: proxy)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var timelineContent: some View {
+        if let lastReply = target.lastCompletedReply,
+           let text = lastReply.text, !text.isEmpty {
+            LastCompletedReplyCard(agentName: appState.agentName, reply: lastReply)
+        }
+
+        if timelineMessages.isEmpty && target.activeReply?.running != true && !shouldShowErrorUI {
+            ContentUnavailableView(
+                "当前暂无待处理消息",
+                systemImage: "tray",
+                description: Text("新到达的 QQ 消息会实时显示在此处；可在下方以 OWNER 身份直接发送指令。")
+            )
+            .padding(.top, 40)
+        } else if !timelineMessages.isEmpty {
+            ForEach(timelineMessages) { msg in
+                MessageBubbleCard(message: msg, agentName: appState.agentName)
+                    .id(msg.id)
+            }
+        }
+
+        if let active = target.activeReply,
+           (active.running == true || active.uploading == true || !(active.text ?? "").isEmpty) {
+            ActiveReplyCard(
+                agentName: appState.agentName,
+                active: active,
+                statusText: conversationActivityDescription(for: target)
+            )
+            .id("active-reply-anchor")
+        }
+
+        if shouldShowErrorUI {
+            ConversationFailureCard(
+                target: target,
+                appState: appState,
+                isRetryingTarget: isRetryingTarget,
+                isRetryDisabled: isRetryDisabled
+            )
+            .id("conversation-failure-card")
+        }
+
+        Color.clear
+            .frame(height: 1)
+            .id("bottom-anchor")
+    }
+
+    private func jumpToLatestButton(proxy: ScrollViewProxy) -> some View {
+        Button {
+            autoScrollPinned = true
+            showJumpToLatest = false
+            scrollToBottom(proxy: proxy, animated: true)
+        } label: {
+            Label("回到最新消息", systemImage: "arrow.down.circle.fill")
+                .font(.callout.weight(.medium))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(.regularMaterial, in: Capsule())
+                .shadow(radius: 3)
+        }
+        .buttonStyle(.plain)
+        .padding(16)
+    }
+
+    private func scrollToBottom(proxy: ScrollViewProxy, animated: Bool) {
+        lastAutoScrollAt = Date()
+        if animated {
+            withAnimation {
+                proxy.scrollTo("bottom-anchor", anchor: .bottom)
+            }
+        } else {
+            proxy.scrollTo("bottom-anchor", anchor: .bottom)
+        }
+    }
+
+    private func scrollToBottomThrottled(proxy: ScrollViewProxy) {
+        let now = Date()
+        guard now.timeIntervalSince(lastAutoScrollAt) >= 0.25 else { return }
+        lastAutoScrollAt = now
+        proxy.scrollTo("bottom-anchor", anchor: .bottom)
+    }
+}
+
+private struct ConversationComposerBar: View {
+    let targetTitle: String
+    let appState: AppState
+
+    @State private var draftMessage = ""
+
+    var body: some View {
         HStack(alignment: .bottom, spacing: 10) {
             TextEditor(text: $draftMessage)
                 .font(.body)
@@ -275,7 +369,7 @@ struct ConversationView: View {
                 .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
                 .overlay(alignment: .topLeading) {
                     if draftMessage.isEmpty {
-                        Text("以 OWNER 身份向 \(target.resolvedTitle) 发送消息或控制指令（⌘↩ 发送）")
+                        Text("以 OWNER 身份向 \(targetTitle) 发送消息或控制指令（⌘↩ 发送）")
                             .font(.callout)
                             .foregroundStyle(.tertiary)
                             .padding(.horizontal, 10)

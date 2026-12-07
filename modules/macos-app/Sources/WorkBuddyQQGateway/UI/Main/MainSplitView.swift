@@ -303,6 +303,7 @@ struct MainSplitView: View {
     private var centerConversationPane: some View {
         if let conversation = appState.currentConversation {
             ConversationView(target: conversation, appState: appState)
+                .id(conversation.id)
         } else if let source = appState.currentSourceGroup {
             SourceGroupView(source: source)
         } else {

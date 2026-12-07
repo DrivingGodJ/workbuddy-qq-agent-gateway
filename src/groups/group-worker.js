@@ -17,6 +17,7 @@ import { createLiveConversationTools } from "../qq/live-conversation.js";
 import { DEFAULT_HUMAN_PACING } from "../qq/human-pacing.js";
 import { sharedContextLabel } from "../qq/shared-context-reader.js";
 import { conversationReadSequence } from "./group-state.js";
+import { FailureRetryScheduler, handleWorkerTurnFailure } from "./trigger-manager.js";
 import { runConversationTurn } from "../qq/conversation-turn.js";
 import { ensureWorkspaceMemoryFile } from "../qq/workspace-bootstrap.js";
 import { ConversationFollowup } from "../qq/conversation-followup.js";
@@ -34,7 +35,8 @@ export class GroupWorker {
     subscriptionStore = null, automationClient = null, homeAssistant = null, persona = null, targetNameResolver = () => null,
     knownMemberIds = () => [], groupMemberDirectory = null, defaultCwd = null,
     sharedWorkspaceRoot = null, taskGate = null, canRun = () => true, onEvent = () => {}, followupDurationMs,
-    humanPacing = false, pacingConfig = DEFAULT_HUMAN_PACING
+    humanPacing = false, pacingConfig = DEFAULT_HUMAN_PACING,
+    retryBaseDelayMs = 2_000, retryMaxDelayMs = 30_000, maxFailureRetries = 3
   } = {}) {
     this.store = store;
     this.agent = agent;
@@ -66,6 +68,16 @@ export class GroupWorker {
     this.waitingChat = new Map();
     this.olderChatPermits = new Set();
     this.live = new Map();
+    this.failureRetries = new FailureRetryScheduler({
+      store: this.store,
+      triggerManager: this.triggerManager,
+      canRun: (id) => this.canRun(id),
+      isRunning: (id) => this.running.has(String(id)),
+      kick: (id) => this.kick(id),
+      baseDelayMs: retryBaseDelayMs,
+      maxDelayMs: retryMaxDelayMs,
+      maxRetries: maxFailureRetries
+    });
     this.followup = new ConversationFollowup({ store, targetType: "group", durationMs: followupDurationMs,
       humanPacing: this.humanPacing, pacingConfig: this.pacingConfig, botNameResolver: () => getAgentName(),
       canRun: (id) => this.canRun(id), blocked: () => Boolean(this.taskGate?.blocked),
@@ -122,6 +134,7 @@ export class GroupWorker {
       this.waitingChat.set(id, waiting);
       return waiting;
     }
+    this.failureRetries.clearTimer(id);
     const release = this.taskGate?.tryEnter();
     this.followup.start(id);
     const run = this.runLoop(id).finally(() => {
@@ -170,6 +183,7 @@ export class GroupWorker {
     if (active) await active;
     if (this.running.has(id)) return this.refreshInstructionsLocal(id);
     if (this.taskGate?.blocked) { await this.taskGate.wait(); return this.refreshInstructionsLocal(id); }
+    this.failureRetries.clearTimer(id);
     const release = this.taskGate?.tryEnter();
     const run = this.runInstructionRefresh(id).finally(() => {
       this.running.delete(id);
@@ -204,6 +218,7 @@ export class GroupWorker {
       return this.runQzoneTurnLocal(id, prompt, { trigger, qqToolContext });
     }
     if (this.taskGate?.blocked) { await this.taskGate.wait(); return this.runQzoneTurnLocal(id, prompt, { trigger, qqToolContext }); }
+    this.failureRetries.clearTimer(id);
     const release = this.taskGate?.tryEnter();
     const run = this.performQzoneTurn(id, prompt, trigger, qqToolContext).finally(() => {
       this.running.delete(id);
@@ -432,21 +447,21 @@ export class GroupWorker {
         else if (work.kind === "delivery") await this.retryDelivery(groupId, work);
         else await this.runAgent(groupId, work);
       } catch (error) {
-        const recalled = this.store.snapshot(groupId).processing?.invalidatedByRecall === true;
-        await this.store.failWork(groupId, error, error.delivery ? { delivery: error.delivery } : {});
-        if (recalled || error.code === "RECALLED_INPUT") {
-          this.setLive(groupId, { status: "cancelled", error: null });
-          this.onEvent({ type: "recall-cancelled", groupId, at: new Date().toISOString() });
-          return;
-        }
-        if (this.store.snapshot(groupId).replyEnabled === false || error.code === "REPLY_DISABLED") {
-          this.setLive(groupId, { status: "paused", error: null });
-          return;
-        }
-        this.setLive(groupId, { status: error.code === "CANCELLED" ? "cancelled" : "error", error: error.message });
-        this.onEvent({ type: "error", groupId, error: error.message, at: new Date().toISOString() });
+        await handleWorkerTurnFailure({
+          id: groupId,
+          error,
+          store: this.store,
+          failureRetries: this.failureRetries,
+          canRun: (id) => this.canRun(id),
+          setLive: (id, patch) => this.setLive(id, patch),
+          onEvent: this.onEvent,
+          idField: "groupId",
+          recallEventType: "recall-cancelled",
+          errorEventType: "error"
+        });
         return;
       }
+      this.failureRetries.clear(groupId);
       if (this.stickerLabels.hasCommitBarrier(groupId)) {
         if (this.store.snapshot(groupId).replyFollowup) this.followup.publishQueued(groupId);
         return;
@@ -1062,6 +1077,7 @@ export class GroupWorker {
   }
 
   async cancel(groupId) {
+    this.failureRetries.clear(groupId);
     const waiting = this.running.has(String(groupId)) || this.sharedContexts?.busy("group", groupId);
     await this.followup.cancel(groupId);
     this.sharedContexts?.cancelTarget("group", groupId);

@@ -139,6 +139,12 @@ public actor GatewayEventStream {
         case "event":
             if let state = envelope.state {
                 return .event(envelope.event, state)
+            } else if let targets = envelope.targets {
+                return .targetUpdate(
+                    targets: targets,
+                    activeTargets: envelope.activeTargets,
+                    activeGroups: envelope.activeGroups
+                )
             }
         default:
             if let state = envelope.state {
