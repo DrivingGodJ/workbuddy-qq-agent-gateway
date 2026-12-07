@@ -14,6 +14,7 @@ const LEGACY_EMPTY_REPLY_PLACEHOLDER = "这条消息暂时无法安全回复。"
 const HOME_ASSISTANT_ATTEMPT_TTL_MS = 30 * 60_000;
 const HOME_ASSISTANT_ATTEMPT_LIMIT = 256;
 const HOME_ASSISTANT_ACTION_KEY = /^[a-f0-9]{24,64}$/u;
+const RECENT_MEDIA_MESSAGES_LIMIT = 80;
 
 export function rateLimitResumeAt(error) {
   const match = String(error || "").match(/\b429\b[\s\S]*?(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})\s+UTC\+8/u);
@@ -189,11 +190,48 @@ export class SessionStore {
   }
 
   referencedImages() {
-    return Object.values(this.state.groups).flatMap((group) =>
-      group.pendingMessages.flatMap((message) => [
+    return Object.values(this.state.groups).flatMap((group) => [
+      ...group.pendingMessages.flatMap((message) => [
         ...(message.images || []),
         ...(message.attachments || []).filter(isImageAttachment)
-      ]));
+      ]),
+      ...(group.recentMediaMessages || []).flatMap((message) => [
+        ...(message.images || []),
+        ...(message.attachments || []).filter(isImageAttachment)
+      ])
+    ]);
+  }
+
+  referencedMedia() {
+    return Object.values(this.state.groups).flatMap((group) => [
+      ...group.pendingMessages.flatMap((message) => [
+        ...(message.images || []),
+        ...(message.attachments || [])
+      ]),
+      ...(group.recentMediaMessages || []).flatMap((message) => [
+        ...(message.images || []),
+        ...(message.attachments || [])
+      ])
+    ]);
+  }
+
+  findRecentMediaMessage(targetId, messageId) {
+    const id = String(messageId || "").trim();
+    const key = String(targetId || "").trim();
+    if (!id || !key) return null;
+    const group = this.state.groups[key];
+    if (!group || group.recalledMessageIds.includes(id)) return null;
+    for (let i = (group.recentMediaMessages || []).length - 1; i >= 0; i -= 1) {
+      const entry = group.recentMediaMessages[i];
+      if (String(entry?.messageId || "") === id) return structuredClone(entry);
+    }
+    for (let i = (group.pendingMessages || []).length - 1; i >= 0; i -= 1) {
+      const entry = group.pendingMessages[i];
+      if (String(entry?.messageId || "") === id && hasSaveableMedia(entry)) {
+        return structuredClone(compactRecentMediaMessage(entry, group.groupId));
+      }
+    }
+    return null;
   }
 
   isRecalled(groupId, messageId) {
@@ -207,7 +245,12 @@ export class SessionStore {
     group.recalledMessageIds = [...group.recalledMessageIds, id].slice(-512);
     const removedMessages = group.pendingMessages.filter((message) => String(message.messageId) === id);
     group.pendingMessages = group.pendingMessages.filter((message) => String(message.messageId) !== id);
+    const removedRecent = (group.recentMediaMessages || []).filter((message) => String(message.messageId) === id);
+    group.recentMediaMessages = (group.recentMediaMessages || []).filter((message) => String(message.messageId) !== id);
     const removedImages = [];
+    for (const entry of removedRecent) {
+      removedImages.push(...(entry.images || []));
+    }
     const redactedPending = [];
     const redactQuote = (message) => {
       if (String(message.replyToMessageId || "") === id || String(message.quotedMessage?.messageId || "") === id) {
@@ -215,11 +258,24 @@ export class SessionStore {
         message.quoteError = "被引用消息已撤回";
         removedImages.push(...(message.images || []).filter((image) => image.context === "quoted"));
         message.images = (message.images || []).filter((image) => image.context !== "quoted");
+        if (Array.isArray(message.imageRefs)) {
+          message.imageRefs = message.imageRefs.filter((ref) => ref?.context !== "quoted");
+        }
         return true;
       }
       return false;
     };
     for (const message of group.pendingMessages) if (redactQuote(message)) redactedPending.push(message);
+    for (const entry of group.recentMediaMessages) {
+      const hasMatchingQuoted = String(entry.replyToMessageId || "") === id
+        || (entry.images || []).some((image) => image?.context === "quoted" && String(image.sourceMessageId || "") === id)
+        || (entry.imageRefs || []).some((ref) => ref?.context === "quoted" && String(ref.sourceMessageId || "") === id);
+      if (hasMatchingQuoted) {
+        removedImages.push(...(entry.images || []).filter((image) => image?.context === "quoted" && (!image.sourceMessageId || String(image.sourceMessageId) === id)));
+        entry.images = (entry.images || []).filter((image) => !(image?.context === "quoted" && (!image.sourceMessageId || String(image.sourceMessageId) === id)));
+        entry.imageRefs = (entry.imageRefs || []).filter((ref) => !(ref?.context === "quoted" && (!ref.sourceMessageId || String(ref.sourceMessageId) === id)));
+      }
+    }
     if (String(group.pendingTrigger?.messageId || "") === id) group.pendingTrigger = null;
     const wasProcessing = [...removedMessages, ...redactedPending].some((message) => group.processing?.kind === "agent"
       && Number(message.sequence) <= Math.max(Number(group.processing.cutoffSequence || 0), Number(group.liveSession?.lastReadSequence || 0)));
@@ -263,6 +319,7 @@ export class SessionStore {
   async completeAcknowledgedMessages(groupId) {
     const group = this.ensureGroup(groupId);
     const processed = group.pendingMessages.filter((message) => message.readAt);
+    for (const message of processed) recordRecentMediaMessage(group, message);
     group.pendingMessages = group.pendingMessages.filter((message) => !message.readAt);
     group.outgoingMessages = group.outgoingMessages.filter((message) => !message.readAt);
     await this.save();
@@ -329,6 +386,7 @@ export class SessionStore {
       sequence: this.state.nextSequence++,
       receivedAt: this.nowIso()
     };
+    recordRecentMediaMessage(group, stored);
     delete stored.imageRefs;
     delete stored.followupWake;
     group.pendingMessages.push(stored);
@@ -569,6 +627,7 @@ export class SessionStore {
     const processing = group.processing;
     if (!processing || processing.kind !== "agent") throw new Error("No agent batch is active for this group");
     const processed = group.pendingMessages.filter((message) => message.sequence <= processing.cutoffSequence);
+    for (const message of processed) recordRecentMediaMessage(group, message);
     group.pendingMessages = group.pendingMessages.filter((message) => message.sequence > processing.cutoffSequence);
     group.busy = false;
     group.processing = null;
@@ -671,6 +730,7 @@ export class SessionStore {
     // chose silence after its last send. Unread/new media and failed rounds stay.
     const cutoff = Math.max(sentCutoff, Math.max(0, Number(lastReadSequence || 0)));
     const processed = group.pendingMessages.filter((message) => message.readAt || Number(message.sequence) <= cutoff);
+    for (const message of processed) recordRecentMediaMessage(group, message);
     group.pendingMessages = group.pendingMessages.filter((message) => !message.readAt && Number(message.sequence) > cutoff);
     group.outgoingMessages = group.outgoingMessages.filter((message) => !message.readAt);
     if (cutoff && group.pendingTrigger?.sequence != null && Number(group.pendingTrigger.sequence) <= cutoff) {
@@ -830,6 +890,7 @@ export class SessionStore {
     const bootstrapComplete = Boolean(group.failedDelivery?.bootstrapComplete);
     const bootstrapRevision = Math.max(0, Math.floor(Number(group.failedDelivery?.bootstrapRevision) || 0));
     const processed = group.pendingMessages.filter((message) => message.sequence <= processing.cutoffSequence);
+    for (const message of processed) recordRecentMediaMessage(group, message);
     group.pendingMessages = group.pendingMessages.filter((message) => message.sequence > processing.cutoffSequence);
     if (group.failedDelivery) {
       const completedReply = group.failedDelivery.displayReply || group.failedDelivery.reply;
@@ -933,12 +994,20 @@ export class SessionStore {
     const hasKeep = keepSequence != null && Number.isFinite(Number(keepSequence));
     const keepSeq = hasKeep ? Number(keepSequence) : null;
     const discarded = group.pendingMessages.filter((message) => !hasKeep || Number(message.sequence) !== keepSeq);
+    const discardedIds = new Set(discarded.map((message) => String(message.messageId || "")));
+    for (const entry of group.recentMediaMessages || []) {
+      if (entry?.messageId && !discardedIds.has(String(entry.messageId))) {
+        discarded.push(entry);
+        discardedIds.add(String(entry.messageId));
+      }
+    }
     group.pendingMessages = hasKeep
       ? group.pendingMessages.filter((message) => Number(message.sequence) === keepSeq)
       : [];
     for (const message of group.pendingMessages) delete message.readAt;
     group.outgoingMessages = [];
     group.sentMessages = [];
+    group.recentMediaMessages = [];
     group.lastReply = "";
     group.lastCompletedReply = null;
     group.failedDelivery = null;
@@ -966,6 +1035,7 @@ export class SessionStore {
     for (const message of group.pendingMessages) delete message.readAt;
     group.outgoingMessages = [];
     group.sentMessages = [];
+    group.recentMediaMessages = [];
     group.lastReply = "";
     group.lastCompletedReply = null;
     group.failedDelivery = null;
@@ -1125,6 +1195,7 @@ function createGroupState(groupId, defaultAgentConfig = null) {
     outgoingMessages: [],
     recalledMessageIds: [],
     sentMessages: [],
+    recentMediaMessages: [],
     homeAssistantAttempts: [],
     busy: false,
     pendingTrigger: null,
@@ -1169,6 +1240,7 @@ function normalizeState(value, defaultAgentConfig = null, nowMs = Date.now()) {
     group.sentMessages = Array.isArray(raw.sentMessages) ? raw.sentMessages
       .filter((item) => /^-?\d+$/u.test(String(item?.messageId || ""))).slice(-50)
       .map(({ messageId, kind, sentAt, recalledAt }) => ({ messageId, kind, sentAt, recalledAt })) : [];
+    group.recentMediaMessages = normalizeRecentMediaMessages(raw.recentMediaMessages, groupId, group.recalledMessageIds);
     group.homeAssistantAttempts = normalizeHomeAssistantAttempts(raw.homeAssistantAttempts, nowMs);
     // Only WorkBuddy owns the durable transcript; the gateway keeps its small
     // pending window and one panel reply, not another 50-turn chat history.
@@ -1371,4 +1443,124 @@ function compactMessage(message) {
       ...(attachment.gif ? { gif: attachment.gif } : {})
     }))
   };
+}
+
+function hasSaveableMedia(message) {
+  if (!message || typeof message !== "object") return false;
+  const hasImages = Array.isArray(message.images) && message.images.some((image) => image && !image.qqFaceId);
+  const hasImageRefs = Array.isArray(message.imageRefs) && message.imageRefs.some((ref) => ref && ref.kind !== "qq_face");
+  const hasAttachments = Array.isArray(message.attachments)
+    && message.attachments.some((attachment) => attachment && !["forward", "json"].includes(attachment.type));
+  return hasImages || hasImageRefs || hasAttachments;
+}
+
+function compactRecentMediaImage(image) {
+  if (!image || typeof image !== "object") return null;
+  return {
+    localPath: image.localPath || null,
+    mimeType: image.mimeType || null,
+    size: Number(image.size || 0),
+    error: image.error || null,
+    url: image.url || image.originalUrl || null,
+    originalUrl: image.originalUrl || image.url || null,
+    file: image.file || null,
+    fileId: image.fileId || null,
+    name: image.name || null,
+    context: image.context || null,
+    summary: image.summary || null,
+    ...(image.qqFaceId ? { qqFaceId: String(image.qqFaceId) } : {}),
+    ...(image.sourceMessageId ? { sourceMessageId: String(image.sourceMessageId) } : {}),
+    ...(image.sourceGroupId ? { sourceGroupId: String(image.sourceGroupId) } : {}),
+    ...(image.sourceIndex != null ? { sourceIndex: Number(image.sourceIndex) } : {}),
+    ...(image.gif ? { gif: image.gif } : {})
+  };
+}
+
+function compactRecentMediaImageRef(ref) {
+  if (!ref || typeof ref !== "object") return null;
+  return {
+    ...(ref.kind ? { kind: String(ref.kind) } : {}),
+    file: ref.file || null,
+    fileId: ref.fileId || null,
+    url: ref.url || null,
+    summary: ref.summary || null,
+    context: ref.context || null,
+    ...(ref.localPath ? { localPath: ref.localPath } : {}),
+    ...(ref.sourceMessageId ? { sourceMessageId: String(ref.sourceMessageId) } : {}),
+    ...(ref.sourceGroupId ? { sourceGroupId: String(ref.sourceGroupId) } : {}),
+    ...(ref.sourceIndex != null ? { sourceIndex: Number(ref.sourceIndex) } : {})
+  };
+}
+
+function compactRecentMediaAttachment(attachment) {
+  if (!attachment || typeof attachment !== "object") return null;
+  return {
+    type: attachment.type || "file",
+    name: attachment.name || null,
+    fileId: attachment.fileId || null,
+    busid: attachment.busid != null && Number.isFinite(Number(attachment.busid)) ? Number(attachment.busid) : null,
+    url: attachment.url || attachment.originalUrl || null,
+    originalUrl: attachment.originalUrl || attachment.url || null,
+    file: attachment.file || null,
+    localPath: attachment.localPath || null,
+    mimeType: attachment.mimeType || null,
+    size: Number(attachment.size || 0),
+    error: attachment.error || null,
+    ...(attachment.gif ? { gif: attachment.gif } : {})
+  };
+}
+
+function compactRecentMediaMessage(message, fallbackGroupId = null, previous = null) {
+  const images = Array.isArray(message.images) && message.images.length
+    ? message.images.map(compactRecentMediaImage).filter(Boolean)
+    : (Array.isArray(previous?.images) ? previous.images : []);
+  const imageRefs = Array.isArray(message.imageRefs) && message.imageRefs.length
+    ? message.imageRefs.map(compactRecentMediaImageRef).filter(Boolean)
+    : (Array.isArray(previous?.imageRefs) ? previous.imageRefs : []);
+  const attachments = Array.isArray(message.attachments) && message.attachments.length
+    ? message.attachments.map(compactRecentMediaAttachment).filter(Boolean)
+    : (Array.isArray(previous?.attachments) ? previous.attachments : []);
+  return {
+    messageId: String(message.messageId),
+    groupId: String(message.groupId || fallbackGroupId || previous?.groupId || ""),
+    senderId: message.senderId == null ? (previous?.senderId ?? null) : String(message.senderId),
+    senderName: message.senderName == null ? (previous?.senderName ?? null) : String(message.senderName).slice(0, 120),
+    rawType: message.rawType || previous?.rawType || null,
+    timestamp: message.timestamp || previous?.timestamp || message.receivedAt || null,
+    receivedAt: message.receivedAt || previous?.receivedAt || message.timestamp || null,
+    replyToMessageId: message.replyToMessageId == null ? (previous?.replyToMessageId ?? null) : String(message.replyToMessageId),
+    text: String(message.text ?? previous?.text ?? "").slice(0, 300),
+    images,
+    imageRefs,
+    attachments
+  };
+}
+
+function recordRecentMediaMessage(group, message) {
+  if (!group || !message || !message.messageId || !hasSaveableMedia(message)) return;
+  const id = String(message.messageId);
+  if ((group.recalledMessageIds || []).includes(id)) return;
+  const list = Array.isArray(group.recentMediaMessages) ? group.recentMediaMessages : [];
+  const existingIndex = list.findIndex((item) => String(item?.messageId || "") === id);
+  const previous = existingIndex >= 0 ? list[existingIndex] : null;
+  const entry = compactRecentMediaMessage(message, group.groupId, previous);
+  const next = existingIndex >= 0
+    ? [...list.slice(0, existingIndex), ...list.slice(existingIndex + 1), entry]
+    : [...list, entry];
+  group.recentMediaMessages = next.slice(-RECENT_MEDIA_MESSAGES_LIMIT);
+}
+
+function normalizeRecentMediaMessages(value, fallbackGroupId, recalledIds = []) {
+  const recalled = new Set((recalledIds || []).map(String));
+  const deduped = new Map();
+  for (const item of Array.isArray(value) ? value : []) {
+    if (!item || !item.messageId) continue;
+    const id = String(item.messageId);
+    if (recalled.has(id)) continue;
+    const compacted = compactRecentMediaMessage(item, fallbackGroupId);
+    if (!hasSaveableMedia(compacted)) continue;
+    deduped.delete(id);
+    deduped.set(id, compacted);
+  }
+  return [...deduped.values()].slice(-RECENT_MEDIA_MESSAGES_LIMIT);
 }

@@ -441,7 +441,7 @@ export function createLiveConversationTools({
         shouldStop: () => active?.cancelRequested || !canRun(),
         oneBot,
         workspaceDir: security?.workspaceDir || security?.cwd || null,
-        mediaRoot: mediaRoot ?? messageReader.mediaRoot ?? null,
+        mediaRoot: mediaRoot ?? messageReader.mediaRoot ?? mediaDownloader?.mediaManager?.rootDir ?? null,
         canWriteWorkspace: () => ["workspaceWrite", "dangerFullAccess"].includes(String(security?.turnSandbox?.type || "")),
         isRecalled: (message) => {
           if (!message) return false;
@@ -450,6 +450,7 @@ export function createLiveConversationTools({
           }
           return Boolean(store.isRecalled?.(targetId, message.messageId));
         },
+        findRecentMediaMessage: (messageId) => store.findRecentMediaMessage?.(targetId, messageId) || null,
         targetType,
         targetId
       });

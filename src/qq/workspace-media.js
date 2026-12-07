@@ -300,14 +300,66 @@ export class WorkspaceMediaDownloader {
       throw makeQuotaExceededError(usedBytes, maxBytes, 0);
     }
 
+    const lookupGroupId = sourceGroupId || message?.groupId || null;
+    const lookupMessageId = message?.messageId || null;
+    let candidateLocalPath = attachment.localPath || null;
+    if (candidateLocalPath) {
+      const info = await stat(candidateLocalPath).catch(() => null);
+      if (!info?.isFile()) candidateLocalPath = null;
+    }
+    if (!candidateLocalPath && this.mediaManager?.findCachedAttachmentFile && lookupGroupId && lookupMessageId) {
+      const hit = await this.mediaManager.findCachedAttachmentFile(lookupGroupId, lookupMessageId, {
+        index,
+        name: attachment.name || attachment.file || null
+      }).catch(() => null);
+      if (hit?.localPath) candidateLocalPath = hit.localPath;
+    }
+
+    if (candidateLocalPath) {
+      const info = await stat(candidateLocalPath).catch(() => null);
+      if (info?.isFile()) {
+        this.assertWithinLimits(info.size, usedBytes, maxBytes);
+        const realExt = inferExtension(
+          attachment.name || attachment.file || candidateLocalPath,
+          attachment.mimeType,
+          candidateLocalPath
+        );
+        const { targetPath, finalFilename } = await resolveSafeDownloadPath(
+          downloadsDir,
+          filename,
+          attachment.name || attachment.file || basename(candidateLocalPath) || `attachment-${index}`,
+          realExt
+        );
+        const partialPath = `${targetPath}.partial`;
+        try {
+          await copyFile(candidateLocalPath, partialPath);
+          await rename(partialPath, targetPath);
+        } finally {
+          await rm(partialPath, { force: true }).catch(() => {});
+        }
+        const workspaceUsedBytes = await measureDirectoryBytes(resolvedWorkspace);
+        return {
+          ok: true,
+          localPath: targetPath,
+          relativePath: toRelativePosix(resolvedWorkspace, targetPath),
+          filename: finalFilename,
+          size: info.size,
+          kind: "attachment",
+          mimeType: normalizeMime(attachment.mimeType) || mimeFromExtension(extname(targetPath)),
+          workspaceUsedBytes,
+          workspaceMaxBytes: maxBytes
+        };
+      }
+    }
+
     if (!attachment.fileId && !attachment.url && !attachment.originalUrl && !attachment.file && !attachment.localPath) {
       throw makeError("UNSUPPORTED_SOURCE", "附件缺少可解析的文件标识或下载地址");
     }
 
     const resolvedRef = await this.resolveViaOneBot({
       targetType: sourceTargetType,
-      groupId: sourceGroupId || message?.groupId || null,
-      messageId: message?.messageId || null,
+      groupId: lookupGroupId,
+      messageId: lookupMessageId,
       ref: attachment,
       kind: attachment.type || "file",
       forceRefresh: true

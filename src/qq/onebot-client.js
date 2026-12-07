@@ -563,7 +563,7 @@ export class OneBotClient {
     return result.data && typeof result.data === "object" ? result.data : {};
   }
 
-  async commentQzone({ uin, tid, content, commentId = "", commentUin = "", replyUin = "", replyName = "", isNestedReply = null, targetNickname = "" }) {
+  async commentQzone({ uin, tid, content, commentId = "", commentUin = "", replyUin = "", replyName = "", targetNickname = "" }) {
     const targetUin = requireNumericQqId(uin, "user id");
     const feedTid = String(tid || "");
     const text = String(content || "");
@@ -596,12 +596,21 @@ export class OneBotClient {
       comment_id: replyCommentId,
       comment_uin: Number(normalizedCommentUin)
     };
-    const includeNestedTarget = isNestedReply !== false
-      && /^\d{5,14}$/.test(normalizedReplyUin)
-      && Boolean(normalizedReplyName);
-    if (includeNestedTarget) {
+    const includeReplyTarget = /^\d{5,14}$/.test(normalizedReplyUin) && Boolean(normalizedReplyName);
+    if (includeReplyTarget) {
       payload.reply_uin = Number(normalizedReplyUin);
       payload.reply_name = normalizedReplyName;
+      const escapedReplyName = normalizedReplyName.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+      const redundantPrefixRe = new RegExp(
+        `^(?:回复\\s*${escapedReplyName}\\s*[：:]|@${escapedReplyName}(?:\\s*[：:,，]|\\s+))\\s*`,
+        "u"
+      );
+      const trimmedLeading = text.trimStart();
+      const prefixMatch = trimmedLeading.match(redundantPrefixRe);
+      if (prefixMatch) {
+        const stripped = trimmedLeading.slice(prefixMatch[0].length).trim();
+        if (stripped) payload.content = stripped;
+      }
     }
 
     try {

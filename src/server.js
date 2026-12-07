@@ -286,8 +286,10 @@ const mediaManager = new QqMediaManager({
   maxImageBytes: Number(process.env.WORKBUDDY_QQ_IMAGE_MAX_BYTES || settings.qq?.media?.maxImageBytes || 20 * 1024 * 1024),
   maxAttachmentBytes: Number(process.env.WORKBUDDY_QQ_ATTACHMENT_MAX_BYTES || settings.qq?.media?.maxAttachmentBytes || 1024 * 1024 * 1024),
   orphanTtlMs: Number(process.env.WORKBUDDY_QQ_MEDIA_TTL_MS ?? defaultMediaTtlMs),
-  maxTotalBytes: Number(process.env.WORKBUDDY_QQ_MEDIA_MAX_BYTES || settings.qq?.media?.maxTotalBytes || 500 * 1024 * 1024),
-  faceAssetResolver
+  maxTotalBytes: Number(process.env.WORKBUDDY_QQ_MEDIA_MAX_BYTES || settings.qq?.media?.maxTotalBytes || 2 * 1024 * 1024 * 1024),
+  maxReferencedAgeMs: Number(process.env.WORKBUDDY_QQ_MEDIA_MAX_REFERENCED_AGE_MS || 7 * 24 * 60 * 60 * 1000),
+  faceAssetResolver,
+  getReferencedMedia: () => referencedMedia()
 });
 await mediaManager.init();
 const configuredMediaMaxFileBytes = Number(process.env.WORKBUDDY_QQ_ATTACHMENT_MAX_BYTES || settings.qq?.media?.maxAttachmentBytes || 0);
@@ -1255,7 +1257,7 @@ async function handleAuthorizedApi(req, res, url, rawBody) {
       targetWorker.live.delete(id);
       targetWorker.followup.cancelled.delete(id);
       oneBot.setReadOnlyGroupIds(subscriptionStore.sourceGroupIds());
-      await mediaManager.removeMessages(result.removedMessages);
+      await mediaManager.removeMessages([...(result.removedMessages || []), ...(conversation?.recentMediaMessages || [])]);
       const workspaceRoot = resolve(type === "group" ? groupWorkspaceRoot : privateWorkspaceRoot);
       const targetWorkspaceDir = resolve(workspaceRoot, id);
       let threadDeleted = !result.threadId;
@@ -1747,22 +1749,27 @@ async function hydrateMessage(payload, message) {
   }
   if ((message.attachments || []).length) {
     const targetType = payload.message_type === "private" ? "private" : "group";
-    message.attachments = await mediaManager.cacheImageAttachments(message, {
-      resolveAttachmentRef: (attachment, opts) => oneBot.resolveMediaRef({
-        targetType,
-        groupId: targetType === "group" ? message.groupId : null,
-        messageId: message.messageId,
-        ref: attachment,
-        kind: attachment.type || "file",
-        forceRefresh: Boolean(opts?.forceRefresh)
-      })
+    const resolveAttachmentRef = (attachment, opts) => oneBot.resolveMediaRef({
+      targetType,
+      groupId: targetType === "group" ? message.groupId : null,
+      messageId: message.messageId,
+      ref: attachment,
+      kind: attachment.type || "file",
+      forceRefresh: Boolean(opts?.forceRefresh)
+    });
+    message.attachments = await mediaManager.cacheImageAttachments(message, { resolveAttachmentRef });
+    message.attachments = await mediaManager.cacheDownloadableAttachments(message, {
+      resolveAttachmentRef,
+      maxCacheBytes: Number(process.env.WORKBUDDY_QQ_ATTACHMENT_PRECACHE_MAX_BYTES || 50 * 1024 * 1024),
+      timeoutMs: Number(process.env.WORKBUDDY_QQ_ATTACHMENT_PRECACHE_TIMEOUT_MS || 12_000)
     });
   }
 }
 
 function findSessionQuote(snapshot, messageId) {
   const id = String(messageId);
-  return snapshot.pendingMessages.find((item) => String(item.messageId) === id);
+  return snapshot.pendingMessages.find((item) => String(item.messageId) === id)
+    || (snapshot.recentMediaMessages || []).find((item) => String(item.messageId) === id);
 }
 
 function quotedSummary(quoted) {
@@ -2455,9 +2462,7 @@ function fallbackWorkBuddyModels(currentModel, currentEffort) {
 function referencedMedia() {
   const subscriptionState = subscriptionStore.snapshot();
   const sourceMedia = Object.values(subscriptionState.sources || {}).flatMap((source) => source.messages || []).flatMap((message) => [...(message.images || []), ...(message.attachments || [])]);
-  const pendingAttachments = [...store.listGroups(), ...privateStore.listGroups()]
-    .flatMap((group) => group.pendingMessages || []).flatMap((message) => message.attachments || []);
-  return [...store.referencedImages(), ...privateStore.referencedImages(), ...pendingAttachments, ...sourceMedia];
+  return [...store.referencedMedia(), ...privateStore.referencedMedia(), ...sourceMedia];
 }
 
 const TARGET_UPDATE_EVENTS = new Set([

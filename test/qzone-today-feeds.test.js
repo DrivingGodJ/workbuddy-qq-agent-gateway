@@ -653,7 +653,7 @@ test("get_qzone_msg_detail enrichment & JIT lookup enable top-level (with commen
     assert.equal(feed.comments.length, 3);
     assert.equal(feed.comments[0].fromDetail, true);
 
-    // Top-level reply must send comment_id "0" + comment_uin, WITHOUT reply_uin/reply_name
+    // Top-level reply must send comment_id "0" + comment_uin, AND reply_uin/reply_name
     const topActionRes = await coordinator.engageManualFeed({
       targetType: "private",
       targetId: "100000001",
@@ -668,8 +668,8 @@ test("get_qzone_msg_detail enrichment & JIT lookup enable top-level (with commen
     assert.equal(commentCalls.length, 1);
     assert.equal(commentCalls[0].comment_id, "0");
     assert.equal(commentCalls[0].comment_uin, 100000003);
-    assert.equal("reply_uin" in commentCalls[0], false);
-    assert.equal("reply_name" in commentCalls[0], false);
+    assert.equal(commentCalls[0].reply_uin, 100000003);
+    assert.equal(commentCalls[0].reply_name, "小明");
 
     // Nested reply must send parent's comment_id/comment_uin + reply_uin/reply_name
     const nestedActionRes = await coordinator.engageManualFeed({
@@ -710,7 +710,8 @@ test("get_qzone_msg_detail enrichment & JIT lookup enable top-level (with commen
     assert.equal(commentCalls.length, 3);
     assert.equal(commentCalls[2].comment_id, "0");
     assert.equal(commentCalls[2].comment_uin, 100000003);
-    assert.equal("reply_uin" in commentCalls[2], false);
+    assert.equal(commentCalls[2].reply_uin, 100000003);
+    assert.equal(commentCalls[2].reply_name, "小明");
 
     // 4. Unpaired comment_id (without valid comment_uin) avoids -10004 and formats clean fallback
     await oneBot.commentQzone({
@@ -724,6 +725,85 @@ test("get_qzone_msg_detail enrichment & JIT lookup enable top-level (with commen
     assert.equal(commentCalls.length, 4);
     assert.equal(commentCalls[3].comment_id, undefined);
     assert.equal(commentCalls[3].content, "回复 小明：兜底测试");
+
+    // 5. Redundant leading prefix stripping when sending reply_uin + reply_name (non-empty remainder only)
+    await oneBot.commentQzone({
+      uin: "100000001",
+      tid: "feed_tid_detail",
+      content: "回复 小明：确实好吃",
+      commentId: "0",
+      commentUin: "100000003",
+      replyUin: "100000003",
+      replyName: "小明"
+    });
+    await oneBot.commentQzone({
+      uin: "100000001",
+      tid: "feed_tid_detail",
+      content: "@小明 你说得对",
+      commentId: "0",
+      commentUin: "100000003",
+      replyUin: "100000003",
+      replyName: "小明"
+    });
+    await oneBot.commentQzone({
+      uin: "100000001",
+      tid: "feed_tid_detail",
+      content: "回复 小明：",
+      commentId: "0",
+      commentUin: "100000003",
+      replyUin: "100000003",
+      replyName: "小明"
+    });
+    assert.equal(commentCalls.length, 7);
+    assert.equal(commentCalls[4].reply_uin, 100000003);
+    assert.equal(commentCalls[4].reply_name, "小明");
+    assert.equal(commentCalls[4].content, "确实好吃");
+    assert.equal(commentCalls[5].content, "你说得对");
+    assert.equal(commentCalls[6].content, "回复 小明：");
+
+    // 6. normalizeQzoneDetailComments decodes percent-encoded nick and avoids duplicating "回复 <nick>："
+    const encodedDetail = normalizeQzoneDetailComments({
+      tid: "feed_tid_encoded",
+      comments: [
+        {
+          comment_id: "0",
+          uin: "100000003",
+          name: "小明,100%}",
+          content: "原评论",
+          replies: [
+            {
+              comment_id: "7",
+              uin: "100000004",
+              name: "小红",
+              content: "@{uin:100000003,nick:小明%2C100%25%7D,auto:1} 收到",
+              parent_comment_id: "0",
+              parent_comment_uin: "100000003"
+            },
+            {
+              comment_id: "8",
+              uin: "100000005",
+              name: "小刚",
+              content: "@{uin:100000003,nick:小明%2C100%25%7D,auto:1} 回复 小明,100%}：不重复",
+              parent_comment_id: "0",
+              parent_comment_uin: "100000003"
+            },
+            {
+              comment_id: "9",
+              uin: "100000006",
+              name: "小李",
+              content: "@{uin:100000003,nick:坏%ZZ编码,auto:1} 容错",
+              parent_comment_id: "0",
+              parent_comment_uin: "100000003"
+            }
+          ]
+        }
+      ]
+    }, { agentQqId: "100000002" });
+    assert.equal(encodedDetail[1].replyToNickname, "小明,100%}");
+    assert.equal(encodedDetail[1].content, "回复 小明,100%}：收到");
+    assert.equal(encodedDetail[2].content, "回复 小明,100%}：不重复");
+    assert.equal(encodedDetail[3].replyToNickname, "坏%ZZ编码");
+    assert.equal(encodedDetail[3].content, "回复 坏%ZZ编码：容错");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

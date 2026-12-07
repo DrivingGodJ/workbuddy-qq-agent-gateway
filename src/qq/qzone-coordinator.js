@@ -1106,11 +1106,12 @@ function buildReplyActionFromTarget(replyTarget, comments, { type, uin, tid, con
     ? comments.find((comment) => String(comment?.id || "") === String(replyTarget.parentCommentId))
     : null;
   const isNestedReply = Boolean(replyTarget.isReply || replyTarget.parentCommentId || replyTarget.parentCommentTid);
-  const rawParentTid = String(parentComment?.commentTid ?? replyTarget.parentCommentTid ?? "").trim();
+  const rawParentTid = String(parentComment?.commentTid || "").trim()
+    || String(replyTarget.parentCommentTid || "").trim();
   const rawSelfTid = String(replyTarget.commentTid ?? "").trim();
   const commentId = isNestedReply
     ? (rawParentTid || (replyTarget.fromDetail ? "" : (rawSelfTid || replyTarget.id)))
-    : (rawSelfTid || (replyTarget.fromDetail ? "" : ""));
+    : rawSelfTid;
   const commentUin = isNestedReply
     ? String(replyTarget.parentUin || parentComment?.uin || replyTarget.uin || "").trim()
     : String(replyTarget.uin || "").trim();
@@ -1123,8 +1124,8 @@ function buildReplyActionFromTarget(replyTarget, comments, { type, uin, tid, con
     replyToCommentId: String(replyToCommentId || replyTarget.id || "").trim(),
     commentId,
     commentUin,
-    replyUin: isNestedReply ? String(replyTarget.uin || "").trim() : "",
-    replyName: isNestedReply ? targetNickname : "",
+    replyUin: String(replyTarget.uin || "").trim(),
+    replyName: targetNickname,
     targetNickname,
     isNestedReply,
     fromDetail: Boolean(replyTarget.fromDetail)
@@ -1190,10 +1191,26 @@ export function normalizeQzoneDetailComments(detail, { agentQqId = AGENT_QQ_ID, 
       const rawReplyContent = decodeHtmlEntities(stripHtml(r.content || ""));
       const mentionMatch = rawReplyContent.match(atMentionPattern);
       const mentionedUin = mentionMatch ? mentionMatch[1] : "";
-      const mentionedNick = mentionMatch ? mentionMatch[2].trim().slice(0, 60) : "";
-      const cleanedContent = (mentionMatch
-        ? `回复 ${mentionedNick || replyNick}：${rawReplyContent.slice(mentionMatch[0].length).trim()}`
-        : rawReplyContent).slice(0, 300);
+      let rawMentionedNick = mentionMatch ? mentionMatch[2].trim() : "";
+      if (rawMentionedNick) {
+        try {
+          rawMentionedNick = decodeURIComponent(rawMentionedNick);
+        } catch {
+          // Keep raw captured nick if percent-encoding is malformed.
+        }
+      }
+      const mentionedNick = rawMentionedNick.slice(0, 60);
+      let cleanedContent = rawReplyContent;
+      if (mentionMatch) {
+        const displayNick = mentionedNick || replyNick;
+        const tail = rawReplyContent.slice(mentionMatch[0].length).trim();
+        const escapedDisplayNick = displayNick.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+        const alreadyPrefixed = Boolean(
+          displayNick && new RegExp(`^回复\\s+${escapedDisplayNick}\\s*[：:]`, "u").test(tail)
+        );
+        cleanedContent = alreadyPrefixed ? tail : `回复 ${displayNick}：${tail}`;
+      }
+      cleanedContent = cleanedContent.slice(0, 300);
       const rIsBot = Boolean(botId && replyUin === botId);
       const parentTid = String(r.parent_comment_id ?? commentTid ?? "").trim();
       const parentUin = String(r.parent_comment_uin ?? uin ?? "").trim();

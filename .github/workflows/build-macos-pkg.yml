@@ -6,7 +6,7 @@ on:
       version:
         description: Release version (without leading v)
         required: false
-        default: "0.3.19"
+        default: "0.3.20"
         type: string
 
 permissions:

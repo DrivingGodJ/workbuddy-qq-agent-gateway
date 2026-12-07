@@ -97,7 +97,7 @@ export class StorageHygieneManager {
         mediaTtlHours: this.mediaManager?.orphanTtlMs > 0
           ? Math.max(1, Math.round(this.mediaManager.orphanTtlMs / (60 * 60 * 1000)))
           : 0,
-        mediaMaxMb: Math.max(1, Math.round((this.mediaManager?.maxTotalBytes || 500 * 1024 * 1024) / (1024 * 1024))),
+        mediaMaxMb: Math.max(1, Math.round((this.mediaManager?.maxTotalBytes || 2 * 1024 * 1024 * 1024) / (1024 * 1024))),
         mediaRetentionMode: this.mediaManager?.orphanTtlMs > 0 ? "ttl-and-size" : "size-cap",
         workspaceMaxMb: Math.round(workspaceMaxBytes / (1024 * 1024)),
         workspaceMinMb: MIN_WORKSPACE_MAX_MB,

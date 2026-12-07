@@ -25,23 +25,29 @@ export class QqMediaManager {
     maxImageBytes = 50 * 1024 * 1024,
     maxAttachmentBytes = 1024 * 1024 * 1024,
     orphanTtlMs = 0,
-    maxTotalBytes = 500 * 1024 * 1024,
-    maxReferencedAgeMs = 48 * 60 * 60 * 1000,
+    maxTotalBytes = 2 * 1024 * 1024 * 1024,
+    maxReferencedAgeMs = 7 * 24 * 60 * 60 * 1000,
     clock = () => Date.now(),
     fetchImpl = fetch,
     gifExtractor = new GifFrameExtractor(),
-    faceAssetResolver = null
+    faceAssetResolver = null,
+    getReferencedMedia = null
   } = {}) {
     this.rootDir = resolve(rootDir);
     this.maxImageBytes = maxImageBytes;
     this.maxAttachmentBytes = maxAttachmentBytes;
     this.orphanTtlMs = orphanTtlMs == null ? 0 : Math.max(0, Number(orphanTtlMs) || 0);
-    this.maxTotalBytes = Math.max(1024 * 1024, Number(maxTotalBytes) || 500 * 1024 * 1024);
-    this.maxReferencedAgeMs = Math.max(60_000, Number(maxReferencedAgeMs) || 48 * 60 * 60 * 1000);
+    this.maxTotalBytes = Math.max(1024 * 1024, Number(maxTotalBytes) || 2 * 1024 * 1024 * 1024);
+    this.maxReferencedAgeMs = Math.max(60_000, Number(maxReferencedAgeMs) || 7 * 24 * 60 * 60 * 1000);
     this.clock = clock;
     this.fetchImpl = fetchImpl;
     this.gifExtractor = gifExtractor;
     this.faceAssetResolver = faceAssetResolver;
+    this.getReferencedMedia = typeof getReferencedMedia === "function" ? getReferencedMedia : null;
+  }
+
+  setReferencedMediaProvider(provider) {
+    this.getReferencedMedia = typeof provider === "function" ? provider : null;
   }
 
   async init() {
@@ -194,6 +200,89 @@ export class QqMediaManager {
     return nextAttachments;
   }
 
+  async cacheDownloadableAttachments(message, {
+    resolveAttachmentRef,
+    maxCacheBytes = 50 * 1024 * 1024,
+    timeoutMs = 15_000
+  } = {}) {
+    const attachments = Array.isArray(message.attachments) ? message.attachments : [];
+    if (attachments.length === 0) return [];
+    const effectiveMaxBytes = Math.min(this.maxAttachmentBytes, Math.max(1024, Number(maxCacheBytes) || 50 * 1024 * 1024));
+    const effectiveTimeoutMs = Math.max(1000, Number(timeoutMs) || 15_000);
+    const messageDir = this.messageDir(message.groupId, message.messageId);
+    let dirReady = false;
+    const ensureMessageDir = async () => {
+      if (!dirReady) {
+        await mkdir(messageDir, { recursive: true });
+        dirReady = true;
+      }
+    };
+    const nextAttachments = [];
+    for (let index = 0; index < attachments.length; index += 1) {
+      const attachment = attachments[index];
+      if (!attachment || ["forward", "json"].includes(attachment.type)) {
+        nextAttachments.push(attachment);
+        continue;
+      }
+      if (attachment.localPath) {
+        const existing = await stat(attachment.localPath).catch(() => null);
+        if (existing?.isFile()) {
+          nextAttachments.push(attachment);
+          continue;
+        }
+      }
+      const declaredSize = Number(attachment.size || 0);
+      if (Number.isFinite(declaredSize) && declaredSize > effectiveMaxBytes) {
+        nextAttachments.push(attachment);
+        continue;
+      }
+      try {
+        await ensureMessageDir();
+        const resolvedRef = resolveAttachmentRef
+          ? await resolveAttachmentRef(attachment, { forceRefresh: false }).catch(() => null)
+          : null;
+        let cached;
+        try {
+          cached = await this.cacheAttachment(attachment, resolvedRef, messageDir, index + 1, {
+            maxBytes: effectiveMaxBytes,
+            timeoutMs: effectiveTimeoutMs
+          });
+        } catch (firstError) {
+          if (!resolveAttachmentRef) throw firstError;
+          const refreshedRef = await resolveAttachmentRef(attachment, { forceRefresh: true }).catch(() => null);
+          if (!refreshedRef?.url && !refreshedRef?.file && !refreshedRef?.base64) throw firstError;
+          const nextRef = {
+            ...attachment,
+            url: "",
+            ...(refreshedRef?.url || refreshedRef?.base64 ? { file: "" } : {})
+          };
+          cached = await this.cacheAttachment(nextRef, refreshedRef, messageDir, index + 1, {
+            maxBytes: effectiveMaxBytes,
+            timeoutMs: effectiveTimeoutMs
+          });
+        }
+        nextAttachments.push({
+          ...attachment,
+          localPath: cached.localPath,
+          size: Number(attachment.size || 0) > 0 ? Number(attachment.size) : cached.size,
+          originalUrl: cached.originalUrl || attachment.originalUrl || null,
+          error: null
+        });
+      } catch {
+        // Best-effort pre-cache: keep original attachment metadata untouched for on-demand save_chat_media fallback.
+        if (dirReady && this.isInsideRoot(messageDir)) {
+          const rest = await readdir(messageDir).catch(() => null);
+          if (rest && rest.length === 0) {
+            await rm(messageDir, { recursive: true, force: true }).catch(() => {});
+            dirReady = false;
+          }
+        }
+        nextAttachments.push(attachment);
+      }
+    }
+    return nextAttachments;
+  }
+
   async cacheMessageAttachments(message, { resolveAttachmentRef } = {}) {
     const attachments = Array.isArray(message.attachments) ? message.attachments : [];
     if (attachments.length === 0) return [];
@@ -217,37 +306,63 @@ export class QqMediaManager {
     return cached;
   }
 
-  async cacheAttachment(ref, resolvedRef, messageDir, number) {
+  async cacheAttachment(ref, resolvedRef, messageDir, number, { maxBytes = this.maxAttachmentBytes, timeoutMs = 60_000 } = {}) {
     const source = chooseSource(ref, resolvedRef);
     if (!source) throw new Error("OneBot attachment did not include a downloadable URL or accessible file");
+    const limitBytes = Math.max(1024, Number(maxBytes) || this.maxAttachmentBytes);
+    const effectiveTimeoutMs = Math.max(1000, Number(timeoutMs) || 60_000);
     const name = safeFilename(ref.name || ref.file || `attachment-${number}`);
     const localPath = join(messageDir, `attachment-${number}-${name}`);
     const partialPath = `${localPath}.partial`;
+    if (source.kind === "base64") {
+      const cleaned = source.data.replace(/^data:[^;]+;base64,/i, "").replace(/\s+/g, "");
+      const bytes = Buffer.from(cleaned, "base64");
+      if (!bytes.length) throw new Error("OneBot base64 attachment was empty");
+      if (bytes.length > limitBytes) throw new Error(`Attachment exceeds ${limitBytes} bytes`);
+      try {
+        await writeFile(partialPath, bytes, { mode: 0o600 });
+        await rename(partialPath, localPath);
+        return { localPath, size: bytes.length, originalUrl: ref.url || null };
+      } catch (error) {
+        await rm(partialPath, { force: true }).catch(() => {});
+        throw error;
+      }
+    }
     if (source.kind === "file") {
       const info = await stat(source.path);
       if (!info.isFile()) throw new Error("OneBot attachment path is not a file");
-      if (info.size > this.maxAttachmentBytes) throw new Error(`Attachment exceeds ${this.maxAttachmentBytes} bytes`);
-      await copyFile(source.path, partialPath);
-      await rename(partialPath, localPath);
-      return { localPath, size: info.size, originalUrl: ref.url || null };
+      if (info.size > limitBytes) throw new Error(`Attachment exceeds ${limitBytes} bytes`);
+      try {
+        await copyFile(source.path, partialPath);
+        await rename(partialPath, localPath);
+        return { localPath, size: info.size, originalUrl: ref.url || null };
+      } catch (error) {
+        await rm(partialPath, { force: true }).catch(() => {});
+        throw error;
+      }
     }
 
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 60_000);
+    const timeout = setTimeout(() => controller.abort(), effectiveTimeoutMs);
     let response;
     try {
       response = await this.fetchImpl(source.url, { signal: controller.signal, redirect: "follow" });
       if (!response.ok) throw new Error(`Attachment download returned HTTP ${response.status}`);
-      const declaredLength = Number(response.headers.get("content-length") || 0);
-      if (declaredLength > this.maxAttachmentBytes) throw new Error(`Attachment exceeds ${this.maxAttachmentBytes} bytes`);
+      const declaredLength = Number(response.headers?.get?.("content-length") || 0);
+      if (declaredLength > limitBytes) throw new Error(`Attachment exceeds ${limitBytes} bytes`);
       let size = 0;
       const limiter = new Transform({
         transform: (chunk, _encoding, callback) => {
           size += chunk.length;
-          callback(size > this.maxAttachmentBytes ? new Error(`Attachment exceeds ${this.maxAttachmentBytes} bytes`) : null, chunk);
+          callback(size > limitBytes ? new Error(`Attachment exceeds ${limitBytes} bytes`) : null, chunk);
         }
       });
-      await pipeline(Readable.fromWeb(response.body), limiter, createWriteStream(partialPath, { mode: 0o600 }));
+      const readable = response.body && typeof response.body.getReader === "function"
+        ? Readable.fromWeb(response.body)
+        : response.body && typeof response.body.pipe === "function"
+          ? response.body
+          : Readable.from(Buffer.from(await response.arrayBuffer()));
+      await pipeline(readable, limiter, createWriteStream(partialPath, { mode: 0o600 }));
       await rename(partialPath, localPath);
       return { localPath, size, originalUrl: source.url };
     } catch (error) {
@@ -427,14 +542,54 @@ export class QqMediaManager {
     return target;
   }
 
-  async enforceSizeCap(referencedImages = []) {
-    return this.cleanupOrphans(referencedImages, { forceOrphans: false, respectTtl: false });
+  async findCachedAttachmentFile(groupId, messageId, { index = 1, name = null } = {}) {
+    if (!groupId || !messageId) return null;
+    const dir = this.messageDir(groupId, messageId);
+    if (!this.isInsideRoot(dir)) return null;
+    const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+    const candidates = [];
+    for (const entry of entries) {
+      if (!entry.isFile() || entry.name.endsWith(".partial")) continue;
+      const imgMatch = /^attachment-image-(\d+)\.([A-Za-z0-9]+)$/i.exec(entry.name);
+      const fileMatch = !imgMatch ? /^attachment-(\d+)-(.+)$/i.exec(entry.name) : null;
+      if (!imgMatch && !fileMatch) continue;
+      const localPath = join(dir, entry.name);
+      const info = await stat(localPath).catch(() => null);
+      if (!info?.isFile()) continue;
+      candidates.push({
+        index: Number((imgMatch || fileMatch)[1]),
+        storedName: fileMatch ? fileMatch[2] : entry.name,
+        localPath,
+        size: info.size
+      });
+    }
+    if (!candidates.length) return null;
+    candidates.sort((a, b) => a.index - b.index);
+    const wantedName = name ? safeFilename(name).toLowerCase() : "";
+    const target = wantedName
+      ? (candidates.find((item) => item.storedName.toLowerCase() === wantedName)
+        || (isImageAttachmentFile({ name })
+          ? candidates.find((item) => /^attachment-image-\d+\./i.test(item.storedName) && item.index === Number(index))
+          : null)
+        || null)
+      : (candidates.find((item) => item.index === Number(index)) || null);
+    if (!target) return null;
+    const nowSec = this.clock() / 1000;
+    await utimes(target.localPath, nowSec, nowSec).catch(() => {});
+    await utimes(dir, nowSec, nowSec).catch(() => {});
+    return target;
   }
 
-  async cleanupOrphans(referencedImages = [], { forceOrphans = false, respectTtl = true } = {}) {
+  async enforceSizeCap(referencedImages = null) {
+    const effective = referencedImages == null ? (this.getReferencedMedia?.() || []) : referencedImages;
+    return this.cleanupOrphans(effective, { forceOrphans: false, respectTtl: false });
+  }
+
+  async cleanupOrphans(referencedImages = null, { forceOrphans = false, respectTtl = true } = {}) {
+    const effective = referencedImages == null ? (this.getReferencedMedia?.() || []) : referencedImages;
     const referencedDirs = new Set(
-      referencedImages
-        .map((image) => image?.localPath)
+      effective
+        .flatMap((image) => [image?.localPath, image?.gif?.previewSheetPath])
         .filter(Boolean)
         .map((path) => resolve(path, ".."))
     );

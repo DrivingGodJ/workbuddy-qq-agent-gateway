@@ -1,3 +1,4 @@
+import { stat } from "node:fs/promises";
 import { normalizeOneBotGroupMessage, normalizeOneBotPrivateMessage } from "./message-normalizer.js";
 import { extractUrls, PublicLinkReader } from "./link-reader.js";
 import { GifFrameExtractor } from "./gif-frames.js";
@@ -55,6 +56,51 @@ export class QqMessageReader {
       }
     }
   }
+  async resolveConversationMessage(messageId, {
+    findRecentMediaMessage = null,
+    oneBot = this.oneBot,
+    targetType = "group",
+    targetId = null,
+    isRecalled = () => false,
+    shouldStop = () => false,
+    allowOneBotFallback = true
+  } = {}) {
+    if (!messageId) return { message: null, recalled: false, stopped: false };
+    if (this.messages.has(messageId)) {
+      const message = this.messages.get(messageId);
+      if (await isRecalled(message)) return { message: null, recalled: true, stopped: false };
+      return { message, recalled: false, stopped: false };
+    }
+    if (targetId && await isRecalled({ messageId, groupId: targetId })) {
+      return { message: null, recalled: true, stopped: false };
+    }
+    if (typeof findRecentMediaMessage === "function") {
+      const recent = await findRecentMediaMessage(messageId);
+      if (recent && (!targetId || !recent.groupId || String(recent.groupId) === String(targetId))) {
+        if (await isRecalled(recent)) return { message: null, recalled: true, stopped: false };
+        return { message: recent, recalled: false, stopped: false };
+      }
+    }
+    if (allowOneBotFallback && targetId && oneBot && typeof oneBot.getMessage === "function" && /^-?\d+$/u.test(messageId)) {
+      const payload = await oneBot.getMessage(messageId).catch(() => null);
+      if (shouldStop()) return { message: null, recalled: false, stopped: true };
+      if (payload && typeof payload === "object" && belongsToConversation(payload, targetType, targetId)) {
+        const normalizedInput = {
+          ...payload,
+          self_id: payload.self_id || AGENT_QQ_ID,
+          message_id: String(payload.message_id ?? messageId),
+          user_id: payload.user_id ?? payload.sender?.user_id,
+          ...(targetType === "group" ? { group_id: targetId, message_type: "group" } : { message_type: "private" })
+        };
+        const normalized = targetType === "private"
+          ? { ...normalizeOneBotPrivateMessage(normalizedInput), groupId: String(targetId), rawType: "private" }
+          : normalizeOneBotGroupMessage(normalizedInput);
+        if (await isRecalled(normalized)) return { message: null, recalled: true, stopped: false };
+        return { message: normalized, recalled: false, stopped: false };
+      }
+    }
+    return { message: null, recalled: false, stopped: false };
+  }
   async callTool(name, args = {}, {
     shouldStop = () => false,
     oneBot = this.oneBot,
@@ -63,6 +109,7 @@ export class QqMessageReader {
     python = null,
     canWriteWorkspace = () => false,
     isRecalled = () => false,
+    findRecentMediaMessage = null,
     targetType = "group",
     targetId = null
   } = {}) {
@@ -88,8 +135,8 @@ export class QqMessageReader {
         const startRatio = args.start_ratio ?? 0;
         const endRatio = args.end_ratio ?? 1;
 
-        if (!messageId || !this.messages.has(messageId)) {
-          return reply("只能拆看本轮已读消息中的本地缓存图片，不能跨会话或读取任意本机路径。", true);
+        if (!messageId) {
+          return reply("只能拆看当前会话已读或近期历史消息中的本地缓存图片，不能跨会话或读取任意本机路径。", true);
         }
         if (!Number.isInteger(imageIndex) || imageIndex < 1 || imageIndex > 20) {
           return reply("image_index 须为 1–20 之间的整数。", true);
@@ -104,7 +151,21 @@ export class QqMessageReader {
           return reply("start_ratio 须在 0–0.95、end_ratio 须在 0.05–1 之间，且 end_ratio 必须大于 start_ratio。", true);
         }
 
-        const message = this.messages.get(messageId);
+        const resolvedGif = await this.resolveConversationMessage(messageId, {
+          findRecentMediaMessage,
+          oneBot: oneBot || this.oneBot,
+          targetType,
+          targetId,
+          isRecalled,
+          shouldStop,
+          allowOneBotFallback: false
+        });
+        if (resolvedGif.stopped) return reply("本轮已停止，读取结果未提交。", true);
+        if (resolvedGif.recalled) return reply("原消息已撤回，无法拆看其中的动图。", true);
+        const message = resolvedGif.message;
+        if (!message) {
+          return reply("只能拆看当前会话已读或近期历史消息中的本地缓存图片，不能跨会话或读取任意本机路径。", true);
+        }
         const image = (message?.images || [])[imageIndex - 1];
         if (!image || !image.localPath || image.error) {
           return reply(`这条已读消息中没有第 ${imageIndex} 张可用的本地缓存图片。`, true);
@@ -189,8 +250,8 @@ export class QqMessageReader {
         const kind = String(args.kind || "").trim();
         const index = args.index ?? 1;
         const rawFilename = args.filename;
-        if (!messageId || !this.messages.has(messageId)) {
-          return reply("只能保存本轮已读消息中的附件或图片，不能跨会话或猜测消息 ID。", true);
+        if (!messageId) {
+          return reply("只能保存当前会话已读或近期历史消息中的附件或图片，不能跨会话或猜测消息 ID。", true);
         }
         if (kind !== "attachment" && kind !== "image") {
           return reply("kind 须为 attachment 或 image。", true);
@@ -211,7 +272,23 @@ export class QqMessageReader {
         if (!this.mediaDownloader) {
           return reply("工作区媒体下载器未配置，暂无法保存聊天媒体。", true);
         }
-        let message = this.messages.get(messageId);
+        const resolved = await this.resolveConversationMessage(messageId, {
+          findRecentMediaMessage,
+          oneBot: oneBot || this.oneBot,
+          targetType,
+          targetId,
+          isRecalled,
+          shouldStop,
+          allowOneBotFallback: true
+        });
+        if (resolved.stopped) return reply("本轮已停止，保存结果未提交。", true);
+        if (resolved.recalled) {
+          return reply(formatSaveMediaError({ code: "RECALLED", message: "原消息已撤回" }), true);
+        }
+        let message = resolved.message;
+        if (!message) {
+          return reply("只能保存当前会话已读或近期历史消息中的附件或图片，不能跨会话或猜测消息 ID。", true);
+        }
         if (kind === "image" && !message.images?.length && !message.imageRefs?.length) {
           for (const candidate of this.directMessages.values()) {
             if (String(candidate?.replyToMessageId || "") !== messageId) continue;
@@ -257,8 +334,26 @@ export class QqMessageReader {
         }
       }
       if (name === "read_attachment") {
+        const messageId = String(args.message_id || "").trim();
         const effectiveMediaRoot = mediaRoot ?? this.mediaRoot;
-        const result = await readCapturedAttachment(this.messages, args, {
+        let lookupMessages = this.messages;
+        if (messageId) {
+          const resolved = await this.resolveConversationMessage(messageId, {
+            findRecentMediaMessage,
+            oneBot: oneBot || this.oneBot,
+            targetType,
+            targetId,
+            isRecalled,
+            shouldStop,
+            allowOneBotFallback: true
+          });
+          if (resolved.stopped) return reply("本轮已停止，读取结果未提交。", true);
+          if (resolved.recalled) return reply("原消息已撤回，无法读取其中的附件。", true);
+          if (resolved.message) {
+            lookupMessages = new Map([[messageId, await sanitizeStaleAttachmentPaths(resolved.message)]]);
+          }
+        }
+        const result = await readCapturedAttachment(lookupMessages, args, {
           oneBot: oneBot || this.oneBot,
           workspaceDir,
           ...(effectiveMediaRoot ? { mediaRoot: effectiveMediaRoot } : {}),
@@ -332,4 +427,32 @@ export class QqMessageReader {
       return reply(`读取失败：${error.message}。待处理消息未清理，可以继续聊天。`, true);
     }
   }
+}
+
+function belongsToConversation(payload, targetType, targetId) {
+  const expected = String(targetId || "").trim();
+  if (!expected || !payload || typeof payload !== "object") return false;
+  if (targetType === "private") {
+    if (payload.message_type !== "private") return false;
+    if (payload.group_id != null && Number(payload.group_id) !== 0 && String(payload.group_id).trim() !== "") return false;
+    const sender = String(payload.user_id ?? payload.sender?.user_id ?? "").trim();
+    const peer = String(payload.target_id ?? "").trim();
+    return sender === expected || peer === expected;
+  }
+  if (payload.message_type === "private") return false;
+  const groupId = payload.group_id == null ? "" : String(payload.group_id).trim();
+  return groupId === expected;
+}
+
+async function sanitizeStaleAttachmentPaths(message) {
+  if (!message || !Array.isArray(message.attachments) || !message.attachments.length) return message;
+  let changed = false;
+  const nextAttachments = await Promise.all(message.attachments.map(async (attachment) => {
+    if (!attachment?.localPath) return attachment;
+    const missing = await stat(attachment.localPath).then(() => false).catch((error) => error?.code === "ENOENT");
+    if (!missing) return attachment;
+    changed = true;
+    return { ...attachment, localPath: null };
+  }));
+  return changed ? { ...message, attachments: nextAttachments } : message;
 }
