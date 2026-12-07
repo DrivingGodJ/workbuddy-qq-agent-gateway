@@ -25,6 +25,7 @@ internal static partial class WslEngineSetup
     private static readonly SemaphoreSlim EngineGate = new(1);
     private static readonly object KeepAliveLock = new();
     private static Process? keepAliveProcess;
+    private static bool engineConfigSynced;
 
     private static readonly InstallerSource[] AlpineSources =
     [
@@ -56,6 +57,13 @@ internal static partial class WslEngineSetup
           "log-opts": {
             "max-size": "20m",
             "max-file": "3"
+          },
+          "default-ulimits": {
+            "core": {
+              "Name": "core",
+              "Hard": 0,
+              "Soft": 0
+            }
           }
         }
         """;
@@ -63,6 +71,15 @@ internal static partial class WslEngineSetup
     private const string DockerdStartScript = """
         #!/bin/sh
         set -eu
+
+        disable_core_dumps() {
+          current="$(cat /proc/sys/kernel/core_pattern 2>/dev/null || true)"
+          case "$current" in
+            ""|/dev/null) ;;
+            *) sysctl -w kernel.core_pattern=/dev/null >/dev/null 2>&1 || printf '/dev/null\n' >/proc/sys/kernel/core_pattern 2>/dev/null || true ;;
+          esac
+        }
+        disable_core_dumps
 
         configure_host_bridge() {
           docker0_ip="$(ip -4 addr show docker0 2>/dev/null | awk '/inet / {print $2; exit}' | cut -d/ -f1 || true)"
@@ -287,6 +304,7 @@ internal static partial class WslEngineSetup
                 TimeSpan.FromMinutes(3), cancellation);
 
             StopKeepAlive();
+            engineConfigSynced = false;
             if (await HasDistroAsync(cancellation) || IsDistroRegistered())
             {
                 progress(new("正在清理旧的 WorkBuddySnowLuma 实例…"));
@@ -318,6 +336,7 @@ internal static partial class WslEngineSetup
             progress(new("正在写入 Docker 引擎与自启脚本…"));
             await WriteLinuxFileAsync("/etc/docker/daemon.json", DaemonJsonContent, executable: false, cancellation);
             await WriteLinuxFileAsync(DockerdStartScriptPath, DockerdStartScript, executable: true, cancellation);
+            engineConfigSynced = true;
 
             progress(new("正在应用 WSL 配置并首次启动轻量引擎…"));
             await RunWslAsync(["--terminate", DesktopSettings.WslDistro], TimeSpan.FromSeconds(15), cancellation);
@@ -404,6 +423,7 @@ internal static partial class WslEngineSetup
         try
         {
             StopKeepAlive();
+            engineConfigSynced = false;
             if (await HasDistroAsync(cancellation) || IsDistroRegistered())
             {
                 try { await RunWslAsync(["--terminate", DesktopSettings.WslDistro], TimeSpan.FromSeconds(15), cancellation); }
@@ -411,6 +431,7 @@ internal static partial class WslEngineSetup
                 await RunWslAsync(["--unregister", DesktopSettings.WslDistro], TimeSpan.FromSeconds(30), cancellation);
             }
             await CleanEngineDirectoryAsync(cancellation);
+            CleanupQqCrashDumps();
         }
         finally
         {
@@ -471,6 +492,20 @@ internal static partial class WslEngineSetup
             progress?.Invoke(new("正在启动 WSL 轻量容器引擎…"));
 
         EnsureKeepAliveProcess();
+        if (!engineConfigSynced)
+        {
+            try
+            {
+                await WriteLinuxFileAsync("/etc/docker/daemon.json", DaemonJsonContent, executable: false, cancellation);
+                await WriteLinuxFileAsync(DockerdStartScriptPath, DockerdStartScript, executable: true, cancellation);
+            }
+            catch (IOException error)
+            {
+                WindowsDependencySetup.Log(LogFile, "Syncing WSL engine config failed: " + error.Message);
+            }
+            engineConfigSynced = true;
+        }
+        _ = Task.Run(() => CleanupQqCrashDumps());
         try
         {
             await RunWslInDistroAsync([DockerdStartScriptPath], TimeSpan.FromSeconds(35), cancellation);
@@ -716,6 +751,57 @@ internal static partial class WslEngineSetup
         text.Replace("\0", "", StringComparison.Ordinal)
             .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
+    internal static (int DeletedFiles, long FreedBytes) CleanupQqCrashDumps()
+    {
+        var dirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var rawDir in new[]
+        {
+            Path.Combine(Path.GetTempPath(), "wsl-crashes"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Temp", "wsl-crashes")
+        })
+        {
+            if (!string.IsNullOrWhiteSpace(rawDir))
+            {
+                try { dirs.Add(Path.GetFullPath(rawDir)); }
+                catch (Exception error) when (error is ArgumentException or NotSupportedException or PathTooLongException) { }
+            }
+        }
+
+        int deletedFiles = 0;
+        long freedBytes = 0;
+        foreach (var dir in dirs)
+        {
+            try
+            {
+                if (!Directory.Exists(dir)) continue;
+                var dirInfo = new DirectoryInfo(dir);
+                if (dirInfo.Attributes.HasFlag(FileAttributes.ReparsePoint)) continue;
+                foreach (var file in dirInfo.EnumerateFiles())
+                {
+                    if (file.Attributes.HasFlag(FileAttributes.ReparsePoint)) continue;
+                    if (!QqCrashDumpPattern().IsMatch(file.Name)) continue;
+                    try
+                    {
+                        long size = file.Length;
+                        file.Delete();
+                        deletedFiles++;
+                        freedBytes += size;
+                    }
+                    catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+                }
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        }
+
+        if (deletedFiles > 0)
+            WindowsDependencySetup.Log(LogFile, $"Cleaned {deletedFiles} QQ WSL crash dump(s), freed {freedBytes} byte(s).");
+
+        return (deletedFiles, freedBytes);
+    }
+
     [GeneratedRegex(@"\d+(?:\.\d+){1,3}(?:-[A-Za-z0-9._-]+)?")]
     private static partial Regex VersionNumber();
+
+    [GeneratedRegex(@"^wsl-crash-\d+-\d+-_opt_QQ_qq-\d+\.dmp$", RegexOptions.IgnoreCase)]
+    private static partial Regex QqCrashDumpPattern();
 }

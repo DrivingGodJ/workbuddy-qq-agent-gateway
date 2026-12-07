@@ -52,7 +52,7 @@ internal sealed partial class GatewayRuntime
             : [];
         return ChangeContainerStateAsync(docker, ["run", "-d", "--name", DesktopSettings.Container,
             "--label", UninstallCleanup.OwnerLabel + "=" + UninstallCleanup.OwnerValue,
-            "--security-opt", "seccomp=unconfined", "--add-host=host.docker.internal:host-gateway",
+            "--security-opt", "seccomp=unconfined", "--ulimit", "core=0:0", "--add-host=host.docker.internal:host-gateway",
             ..compatibility, "-e", "VNC_PASSWD",
             ..UninstallCleanup.Volumes.SelectMany(volume => new[] { "-v", volume.Name + ":" + volume.Destination }),
             "-p", "127.0.0.1:3000:3000", "-p", "127.0.0.1:3001:3001", "-p", "127.0.0.1:5099:5099",

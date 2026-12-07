@@ -87,6 +87,40 @@ Filename: "{win}\explorer.exe"; Parameters: """{app}\WorkBuddyQQGateway.exe"""; 
 var
   SelectedComponents: Integer;
 
+procedure CleanupQqWslCrashDumps;
+var
+  CrashDir: String;
+  DirRec, FindRec: TFindRec;
+begin
+  CrashDir := ExpandConstant('{localappdata}\Temp\wsl-crashes');
+  if not DirExists(CrashDir) then exit;
+  if FindFirst(CrashDir, DirRec) then begin
+    try
+      if (DirRec.Attributes and FILE_ATTRIBUTE_REPARSE_POINT) <> 0 then exit;
+    finally
+      FindClose(DirRec);
+    end;
+  end else
+    exit;
+
+  if FindFirst(CrashDir + '\wsl-crash-*-_opt_QQ_qq-*.dmp', FindRec) then begin
+    try
+      repeat
+        if (FindRec.Attributes and (FILE_ATTRIBUTE_DIRECTORY or FILE_ATTRIBUTE_REPARSE_POINT)) = 0 then
+          DeleteFile(CrashDir + '\' + FindRec.Name);
+      until not FindNext(FindRec);
+    finally
+      FindClose(FindRec);
+    end;
+  end;
+end;
+
+function InitializeSetup: Boolean;
+begin
+  CleanupQqWslCrashDumps;
+  Result := True;
+end;
+
 function ReadCleanupError(const FileName, Fallback: String): String;
 var
   Lines: TArrayOfString;

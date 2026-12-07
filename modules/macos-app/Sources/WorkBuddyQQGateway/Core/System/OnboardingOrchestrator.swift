@@ -1146,6 +1146,7 @@ public final class OnboardingOrchestrator {
                     "--shm-size=1g",
                     "--cap-add=SYS_PTRACE",
                     "--security-opt", "seccomp=unconfined",
+                    "--ulimit", "core=0:0",
                     "-e", "VNC_PASSWD=\(vncPass)",
                     "-v", "snowluma-data:/app/data",
                     "-v", "snowluma-qq-config:/app/.config",
