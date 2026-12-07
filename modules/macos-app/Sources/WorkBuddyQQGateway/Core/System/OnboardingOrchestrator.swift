@@ -55,6 +55,8 @@ public enum SnowlumaMirrorPreset: String, CaseIterable, Identifiable, Sendable {
 @MainActor
 @Observable
 public final class OnboardingOrchestrator {
+    public nonisolated static let pinnedCodeBuddyCLIVersion = "2.189.0"
+
     public var currentStep: OnboardingStep = .detectMode
     public var detectionMode: DeploymentMode = .freshInstall
     public var capabilities: EnvironmentCapabilities?
@@ -517,16 +519,17 @@ public final class OnboardingOrchestrator {
         do {
             switch toolName {
             case "codebuddy":
+                let cliVersion = Self.pinnedCodeBuddyCLIVersion
                 let cliSources: [(label: String, script: String)] = [
-                    ("CodeBuddy 官方国内加速源 (codebuddy.cn)", "curl -fsSL https://www.codebuddy.cn/cli/install.sh | bash"),
-                    ("CodeBuddy 官方备用源 (copilot.tencent.com)", "curl -fsSL https://copilot.tencent.com/cli/install.sh | bash")
+                    ("CodeBuddy 官方国内加速源 (codebuddy.cn)", "curl -fsSL https://www.codebuddy.cn/cli/install.sh | bash -s -- \(cliVersion)"),
+                    ("CodeBuddy 官方备用源 (copilot.tencent.com)", "curl -fsSL https://copilot.tencent.com/cli/install.sh | bash -s -- \(cliVersion)")
                 ]
                 var installed = false
-                var lastErr = "安装 CodeBuddy CLI 失败"
+                var lastErr = "安装 CodeBuddy CLI v\(cliVersion) 失败"
                 var lastCode: Int32 = 1
 
                 for source in cliSources {
-                    let statusText = "正在从\(source.label)安装独立版 CodeBuddy CLI…"
+                    let statusText = "正在从\(source.label)安装独立版 CodeBuddy CLI v\(cliVersion)…"
                     activeTaskStatus = statusText
                     appendLog(statusText)
                     let res = try await runner.run(
@@ -544,15 +547,16 @@ public final class OnboardingOrchestrator {
                     lastCode = res.exitCode
                     let detail = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
                     lastErr = detail.isEmpty ? "退出码 \(res.exitCode)" : detail
-                    appendLog("\(source.label)安装未成功：\(lastErr)")
+                    appendLog("\(source.label)安装 CodeBuddy CLI v\(cliVersion) 未成功：\(lastErr)")
                 }
 
                 if !installed, let npm = detector.findExecutable(named: "npm") {
-                    activeTaskStatus = "正在通过淘宝 npmmirror 镜像安装 @tencent-ai/codebuddy-code…"
-                    appendLog("尝试通过淘宝 npmmirror 镜像安装 @tencent-ai/codebuddy-code…")
+                    let npmPkg = "@tencent-ai/codebuddy-code@\(cliVersion)"
+                    activeTaskStatus = "正在通过淘宝 npmmirror 镜像安装 \(npmPkg)（v\(cliVersion)）…"
+                    appendLog("尝试通过淘宝 npmmirror 镜像安装 \(npmPkg)（v\(cliVersion)）…")
                     let npmRes = try await runner.run(
                         executable: npm,
-                        arguments: ["install", "-g", "@tencent-ai/codebuddy-code", "--registry=https://registry.npmmirror.com"],
+                        arguments: ["install", "-g", npmPkg, "--registry=https://registry.npmmirror.com"],
                         currentDirectory: nil,
                         extraEnv: proxyEnv,
                         timeoutSeconds: 600

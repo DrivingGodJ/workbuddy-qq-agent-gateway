@@ -1343,4 +1343,53 @@ struct GatewayCoreTests {
         #expect(aliased.resolvedFavoriteSync.circuitBroken == true)
         #expect(aliased.resolvedFavoriteSync.circuitBreakerReason == "空库熔断")
     }
+
+    @Test("OnboardingOrchestrator pins CodeBuddy CLI installation to 2.189.0")
+    @MainActor
+    func onboardingPinsCodeBuddyCLIVersion() async {
+        #expect(OnboardingOrchestrator.pinnedCodeBuddyCLIVersion == "2.189.0")
+
+        actor MockCodeBuddyInstallRunner: CommandRunning {
+            var recordedCalls: [(executable: String, arguments: [String])] = []
+
+            func run(
+                executable: String,
+                arguments: [String],
+                currentDirectory: URL?,
+                extraEnv: [String: String],
+                timeoutSeconds: TimeInterval?
+            ) async throws -> CommandResult {
+                recordedCalls.append((executable, arguments))
+                if recordedCalls.count == 1 {
+                    return CommandResult(exitCode: 1, stdout: "", stderr: "primary mirror unavailable")
+                }
+                return CommandResult(exitCode: 0, stdout: "installed 2.189.0", stderr: "")
+            }
+        }
+
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("swift-codebuddy-pin-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let detector = DeploymentDetector(
+            homeDirectory: tempRoot,
+            launchAgentsDirectory: tempRoot.appendingPathComponent("LaunchAgents"),
+            keychain: KeychainStore(serviceName: "TestCodeBuddyPin-\(UUID().uuidString)"),
+            bundleResourceURL: nil,
+            candidateProjectDirectories: []
+        )
+        let runner = MockCodeBuddyInstallRunner()
+        let orchestrator = OnboardingOrchestrator(dryRun: false, detector: detector, runner: runner)
+
+        await orchestrator.installMissingDependency("codebuddy")
+
+        let calls = await runner.recordedCalls
+        #expect(calls.count == 2)
+        #expect(calls[0].executable == "/bin/zsh")
+        #expect(calls[0].arguments == ["-lc", "curl -fsSL https://www.codebuddy.cn/cli/install.sh | bash -s -- 2.189.0"])
+        #expect(calls[1].executable == "/bin/zsh")
+        #expect(calls[1].arguments == ["-lc", "curl -fsSL https://copilot.tencent.com/cli/install.sh | bash -s -- 2.189.0"])
+        #expect(orchestrator.lastError == nil)
+        #expect(orchestrator.commandLogs.contains { $0.contains("v2.189.0") })
+    }
 }

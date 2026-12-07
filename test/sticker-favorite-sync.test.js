@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { existsSync } from "node:fs";
@@ -629,7 +629,10 @@ test("server.js end-to-end HTTP endpoints for trash, retry, reconcile, and black
   });
 
   await new Promise((resolve) => oneBotServer.listen(0, "127.0.0.1", resolve));
-  t.after(() => oneBotServer.close());
+  t.after(async () => {
+    oneBotServer.closeAllConnections?.();
+    await new Promise((resolve) => oneBotServer.close(() => resolve()));
+  });
   const oneBotPort = oneBotServer.address().port;
 
   // Reserve a free port for server.js
@@ -650,20 +653,40 @@ test("server.js end-to-end HTTP endpoints for trash, retry, reconcile, and black
       WORKBUDDY_QQ_OWNER_QQ_ID: "100000001",
       WORKBUDDY_QQ_BOT_QQ_ID: "100000002",
       WORKBUDDY_QQ_AGENT_GROUPS: "100000003",
+      WORKBUDDY_QQ_WB_PYTHON: join(root, "nonexistent-python.exe"),
+      WORKBUDDY_QQ_BRIDGE_PATH: join(root, "nonexistent-bridge.py"),
       ONEBOT_API_BASE: `http://127.0.0.1:${oneBotPort}`,
       ONEBOT_ACCESS_TOKEN: "test-token"
     },
-    stdio: ["ignore", "pipe", "pipe"]
+    stdio: "ignore"
   });
-  t.after(() => {
-    try { child.kill("SIGTERM"); } catch {}
+  t.after(async () => {
+    if (child.exitCode == null && child.signalCode == null) {
+      const exited = new Promise((resolve) => child.once("exit", resolve));
+      if (process.platform === "win32" && child.pid) {
+        try { spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, timeout: 3000 }); } catch {}
+      }
+      if (child.exitCode == null && child.signalCode == null) {
+        try { child.kill("SIGTERM"); } catch {}
+      }
+      if (child.exitCode == null && child.signalCode == null) {
+        await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 2000))]);
+      }
+      if (child.exitCode == null && child.signalCode == null) {
+        try { child.kill("SIGKILL"); } catch {}
+      }
+    }
   });
 
   const baseUrl = `http://127.0.0.1:${hubPort}`;
   let ready = false;
   for (let i = 0; i < 60; i += 1) {
+    if (child.exitCode != null) break;
     try {
-      const resp = await fetch(`${baseUrl}/api/health`);
+      const resp = await fetch(`${baseUrl}/api/health`, {
+        signal: AbortSignal.timeout(2000),
+        headers: { connection: "close" }
+      });
       if (resp.ok) { ready = true; break; }
     } catch {}
     await new Promise((r) => setTimeout(r, 150));
@@ -673,7 +696,11 @@ test("server.js end-to-end HTTP endpoints for trash, retry, reconcile, and black
   const api = async (path, method = "GET", body = undefined) => {
     const res = await fetch(`${baseUrl}${path}`, {
       method,
-      headers: body !== undefined ? { "content-type": "application/json" } : {},
+      signal: AbortSignal.timeout(5000),
+      headers: {
+        connection: "close",
+        ...(body !== undefined ? { "content-type": "application/json" } : {})
+      },
       body: body !== undefined ? JSON.stringify(body) : undefined
     });
     return { status: res.status, json: await res.json() };
@@ -741,5 +768,5 @@ test("server.js end-to-end HTTP endpoints for trash, retry, reconcile, and black
   // Verify no stray state assertions
   const finalState = await api("/api/qq/stickers");
   assert.equal(finalState.status, 200);
-  assert.ok(stat(runtimeDir));
+  assert.ok(await stat(runtimeDir));
 });

@@ -8,10 +8,10 @@ internal static class WindowsDependencySetup
     private static readonly SemaphoreSlim LoginCliGate = new(1);
     private const string PythonPackage = "python/3.13.17/python.3.13.17.nupkg";
     private const string PythonSha256 = "DCE409744B088F94C6E37BA41F8100C384C27E029E843237364C602D30D475E5";
-    // Match the interactive release to the CLI bundled with codebuddy-agent-sdk in windows-requirements.txt.
-    private const string LoginCliVersion = "2.154.0";
+    // Pin the interactive login CLI to the verified CodeBuddy CLI 2.189.0 release (SDK remains codebuddy-agent-sdk==0.3.261 in windows-requirements.txt).
+    private const string LoginCliVersion = "2.189.0";
     private const string LoginCliArchive = "/@tencent-ai/codebuddy-code/releases/download/" + LoginCliVersion + "/codebuddy-code_Windows_x86_64.zip";
-    private const string LoginCliSha256 = "FB8EB5B09BEC5766D4123FBC620249EA3A979C4F4E1F5D77F24353FE27F7805F";
+    private const string LoginCliSha256 = "C7E1D6A9C689ED31A98BC9A53E076A779C3FD67770665EC0F6437AA9DCDEECC2";
     private static readonly InstallerSource[] LoginCliSources =
     [
         new("CodeBuddy 官方源", "https://acc-1258344699.cos.accelerate.myqcloud.com" + LoginCliArchive),
