@@ -163,14 +163,16 @@ public sealed partial class MainWindow
         "scheduled-post" => "定时发动态", "post" => "手动发动态", "feed-scan" => "好友动态检查", "like" => "点赞", "comment" => "评论", "error" => "错误", _ => label
     };
 
-    private bool stickerBlacklist;
+    private string stickerView = "library";
     private string editingStickerId = "", lastStickerContext = "";
     private readonly Dictionary<string, string> stickerNoteDrafts = [];
     private TextBox stickerSearch = null!;
     private FlowPanel stickerCards = null!;
-    private TextBlock stickerStats = null!, stickerRecognition = null!, stickerCuration = null!, stickerFeedback = null!;
-    private Button stickerLibrary = null!, stickerBlocked = null!;
-    private FlowPanel stickerCleanup = null!;
+    private TextBlock stickerStats = null!, stickerRecognition = null!, stickerCuration = null!, stickerMirrorSummary = null!, stickerMirrorMeta = null!, stickerFeedback = null!;
+    private Button stickerLibrary = null!, stickerTrash = null!, stickerBlocked = null!;
+    private Button stickerReconcileBtn = null!, stickerRetryFailedBtn = null!;
+    private Border stickerMirrorBar = null!;
+    private FlowPanel stickerTrashTools = null!, stickerCleanup = null!;
     private readonly Dictionary<string, Task<byte[]>> stickerImages = [];
     private readonly Queue<string> stickerImageOrder = new();
 
@@ -185,22 +187,53 @@ public sealed partial class MainWindow
         stickerSearch = Field("", "", "搜索表情备注或 ID");
         stickerSearch.Width = 255;
         stickerSearch.TextChanged += (_, _) => { if (stickerCards is not null) RenderStickers(); };
-        stickerLibrary = Button("表情库", () => { stickerBlacklist = false; editingStickerId = ""; RenderStickers(); return Task.CompletedTask; });
-        stickerBlocked = Button("黑名单", () => { stickerBlacklist = true; editingStickerId = ""; RenderStickers(); return Task.CompletedTask; });
-        header.Children.Add(InlineActions(stickerLibrary, stickerBlocked, stickerSearch));
+        stickerLibrary = Button("表情库", () => SwitchStickerView("library"));
+        stickerTrash = Button("回收站 (7天)", () => SwitchStickerView("trash"));
+        stickerBlocked = Button("黑名单", () => SwitchStickerView("blacklist"));
+        header.Children.Add(InlineActions(stickerLibrary, stickerTrash, stickerBlocked, stickerSearch));
         stickerStats = Muted("");
         stickerRecognition = Body("");
         stickerCuration = Muted("");
-        stickerFeedback = Body("");
-        foreach (var label in new[] { stickerStats, stickerRecognition, stickerCuration, stickerFeedback }) header.Children.Add(label);
+        header.Children.Add(stickerStats);
+        header.Children.Add(stickerRecognition);
+        header.Children.Add(stickerCuration);
+
+        stickerMirrorSummary = Body("");
+        stickerMirrorMeta = Muted("");
+        stickerReconcileBtn = Button("立即全量对账", ReconcileStickerFavoritesAsync);
+        stickerRetryFailedBtn = Button("重试失败项", RetryFailedStickerFavoritesAsync);
+        var mirrorContent = new StackPanel { Spacing = 5 };
+        mirrorContent.Children.Add(stickerMirrorSummary);
+        mirrorContent.Children.Add(stickerMirrorMeta);
+        mirrorContent.Children.Add(InlineActions(stickerReconcileBtn, stickerRetryFailedBtn));
+        stickerMirrorBar = Card(mirrorContent, 10);
+        header.Children.Add(stickerMirrorBar);
+
+        stickerTrashTools = InlineActions(
+            Button("清空回收站", EmptyStickerTrashAsync),
+            Muted("移入回收站的表情保留 7 天，到期自动彻底清理；7 天内可随时还原回表情库并补回 QQ 收藏。"));
+        header.Children.Add(stickerTrashTools);
+
         stickerCleanup = InlineActions(
-            Button("清理黑名单本地文件", () => CleanupStickersAsync(false)),
-            Button("核对并清理 QQ 收藏", () => CleanupStickersAsync(true)));
+            Button("清理过期缓存(30天+)", () => CleanupStickersAsync(cleanFavorites: false, forceAll: false)),
+            Button("清理全部本地文件", () => CleanupStickersAsync(cleanFavorites: false, forceAll: true)),
+            Button("核对并清理 QQ 收藏", () => CleanupStickersAsync(cleanFavorites: true, forceAll: false)));
         header.Children.Add(stickerCleanup);
+
+        stickerFeedback = Body("");
+        header.Children.Add(stickerFeedback);
         At(page, header, 0);
         stickerCards = new FlowPanel { Spacing = 12, Margin = new Thickness(8) };
         At(page, Scroll(stickerCards), 1);
         return page;
+    }
+
+    private Task SwitchStickerView(string view)
+    {
+        stickerView = view;
+        editingStickerId = "";
+        RenderStickers();
+        return Task.CompletedTask;
     }
 
     private void RenderStickers()
@@ -209,17 +242,29 @@ public sealed partial class MainWindow
         var stickers = gatewayState.Get("qq").Get("stickers");
         var items = stickers.Get("items").Items().ToArray();
         var candidates = stickers.Get("candidates").Items().ToArray();
+        var trashItems = stickers.Get("trash").Items().ToArray();
+        if (trashItems.Length == 0) trashItems = stickers.Get("trashItems").Items().ToArray();
         var blocked = stickers.Get("excludedItems").Items().ToArray();
+        var mirror = stickers.Get("favoriteSync");
+        if (mirror is null) mirror = stickers.Get("mirror");
+
         var query = stickerSearch.Text.Trim();
-        var contextKey = $"{stickerBlacklist}/{query}/{editingStickerId}";
+        var contextKey = $"{stickerView}/{query}/{editingStickerId}";
         var key = $"{contextKey}/{stickers}";
         if (key == lastStickers) return;
         lastStickers = key;
+
+        int trashCount = Math.Max(stickers.Count("trashCount"), trashItems.Length);
+        int blockedCount = Math.Max(stickers.Count("excludedCount"), blocked.Length);
         stickerLibrary.Content = $"表情库 {items.Length + candidates.Length}";
-        stickerBlocked.Content = $"黑名单 {blocked.Length}";
-        stickerLibrary.Background = stickerBlacklist ? null : WindowPalette.Selected.Brush;
-        stickerBlocked.Background = stickerBlacklist ? WindowPalette.Selected.Brush : null;
-        stickerCleanup.Visibility = stickerBlacklist ? Visibility.Visible : Visibility.Collapsed;
+        stickerTrash.Content = $"回收站 (7天) {trashCount}";
+        stickerBlocked.Content = $"黑名单 {blockedCount}";
+        stickerLibrary.Background = stickerView == "library" ? WindowPalette.Selected.Brush : null;
+        stickerTrash.Background = stickerView == "trash" ? WindowPalette.Selected.Brush : null;
+        stickerBlocked.Background = stickerView == "blacklist" ? WindowPalette.Selected.Brush : null;
+        stickerTrashTools.Visibility = stickerView == "trash" ? Visibility.Visible : Visibility.Collapsed;
+        stickerCleanup.Visibility = stickerView == "blacklist" ? Visibility.Visible : Visibility.Collapsed;
+
         stickerStats.Text = $"已入库 {items.Length}  ·  识别中 {stickers.Count("awaitingAi")}  ·  待入库 {stickers.Count("awaitingCommit")}  ·  模型 {stickers.Get("labeling").Text("model", "—")}";
         stickerRecognition.Text = stickers.Count("awaitingAi") > 0 ? $"正在识别 {stickers.Count("awaitingAi")} 个新表情。"
             : stickers.Count("awaitingCommit") > 0 ? "识别已完成，等待当前回复结束后入库。" : "识别队列空闲";
@@ -233,16 +278,120 @@ public sealed partial class MainWindow
             "failed" => "筛选失败 · " + curation.Text("error"),
             _ => "每天北京时间 05:00 检查。超过 100 个时启动筛选。"
         };
+
+        RenderStickerMirrorBar(stickers, mirror, items);
+
         if (editingStickerId.Length > 0 && contextKey == lastStickerContext && stickerCards.Children.Count > 0) return;
         lastStickerContext = contextKey;
         stickerCards.Children.Clear();
-        var visible = stickerBlacklist ? blocked.Select(x => (Item: x, Candidate: false))
-            : candidates.Select(x => (Item: x, Candidate: true)).Concat(items.Select(x => (Item: x, Candidate: false)));
-        foreach (var (item, pending) in visible.Where(x =>
-            (x.Item.Text("usage") + " " + x.Item.Text("id")).Contains(query, StringComparison.OrdinalIgnoreCase)))
-            stickerCards.Children.Add(StickerCard(item, pending, stickerBlacklist));
+
+        if (stickerView == "trash")
+        {
+            var visibleTrash = trashItems.Where(x =>
+                (x.Text("usage") + " " + x.Text("id")).Contains(query, StringComparison.OrdinalIgnoreCase)).ToArray();
+            foreach (var item in visibleTrash)
+                stickerCards.Children.Add(TrashStickerCard(item));
+            if (visibleTrash.Length == 0)
+                stickerCards.Children.Add(Card(Muted(query.Length > 0 ? "没有匹配的回收站表情。" : "回收站为空（删除的表情会保留 7 天，可在此还原）。")));
+            return;
+        }
+
+        if (stickerView == "blacklist")
+        {
+            var visibleBlocked = blocked.Where(x =>
+                (x.Text("usage") + " " + x.Text("id")).Contains(query, StringComparison.OrdinalIgnoreCase)).ToArray();
+            foreach (var item in visibleBlocked)
+                stickerCards.Children.Add(StickerCard(item, candidate: false, blacklisted: true));
+            if (visibleBlocked.Length == 0)
+                stickerCards.Children.Add(Card(Muted(query.Length > 0 ? "没有匹配的黑名单表情。" : "黑名单为空。")));
+            return;
+        }
+
+        var visibleLibrary = candidates.Select(x => (Item: x, Candidate: true))
+            .Concat(items.Select(x => (Item: x, Candidate: false)))
+            .Where(x => (x.Item.Text("usage") + " " + x.Item.Text("id")).Contains(query, StringComparison.OrdinalIgnoreCase));
+        foreach (var (item, pending) in visibleLibrary)
+            stickerCards.Children.Add(StickerCard(item, pending, blacklisted: false));
         if (stickerCards.Children.Count == 0)
-            stickerCards.Children.Add(Card(Muted(query.Length > 0 ? "没有匹配的表情。" : stickerBlacklist ? "黑名单为空。" : "还没有收录表情。")));
+            stickerCards.Children.Add(Card(Muted(query.Length > 0 ? "没有匹配的表情。" : "还没有收录表情。")));
+    }
+
+    private void RenderStickerMirrorBar(JsonNode? stickers, JsonNode? mirror, JsonNode[] items)
+    {
+        int synced = mirror is not null ? Math.Max(mirror.Count("synced"), mirror.Count("added"))
+            : items.Count(x => x.Text("favoriteStatus") is "added" or "synced");
+        int pending = mirror is not null ? mirror.Count("pending") + mirror.Count("syncing")
+            : items.Count(x => x.Text("favoriteStatus") is "pending" or "syncing");
+        int retryWait = mirror is not null ? mirror.Count("retryWait")
+            : items.Count(x => x.Text("favoriteStatus") == "retry_wait");
+        int failed = mirror is not null ? mirror.Count("failed")
+            : items.Count(x => x.Text("favoriteStatus") == "failed");
+        int skipped = mirror is not null ? mirror.Count("skippedUnsupported")
+            : items.Count(x => x.Text("favoriteStatus") == "skipped_unsupported");
+        int marketNative = mirror is not null ? mirror.Count("marketNative")
+            : items.Count(x => x.Text("favoriteStatus") == "market_native");
+
+        bool reconciling = mirror.On("reconciling");
+        bool oneBotOnline = mirror?.Get("oneBotOnline") is not null ? mirror.On("oneBotOnline") : true;
+        bool circuitBroken = mirror.On("circuitBroken");
+        string onlineText = oneBotOnline ? "OneBot 在线" : "OneBot 离线（等待重连）";
+        string syncPhase = reconciling ? " · 正在全量对账…" : "";
+        string marketPart = marketNative > 0 ? $"  ·  原生市场 {marketNative}" : "";
+        stickerMirrorSummary.Text = $"QQ 收藏镜像：{onlineText}{syncPhase}  ·  已同步 {synced}  ·  待同步 {pending}  ·  等待重试 {retryWait}  ·  失败 {failed}  ·  已跳过 {skipped}{marketPart}";
+
+        var metaParts = new List<string>();
+        string lastAt = mirror.Text("lastReconcileAt");
+        if (lastAt.Length > 0)
+        {
+            var s = mirror.Get("lastReconcileSummary");
+            string summaryText = s is not null
+                ? $"（认领 {s.Count("claimed")} · 误删补回 {s.Count("healed")} · 清理未登记 {s.Count("prunedUnregistered")} · 清理黑名单 {s.Count("prunedExcluded")}）"
+                : "";
+            metaParts.Add($"上次对账 {FormatTime(lastAt)}{summaryText}");
+        }
+        else
+        {
+            metaParts.Add("尚未执行对账（每 30 分钟及重连后自动对账）");
+        }
+        string nextRetry = mirror.Text("nextScheduledRetryAt");
+        if (nextRetry.Length > 0) metaParts.Add($"下次自动重试 {FormatTime(nextRetry)}");
+        if (circuitBroken)
+        {
+            string reason = FirstText(mirror.Text("circuitBreakerReason"), mirror.Text("lastError"), "触发防误清空保护熔断");
+            metaParts.Add($"⚠ 熔断保护：{reason}");
+            stickerMirrorBar.Background = ConversationPalette.RedBannerBg.Brush;
+            stickerMirrorBar.BorderBrush = ConversationPalette.RedBorder.Brush;
+        }
+        else
+        {
+            string lastErr = mirror.Text("lastError");
+            if (lastErr.Length > 0) metaParts.Add($"最近同步提示：{lastErr}");
+            stickerMirrorBar.Background = WindowPalette.Surface.Brush;
+            stickerMirrorBar.BorderBrush = WindowPalette.SurfaceStroke.Brush;
+        }
+        stickerMirrorMeta.Text = string.Join("  ·  ", metaParts);
+        stickerReconcileBtn.IsEnabled = !reconciling;
+        stickerRetryFailedBtn.IsEnabled = failed + retryWait + skipped > 0;
+        stickerRetryFailedBtn.Content = failed + retryWait > 0
+            ? $"重试失败项 ({failed + retryWait})"
+            : skipped > 0 ? $"重试跳过项 ({skipped})" : "重试失败项";
+    }
+
+    private static (string Label, SolidColorBrush Fg, SolidColorBrush Bg) FavoriteBadgeInfo(JsonNode item)
+    {
+        string status = item.Text("favoriteStatus", "pending");
+        int retryCount = item.Count("favoriteRetryCount");
+        return status switch
+        {
+            "added" or "synced" => ("QQ已同步", ConversationPalette.GreenText.Brush, ConversationPalette.GreenPillBg.Brush),
+            "pending" => ("待上传", ConversationPalette.BlueText.Brush, ConversationPalette.BluePillBg.Brush),
+            "syncing" => ("同步中", ConversationPalette.BlueText.Brush, ConversationPalette.BluePillBg.Brush),
+            "retry_wait" => (retryCount > 0 ? $"等待重试({retryCount})" : "等待重试", ConversationPalette.OrangeText.Brush, ConversationPalette.OrangePillBg.Brush),
+            "failed" => ("同步失败", ConversationPalette.RedText.Brush, ConversationPalette.RedPillBg.Brush),
+            "skipped_unsupported" => ("已跳过", WindowPalette.Muted.Brush, ConversationPalette.NeutralPillBg.Brush),
+            "market_native" => ("原生市场", ConversationPalette.PurpleText.Brush, ConversationPalette.PurplePillBg.Brush),
+            _ => ("待同步", ConversationPalette.BlueText.Brush, ConversationPalette.BluePillBg.Brush)
+        };
     }
 
     private Border StickerCard(JsonNode item, bool candidate, bool blacklisted)
@@ -253,46 +402,122 @@ public sealed partial class MainWindow
         stack.Children.Add(preview);
         var key = id + "/" + item.Text("lastSeenAt", item.Text("createdAt"));
         if (!blacklisted || item.On("hasPreview")) _ = LoadStickerPreviewAsync(preview, id, key);
+
         var label = blacklisted ? "黑名单" : candidate ? item.Text("status") switch
         {
-            "labeling" => "识别中", "ready" => "待入库", "failed" => "识别失败", _ => "等待识别"
+            "labeling" => "识别中", "ready_to_commit" or "ready" => "待入库", "label_failed" or "failed" => "识别失败", _ => "等待识别"
         } : "已入库";
-        stack.Children.Add(Muted(label + $" · 收到 {item.Count("receiveCount")} 次" + (candidate || blacklisted ? "" : $" · 发送 {item.Count("sendCount")} 次")));
+
+        if (!candidate && !blacklisted)
+        {
+            var (favLabel, favFg, favBg) = FavoriteBadgeInfo(item);
+            var badges = InlineActions(
+                StatusPill(label, ConversationPalette.GreenText.Brush, ConversationPalette.GreenPillBg.Brush),
+                StatusPill(favLabel, favFg, favBg));
+            if (item.On("favoriteDescDirty"))
+                badges.Children.Add(StatusPill("备注待同步", ConversationPalette.OrangeText.Brush, ConversationPalette.OrangePillBg.Brush));
+            stack.Children.Add(badges);
+        }
+
+        string sizeText = long.TryParse(item.Text("size"), out var bytes) && bytes > 0 ? $" · {Bytes(bytes)}" : "";
+        stack.Children.Add(Muted(label + $" · 收到 {item.Count("receiveCount")} 次" + (candidate || blacklisted ? "" : $" · 发送 {item.Count("sendCount")} 次") + sizeText));
         stack.Children.Add(Body(FirstText(item.Text("usage"), item.Text("labelError"), candidate ? "等待识别…" : "暂无备注")));
+
         if (blacklisted)
         {
             var cleanup = item.Text("favoriteCleanupStatus") switch
             {
-                "absent" => "QQ 收藏已核对", "pending" => "QQ 收藏待清理", "unknown" => "QQ 收藏删除未确认",
-                "protected" => "QQ 收藏冲突保护", _ => "QQ 收藏尚未核对"
+                "deleted" => "QQ 收藏已清理", "absent" => "QQ 收藏已核对", "pending" => "QQ 收藏待清理",
+                "unknown" => "QQ 收藏删除未确认", "protected" => "QQ 收藏冲突保护", _ => "QQ 收藏尚未核对"
             };
-            stack.Children.Add(Muted(cleanup));
+            string autoCleanAt = item.Text("autoCleanPreviewAt");
+            string cleanHint = item.On("hasPreview") && autoCleanAt.Length > 0 ? $" · 缓存保留至 {FormatTime(autoCleanAt)}" : "";
+            stack.Children.Add(Muted(cleanup + cleanHint));
             stack.Children.Add(InlineActions(
                 Button(item.On("canRestore") ? "恢复到表情库" : "解除黑名单", () => StickerActionAsync(item,
-                    "restore", "解除黑名单？", "可用的本地副本会恢复到表情库。")),
+                    "restore", "解除黑名单？", "可用的本地副本会恢复到表情库并重新同步 QQ 收藏。")),
                 Button("彻底删除并忘记", () => StickerActionAsync(item, "forget", "彻底删除并忘记？", "将清理网关记录、去重指纹和表情库副本。"))));
-        }
-        else if (!candidate && editingStickerId == id)
-        {
-            var note = Field("使用场景备注", stickerNoteDrafts.GetValueOrDefault(id, item.Text("usage")));
-            note.MaxLength = 80;
-            note.TextWrapping = TextWrapping.Wrap;
-            note.TextChanged += (_, _) => stickerNoteDrafts[id] = note.Text;
-            stack.Children.Add(note);
-            stack.Children.Add(InlineActions(ActionButton("保存备注", stickerFeedback, async () =>
-            {
-                var ok = await RunWorkspaceActionAsync(StickerRoute(id, "update"), new { usage = note.Text.Trim() }, stickerFeedback);
-                if (ok) { stickerNoteDrafts.Remove(id); editingStickerId = ""; RenderStickers(); }
-                return ok ? "备注已保存。" : stickerFeedback.Text;
-            }), Button("取消", () => { stickerNoteDrafts.Remove(id); editingStickerId = ""; RenderStickers(); return Task.CompletedTask; })));
         }
         else if (!candidate)
         {
-            stack.Children.Add(InlineActions(
-                Button("修改备注", () => { editingStickerId = id; stickerNoteDrafts[id] = item.Text("usage"); RenderStickers(); return Task.CompletedTask; }),
-                Button("移入黑名单", () => StickerActionAsync(item, "blacklist", "移入黑名单？", "以后收到时不再自动收录，可在黑名单中恢复。")),
-                Button("彻底删除并忘记", () => StickerActionAsync(item, "forget", "彻底删除并忘记？", "将清理网关记录、去重指纹和表情库副本。"))));
+            string favStatus = item.Text("favoriteStatus");
+            string favError = item.Text("favoriteError");
+            if (favError.Length > 0)
+            {
+                var errText = Muted($"同步提示：{favError}");
+                if (favStatus == "failed") errText.Foreground = ConversationPalette.RedText.Brush;
+                else if (favStatus == "retry_wait") errText.Foreground = ConversationPalette.OrangeText.Brush;
+                stack.Children.Add(errText);
+            }
+            string nextRetry = item.Text("favoriteNextRetryAt");
+            if (favStatus == "retry_wait" && nextRetry.Length > 0)
+                stack.Children.Add(Muted($"下次重试：{FormatTime(nextRetry)}"));
+            int healCount = item.Count("favoriteAutoHealCount");
+            if (healCount > 0)
+                stack.Children.Add(Muted($"已自动补回 QQ 收藏 {healCount} 次"));
+
+            if (editingStickerId == id)
+            {
+                var note = Field("使用场景备注", stickerNoteDrafts.GetValueOrDefault(id, item.Text("usage")));
+                note.MaxLength = 80;
+                note.TextWrapping = TextWrapping.Wrap;
+                note.TextChanged += (_, _) => stickerNoteDrafts[id] = note.Text;
+                stack.Children.Add(note);
+                stack.Children.Add(InlineActions(ActionButton("保存备注", stickerFeedback, async () =>
+                {
+                    var ok = await RunWorkspaceActionAsync(StickerRoute(id, "update"), new { usage = note.Text.Trim() }, stickerFeedback);
+                    if (ok) { stickerNoteDrafts.Remove(id); editingStickerId = ""; RenderStickers(); }
+                    return ok ? "备注已保存。" : stickerFeedback.Text;
+                }), Button("取消", () => { stickerNoteDrafts.Remove(id); editingStickerId = ""; RenderStickers(); return Task.CompletedTask; })));
+            }
+            else
+            {
+                var actions = InlineActions(
+                    Button("修改备注", () => { editingStickerId = id; stickerNoteDrafts[id] = item.Text("usage"); RenderStickers(); return Task.CompletedTask; }),
+                    Button("移入回收站", () => StickerActionAsync(item, "delete", "移入 7 天回收站？", "将从表情库移出并在对账时清理 QQ 收藏；7 天内可在回收站一键还原。")),
+                    Button("移入黑名单", () => StickerActionAsync(item, "blacklist", "移入黑名单？", "以后收到时不再自动收录，并清理 QQ 收藏；可在黑名单中恢复。")));
+                if (favStatus is "failed" or "retry_wait" or "skipped_unsupported" || item.On("favoriteDescDirty"))
+                {
+                    actions.Children.Insert(0, Button("重试同步", () => RetrySingleStickerFavoriteAsync(id)));
+                }
+                stack.Children.Add(actions);
+            }
         }
+        return Card(stack);
+    }
+
+    private Border TrashStickerCard(JsonNode item)
+    {
+        var stack = new StackPanel { Spacing = 6, Width = 232 };
+        string id = item.Text("id");
+        var preview = new Image { Height = 130, Stretch = Stretch.Uniform };
+        stack.Children.Add(preview);
+        var key = id + "/trash/" + item.Text("trashedAt");
+        if (item.On("hasPreview", true)) _ = LoadStickerPreviewAsync(preview, id, key);
+
+        int remainingDays = item.Count("remainingDays");
+        string remainLabel = remainingDays > 0 ? $"剩余 {remainingDays} 天" : "即将到期清理";
+        stack.Children.Add(InlineActions(
+            StatusPill("回收站", ConversationPalette.OrangeText.Brush, ConversationPalette.OrangePillBg.Brush),
+            StatusPill(remainLabel, WindowPalette.Muted.Brush, ConversationPalette.NeutralPillBg.Brush)));
+        stack.Children.Add(Body(FirstText(item.Text("usage"), item.Text("id"), "暂无备注")));
+
+        string purgeAt = item.Text("purgeAt");
+        var detailParts = new List<string>();
+        if (purgeAt.Length > 0) detailParts.Add($"到期 {FormatTime(purgeAt)}");
+        string cleanup = item.Text("favoriteCleanupStatus") switch
+        {
+            "deleted" => "QQ 收藏已清理", "absent" => "QQ 收藏已核对", "pending" => "QQ 收藏待清理",
+            "protected" => "QQ 收藏冲突保护", _ => ""
+        };
+        if (cleanup.Length > 0) detailParts.Add(cleanup);
+        if (long.TryParse(item.Text("size"), out var bytes) && bytes > 0) detailParts.Add(Bytes(bytes));
+        if (detailParts.Count > 0) stack.Children.Add(Muted(string.Join(" · ", detailParts)));
+
+        stack.Children.Add(InlineActions(
+            Button("还原", () => RestoreTrashedStickerAsync(item)),
+            Button("彻底删除", () => PurgeTrashedStickerAsync(item)),
+            Button("移入黑名单", () => StickerActionAsync(item, "blacklist", "移入黑名单？", "将从回收站转入黑名单，以后收到不再自动收录。"))));
         return Card(stack);
     }
 
@@ -338,15 +563,72 @@ public sealed partial class MainWindow
     private async Task StickerActionAsync(JsonNode item, string action, string title, string detail)
     {
         if (!await ConfirmAsync(title, FirstText(item.Text("usage"), item.Text("id")) + "\n\n" + detail)) return;
-        await RunWorkspaceActionAsync(StickerRoute(item.Text("id"), action), new { }, stickerFeedback,
-            action == "forget" ? "已删除表情并忘记指纹。" : action == "restore" ? "已解除黑名单。" : "已移入黑名单。");
+        var doneText = action switch
+        {
+            "forget" => "已彻底删除并忘记指纹。",
+            "restore" => "已解除黑名单。",
+            "delete" => "已移入 7 天回收站。",
+            _ => "已移入黑名单。"
+        };
+        await RunWorkspaceActionAsync(StickerRoute(item.Text("id"), action), new { }, stickerFeedback, doneText);
     }
 
-    private async Task CleanupStickersAsync(bool favorites)
+    private async Task ReconcileStickerFavoritesAsync()
     {
-        if (!await ConfirmAsync(favorites ? "清理黑名单中的 QQ 收藏？" : "清理黑名单本地文件？",
-            "保留黑名单和备注。此操作会清理已阻止表情的副本。", "开始清理")) return;
-        await RunWorkspaceActionAsync("/api/qq/stickers/blacklist/" + (favorites ? "clean-qq-favorites" : "clean-files"),
-            new { }, stickerFeedback, "清理完成。");
+        await RunWorkspaceActionAsync("/api/qq/stickers/favorite/reconcile", new { }, stickerFeedback, "全量镜像对账已触发。");
+    }
+
+    private async Task RetryFailedStickerFavoritesAsync()
+    {
+        var stickers = gatewayState.Get("qq").Get("stickers");
+        var mirror = stickers.Get("favoriteSync") ?? stickers.Get("mirror");
+        int failedAndRetry = mirror is not null ? mirror.Count("failed") + mirror.Count("retryWait")
+            : stickers.Get("items").Items().Count(x => x.Text("favoriteStatus") is "failed" or "retry_wait");
+        bool includeSkipped = false;
+        if (failedAndRetry == 0)
+        {
+            if (!await ConfirmAsync("重试已跳过的表情？", "当前没有失败/等待重试项；是否重新尝试上传此前因超限或格式被跳过的表情？", "开始重试")) return;
+            includeSkipped = true;
+        }
+        await RunWorkspaceActionAsync("/api/qq/stickers/favorite/retry-failed", new { includeSkipped }, stickerFeedback, "已加入收藏重传队列。");
+    }
+
+    private async Task RetrySingleStickerFavoriteAsync(string id)
+    {
+        await RunWorkspaceActionAsync(StickerRoute(id, "retry-favorite"), new { }, stickerFeedback, "已触发单张表情重试同步。");
+    }
+
+    private async Task RestoreTrashedStickerAsync(JsonNode item)
+    {
+        string id = item.Text("id");
+        await RunWorkspaceActionAsync("/api/qq/stickers/trash/" + Uri.EscapeDataString(id) + "/restore", new { }, stickerFeedback, "已还原回表情库并重新同步 QQ 收藏。");
+    }
+
+    private async Task PurgeTrashedStickerAsync(JsonNode item)
+    {
+        if (!await ConfirmAsync("彻底删除该表情？", FirstText(item.Text("usage"), item.Text("id")) + "\n\n将立即删除本地副本与指纹记录，不可还原。", "彻底删除")) return;
+        string id = item.Text("id");
+        await RunWorkspaceActionAsync("/api/qq/stickers/trash/" + Uri.EscapeDataString(id) + "/purge", new { }, stickerFeedback, "已从回收站彻底删除。");
+    }
+
+    private async Task EmptyStickerTrashAsync()
+    {
+        if (!await ConfirmAsync("清空回收站？", "将立即彻底销毁回收站内全部表情的本地副本与记录，不可还原。", "清空回收站")) return;
+        await RunWorkspaceActionAsync("/api/qq/stickers/trash/empty", new { }, stickerFeedback, "已清空回收站。");
+    }
+
+    private async Task CleanupStickersAsync(bool cleanFavorites, bool forceAll)
+    {
+        string title = cleanFavorites ? "核对并清理黑名单中的 QQ 收藏？"
+            : forceAll ? "清理全部黑名单本地文件？" : "清理超过 30 天的黑名单缓存文件？";
+        string detail = cleanFavorites
+            ? "触发镜像对账，清理 QQ 收藏夹中不在表情库的残留项。"
+            : forceAll ? "保留黑名单和备注，立即删除全部黑名单本地预览副本。"
+            : "保留黑名单和备注，仅清理已确认不在 QQ 收藏且超过 30 天的本地预览副本。";
+        if (!await ConfirmAsync(title, detail, "开始清理")) return;
+        if (cleanFavorites)
+            await RunWorkspaceActionAsync("/api/qq/stickers/blacklist/clean-qq-favorites", new { }, stickerFeedback, "QQ 收藏核对与清理完成。");
+        else
+            await RunWorkspaceActionAsync("/api/qq/stickers/blacklist/clean-files", new { forceAll }, stickerFeedback, "本地缓存清理完成。");
     }
 }

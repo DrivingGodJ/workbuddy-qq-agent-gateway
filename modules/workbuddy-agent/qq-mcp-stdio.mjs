@@ -303,12 +303,13 @@ const allTools = [
   },
   {
     name: "engage_qzone_feed",
-    description: "对本轮 read_qzone_feeds 真实读到的动态点赞或评论，同类操作去重。",
+    description: "对本轮 read_qzone_feeds 真实读到的动态点赞或评论，同类操作去重；回复指定评论时传 reply_to_comment_id。",
     inputSchema: { type: "object", properties: {
       type: { type: "string", enum: ["like", "comment"] },
       uin: { type: "string", pattern: "^[0-9]{5,14}$" },
       tid: { type: "string", minLength: 1 },
-      content: { type: "string", minLength: 1, maxLength: 200, description: "type=comment 时必填" }
+      content: { type: "string", minLength: 1, maxLength: 200, description: "type=comment 时必填" },
+      reply_to_comment_id: { type: "string", minLength: 1, description: "可选：回复某条真实非机器人评论时传入评论 id 或 commentTid" }
     }, required: ["type", "uin", "tid"], additionalProperties: false }
   }
 ];

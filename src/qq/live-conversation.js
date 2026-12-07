@@ -616,8 +616,25 @@ export function createLiveConversationTools({
           }
           for (const feed of page.feeds) qzoneFeeds.set(feed.id, feed);
           if (scheduledTask) context.qzoneReadCalled = true;
+          const botQqId = String(qzone?.botQqId || AGENT_QQ_ID || "").trim();
           const feeds = page.feeds.map((feed) => {
             const imageCount = Number(feed.imageCount ?? (Array.isArray(feed.imageUrls) ? feed.imageUrls.length : 0)) || 0;
+            const comments = Array.isArray(feed.comments)
+              ? feed.comments.slice(0, 15).map((comment) => ({
+                  id: comment.id,
+                  uin: comment.uin,
+                  nickname: comment.nickname,
+                  content: comment.content,
+                  ...(comment.timeText ? { timeText: comment.timeText } : {}),
+                  isBot: Boolean(comment.isBot),
+                  ...(comment.isReply ? { isReply: true } : {}),
+                  ...(comment.replyToNickname ? { replyToNickname: comment.replyToNickname } : {}),
+                  ...(comment.repliesToBot ? { repliesToBot: true } : {})
+                }))
+              : [];
+            const newRepliesToBot = Array.isArray(feed.newRepliesToBot) && feed.newRepliesToBot.length
+              ? feed.newRepliesToBot
+              : null;
             return {
               uin: feed.uin,
               tid: feed.tid,
@@ -625,15 +642,23 @@ export function createLiveConversationTools({
               time: new Date(feed.timeMs).toISOString(),
               text: feed.text,
               imageCount,
-              hasImages: imageCount > 0
+              hasImages: imageCount > 0,
+              isBotPost: Boolean(feed.isBotPost || (botQqId && String(feed.uin) === botQqId)),
+              likeCount: Number(feed.likeCount) || 0,
+              botLiked: Boolean(feed.botLiked),
+              ...(feed.reviewReason ? { reviewReason: feed.reviewReason } : {}),
+              comments,
+              ...(newRepliesToBot ? { newRepliesToBot } : {})
             };
           });
           const hasAnyImages = feeds.some((item) => item.hasImages);
+          const hasNewReplies = feeds.some((item) => Array.isArray(item.newRepliesToBot) && item.newRepliesToBot.length > 0);
           return answer(JSON.stringify({ pageNum: page.pageNum, hasMore: page.hasMore,
             note: [
               scheduledTask ? "仅可操作本轮真实读到的动态；聊天 pending 不会因本次读取而清理。"
                 : "仅当前轮可点赞或评论这些真实动态；普通翻阅不推进定时巡检断点。第 2 页以后可能不可靠。",
-              hasAnyImages ? "对 imageCount > 0 的动态可调用 read_qzone_feed_images(uin, tid) 按需查看配图。" : ""
+              hasAnyImages ? "对 imageCount > 0 的动态可调用 read_qzone_feed_images(uin, tid) 按需查看配图。" : "",
+              hasNewReplies ? "含 newRepliesToBot 的动态包含对你评论的回复或对你动态的新评论，按需回复时调用 engage_qzone_feed 可传 reply_to_comment_id。" : ""
             ].filter(Boolean).join(" "),
             feeds }));
         }
@@ -684,11 +709,29 @@ export function createLiveConversationTools({
         const feed = qzoneFeeds.get(`${String(args.uin || "")}:${String(args.tid || "")}`);
         if (!feed) return answer("只能操作本轮 read_qzone_feeds 真正读到的动态，不能猜测 uin 或 tid。", true);
         const result = scheduledTask
-          ? await qzoneActions.engageFeed({ feed, type: args.type, content: args.content })
-          : await qzone.engageManualFeed({ targetType, targetId, messages: currentQzoneMessages(),
-            trigger, feed, type: args.type, content: args.content });
+          ? await qzoneActions.engageFeed({
+              feed,
+              type: args.type,
+              content: args.content,
+              replyToCommentId: args.reply_to_comment_id
+            })
+          : await qzone.engageManualFeed({
+              targetType,
+              targetId,
+              messages: currentQzoneMessages(),
+              trigger,
+              feed,
+              type: args.type,
+              content: args.content,
+              replyToCommentId: args.reply_to_comment_id
+            });
         if (result.status === "unavailable") return answer("这条动态已删除或无法访问，网关已记下，不会再对它重复点赞或评论。");
-        if (result.status === "rejected") return answer("QQ 空间拒绝了这条评论（-10004 参数错误），网关已记录失败。可以继续处理其他动态，请勿重试这条评论。", true);
+        if (result.status === "rejected") {
+          if (result.reason === "reply_limit_reached") {
+            return answer("该条动态本账号评论/回复已达上限（最多 3 次），本轮不再继续回复。", true);
+          }
+          return answer("QQ 空间拒绝了这条评论（-10004 参数错误），网关已记录失败。可以继续处理其他动态，请勿重试这条评论。", true);
+        }
         if (result.status !== "done") return answer(`这条动态的同类操作此前已尝试（${result.priorStatus}），本轮不重复发送；请在 QQ 空间核对。`);
         const summary = `[QQ 空间${result.action === "like" ? "已点赞" : "已评论"}：${result.uin}/${result.tid}]`;
         if (!scheduledTask) await store.recordLiveActionSent(targetId, { kind: "qzone_engagement", summary,

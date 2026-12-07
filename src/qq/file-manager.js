@@ -1,6 +1,6 @@
 import { execFile as execFileCallback } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, realpath, rm, stat } from "node:fs/promises";
+import { mkdtemp, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, extname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
@@ -236,14 +236,37 @@ export class QqFileManager {
     });
   }
 
-  async addCustomFace(sticker) {
-    return this.withStagedImage(sticker, (containerPath) => this.oneBot.addCustomFace(containerPath));
+  async addCustomFace(fileOrSticker) {
+    if (Buffer.isBuffer(fileOrSticker?.buffer)) {
+      const tempDir = await mkdtemp(join(tmpdir(), "workbuddy-qq-face-"));
+      try {
+        const ext = extname(String(fileOrSticker?.name || fileOrSticker?.ext || ".png")).toLowerCase() || ".png";
+        const normalizedExt = IMAGE_MIME_TYPES[ext] ? ext : ".png";
+        const tempPath = join(tempDir, `payload${normalizedExt}`);
+        await writeFile(tempPath, fileOrSticker.buffer, { mode: 0o600 });
+        return await this.stageFileForOneBot({ sourcePath: tempPath, name: fileOrSticker.name || `payload${normalizedExt}` }, (containerPath) => (
+          this.oneBot.addCustomFace(containerPath)
+        ));
+      } finally {
+        await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+    const target = typeof fileOrSticker === "string"
+      ? { sourcePath: fileOrSticker }
+      : fileOrSticker?.filePath && !fileOrSticker?.sourcePath && !fileOrSticker?.localPath
+        ? { ...fileOrSticker, sourcePath: fileOrSticker.filePath }
+        : fileOrSticker;
+    return this.stageFileForOneBot(target, (containerPath) => this.oneBot.addCustomFace(containerPath));
+  }
+
+  async stageFileForOneBot(image, callback) {
+    return this.withStagedImage(image, callback);
   }
 
   async withStagedImage(image, callback) {
     await this.init();
     const jobDir = posix.join(this.stagingRoot, randomUUID());
-    const sourcePath = String(image?.sourcePath || image?.localPath || "").trim();
+    const sourcePath = String(image?.sourcePath || image?.localPath || image?.filePath || "").trim();
     if (!sourcePath) throw new Error("QQ staged image source path is missing");
     const extension = extname(String(image?.name || sourcePath)).toLowerCase();
     const containerPath = posix.join(jobDir, `payload${IMAGE_MIME_TYPES[extension] ? extension : ".png"}`);

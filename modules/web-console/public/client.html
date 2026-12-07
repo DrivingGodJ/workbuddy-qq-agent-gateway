@@ -482,7 +482,7 @@
           <div>
             <p class="eyebrow">NATIVE QQ STICKERS</p>
             <h2 id="stickerGalleryTitle">表情展示台</h2>
-            <p class="gallery-subtitle">查看表情、识别进度和黑名单；可恢复收录或彻底忘记</p>
+            <p class="gallery-subtitle">查看表情库、QQ 收藏镜像状态、7 天回收站与黑名单；支持全量对账与误删恢复</p>
           </div>
         </header>
         <div class="gallery-scroll">
@@ -492,16 +492,34 @@
             <article><span>等待入库</span><strong id="stickerCommitCount">0</strong></article>
             <article><span>识图模型</span><strong id="stickerGalleryModel">—</strong></article>
           </section>
+          <section id="stickerMirrorBar" class="mirror-status-bar" aria-label="QQ 收藏镜像状态">
+            <div class="mirror-status-main">
+              <div id="stickerMirrorSummary" class="mirror-status-summary">QQ 收藏镜像：加载中…</div>
+              <div id="stickerMirrorPills" class="mirror-status-pills"></div>
+              <p id="stickerMirrorMeta" class="mirror-status-meta"></p>
+            </div>
+            <div class="mirror-status-actions">
+              <button id="reconcileStickerFavoritesButton" class="button ghost" type="button">立即全量对账</button>
+              <button id="retryFailedStickersButton" class="button ghost" type="button">重试失败项</button>
+            </div>
+          </section>
           <div id="stickerRecognitionStatus" class="recognition-status idle" role="status" aria-live="polite"></div>
           <div id="stickerCurationStatus" class="recognition-status idle" role="status" aria-live="polite">每天 05:00 检查表情库；超过 100 个时筛选保留 80 个。</div>
           <p id="stickerGalleryActionStatus" class="gallery-action-status" role="status" aria-live="polite"></p>
           <div class="gallery-library-switch" role="group" aria-label="选择表情分区">
             <button id="stickerLibraryButton" class="button ghost selected" type="button" aria-pressed="true">表情库 <span id="stickerLibraryCount" class="button-count">0</span></button>
+            <button id="stickerTrashButton" class="button ghost" type="button" aria-pressed="false">回收站 (7天) <span id="stickerTrashCount" class="button-count">0</span></button>
             <button id="stickerBlacklistButton" class="button ghost" type="button" aria-pressed="false">黑名单 <span id="stickerBlacklistCount" class="button-count">0</span></button>
           </div>
           <p id="stickerLibraryHelp" class="gallery-subtitle gallery-library-help"></p>
+          <div id="stickerTrashTools" class="gallery-blacklist-tools" hidden>
+            <button id="emptyStickerTrashButton" class="button danger" type="button">清空回收站</button>
+            <span class="field-note">移入回收站的表情保留 7 天，到期自动彻底清理；7 天内可还原回表情库并自动补回 QQ 收藏。</span>
+          </div>
           <div id="stickerBlacklistTools" class="gallery-blacklist-tools" hidden>
-            <button id="cleanStickerBlacklistFilesButton" class="button danger" type="button" aria-describedby="stickerBlacklistCleanupHelp">清理黑名单本地文件</button>
+            <button id="cleanStickerBlacklistExpiredButton" class="button ghost" type="button">清理过期缓存(30天+)</button>
+            <button id="cleanStickerBlacklistFilesButton" class="button danger" type="button" aria-describedby="stickerBlacklistCleanupHelp">清理全部本地文件</button>
+            <button id="cleanStickerBlacklistQqButton" class="button ghost" type="button">核对并清理 QQ 收藏</button>
             <span id="stickerBlacklistCleanupHelp" class="field-note">保留黑名单和备注；清理后须先解除黑名单，再等下次收到才能恢复。</span>
           </div>
           <div id="stickerGalleryGrid" class="sticker-grid" aria-live="polite"></div>

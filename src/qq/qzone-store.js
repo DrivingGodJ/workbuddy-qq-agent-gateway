@@ -4,6 +4,7 @@ import { AGENT_QQ_ID, getAgentName } from "../security/policy.js";
 
 const MAX_ACTIONS = 400;
 const MAX_FEEDS = 400;
+const MAX_SEEN_REPLIES = 600;
 const MAX_EVENTS = 30;
 const MAX_TODAY_FEEDS = 120;
 const MAX_COMMENTS_PER_FEED = 30;
@@ -26,6 +27,7 @@ export class QzoneStore {
     } catch (error) {
       if (error.code !== "ENOENT") throw error;
     }
+    this.state.todayFeeds = reconcileLocalBotPosts(this.state.todayFeeds, this.agentQqId);
     this.pruneTodayFeedsLocked();
     await this.save();
   }
@@ -111,6 +113,39 @@ export class QzoneStore {
     return Boolean(this.state.feeds[String(key || "")]);
   }
 
+  hasSeenReply(key) {
+    return Boolean(this.state.seenReplies?.[String(key || "")]);
+  }
+
+  markSeenReplies(keys = []) {
+    return this.enqueue(async () => {
+      if (!this.state.seenReplies || typeof this.state.seenReplies !== "object") {
+        this.state.seenReplies = {};
+      }
+      for (const key of keys || []) {
+        const id = String(key || "").trim();
+        if (id) this.state.seenReplies[id] = this.nowIso();
+      }
+      this.trim();
+      await this.save();
+    });
+  }
+
+  countFeedReplyActions(uin, tid) {
+    const targetUin = String(uin || "").trim();
+    const targetTid = String(tid || "").trim();
+    if (!targetUin || !targetTid) return 0;
+    const commentKey = `comment:${targetUin}:${targetTid}`;
+    const replyPrefix = `reply:${targetUin}:${targetTid}:`;
+    let count = 0;
+    for (const [key, action] of Object.entries(this.state.actions || {})) {
+      if (key !== commentKey && !key.startsWith(replyPrefix)) continue;
+      if (action?.status === "failed" || action?.status === "unavailable") continue;
+      count += 1;
+    }
+    return count;
+  }
+
   markFeeds(keys = [], { newestFeed = null } = {}) {
     return this.enqueue(async () => {
       for (const key of keys) {
@@ -154,7 +189,7 @@ export class QzoneStore {
         existingById.set(id, merged);
       }
 
-      this.state.todayFeeds = [...existingById.values()];
+      this.state.todayFeeds = reconcileLocalBotPosts([...existingById.values()], this.agentQqId);
       this.pruneTodayFeedsLocked();
       await this.save();
       return this.publicState();
@@ -217,14 +252,14 @@ export class QzoneStore {
         }
       }
       existingById.set(id, base);
-      this.state.todayFeeds = [...existingById.values()];
+      this.state.todayFeeds = reconcileLocalBotPosts([...existingById.values()], this.agentQqId);
       this.pruneTodayFeedsLocked();
       await this.save();
       return this.publicState();
     });
   }
 
-  recordBotPost({ content = "", imageCount = 0 } = {}) {
+  recordBotPost({ content = "", imageCount = 0, tid = null } = {}) {
     return this.enqueue(async () => {
       const text = String(content || "").trim().slice(0, 700);
       if (!text) return this.publicState();
@@ -232,11 +267,12 @@ export class QzoneStore {
       const nowIso = now.toISOString();
       const today = shanghaiDateKey(now);
       const uin = this.agentQqId || "bot";
-      const tid = `local_${now.getTime()}`;
+      const rawTid = String(tid || "").trim();
+      const resolvedTid = rawTid && /^[^\s|]{1,256}$/u.test(rawTid) ? rawTid : `local_${now.getTime()}`;
       const entry = normalizeTodayFeed({
-        id: `${uin}:${tid}`,
+        id: `${uin}:${resolvedTid}`,
         uin,
-        tid,
+        tid: resolvedTid,
         nickname: this.agentNameProvider(),
         timeMs: now.getTime(),
         text,
@@ -284,7 +320,7 @@ export class QzoneStore {
       const prior = dedup.get(normalized.id);
       dedup.set(normalized.id, prior ? mergeTodayFeed(prior, normalized, this.agentQqId) : normalized);
     }
-    this.state.todayFeeds = [...dedup.values()]
+    this.state.todayFeeds = reconcileLocalBotPosts([...dedup.values()], this.agentQqId)
       .sort((a, b) => (Number(b.timeMs || 0) - Number(a.timeMs || 0)))
       .slice(0, MAX_TODAY_FEEDS);
   }
@@ -292,6 +328,7 @@ export class QzoneStore {
   trim() {
     this.state.actions = latestEntries(this.state.actions, MAX_ACTIONS);
     this.state.feeds = latestEntries(this.state.feeds, MAX_FEEDS);
+    this.state.seenReplies = latestEntries(this.state.seenReplies || {}, MAX_SEEN_REPLIES);
   }
 
   enqueue(operation) {
@@ -318,7 +355,7 @@ function defaultState() {
     targetType: null, targetId: null,
     autoPostEnabled: false, autoEngageEnabled: false,
     lastPostAt: null, lastScanAt: null, lastSeenFeedId: null, lastSeenFeedTimeMs: null, lastError: null,
-    actions: {}, feeds: {}, events: [],
+    actions: {}, feeds: {}, seenReplies: {}, events: [],
     todayDate: null, todayFeeds: []
   };
 }
@@ -341,6 +378,7 @@ function normalizeState(value) {
     lastError: value?.lastError || null,
     actions: value?.actions && typeof value.actions === "object" ? latestEntries(value.actions, MAX_ACTIONS) : {},
     feeds: value?.feeds && typeof value.feeds === "object" ? latestEntries(value.feeds, MAX_FEEDS) : {},
+    seenReplies: value?.seenReplies && typeof value.seenReplies === "object" ? latestEntries(value.seenReplies, MAX_SEEN_REPLIES) : {},
     events: Array.isArray(value?.events) ? value.events.slice(0, MAX_EVENTS) : [],
     todayDate: typeof value?.todayDate === "string" ? value.todayDate : null,
     todayFeeds: Array.isArray(value?.todayFeeds) ? value.todayFeeds.map(normalizeTodayFeed).filter(Boolean).slice(0, MAX_TODAY_FEEDS) : []
@@ -389,7 +427,14 @@ function normalizeFeedComment(raw) {
     content,
     timeText,
     isBot,
-    at: raw.at || null
+    at: raw.at || null,
+    ...(raw.commentTid ? { commentTid: String(raw.commentTid).trim() } : {}),
+    ...(raw.isReply ? { isReply: true } : {}),
+    ...(raw.parentCommentId ? { parentCommentId: String(raw.parentCommentId).trim() } : {}),
+    ...(raw.parentUin ? { parentUin: String(raw.parentUin).trim() } : {}),
+    ...(raw.replyToUin ? { replyToUin: String(raw.replyToUin).trim() } : {}),
+    ...(raw.replyToNickname ? { replyToNickname: String(raw.replyToNickname).trim().slice(0, 60) } : {}),
+    ...(raw.repliesToBot ? { repliesToBot: true } : {})
   };
 }
 
@@ -417,6 +462,7 @@ function mergeFeedComments(priorComments = [], incomingComments = [], agentQqId 
         ...prev,
         ...item,
         isBot: Boolean(prev.isBot || item.isBot),
+        repliesToBot: Boolean(prev.repliesToBot || item.repliesToBot),
         timeText: item.timeText || prev.timeText,
         at: item.at || prev.at
       };
@@ -463,7 +509,16 @@ function mergeTodayFeed(prior, incoming, agentQqId = "") {
   const prev = normalizeTodayFeed(prior);
   if (!prev) return next;
   if (!next) return prev;
-  const preferIncomingText = next.text && next.text.length >= prev.text.length ? next.text : (prev.text || next.text);
+  const cleanPrevLen = normalizeBotPostText(prev.text).replace(/(?:\.\.\.|…)+$/u, "").length;
+  const cleanNextLen = normalizeBotPostText(next.text).replace(/(?:\.\.\.|…)+$/u, "").length;
+  let preferIncomingText = next.text || prev.text;
+  if (cleanPrevLen > cleanNextLen) {
+    preferIncomingText = prev.text;
+  } else if (cleanNextLen === cleanPrevLen && prev.text && /\[图片\]/u.test(next.text) && !/\[图片\]/u.test(prev.text)) {
+    preferIncomingText = prev.text;
+  } else if (!next.text) {
+    preferIncomingText = prev.text;
+  }
   const nextUrls = next.imageUrls.length ? next.imageUrls : prev.imageUrls;
   return {
     ...prev,
@@ -483,4 +538,96 @@ function mergeTodayFeed(prior, incoming, agentQqId = "") {
 
 function latestEntries(record, limit) {
   return Object.fromEntries(Object.entries(record).slice(-limit));
+}
+
+function normalizeBotPostText(text) {
+  return String(text || "")
+    .replace(/\[图片\]/gu, "")
+    .replace(/\s+/gu, "")
+    .trim();
+}
+
+function botPostTextsMatch(aText, bText) {
+  const normA = normalizeBotPostText(aText);
+  const normB = normalizeBotPostText(bText);
+  if (!normA || !normB) return false;
+  if (normA === normB) return true;
+  const strippedA = normA.replace(/(?:\.\.\.|…)+$/u, "");
+  const strippedB = normB.replace(/(?:\.\.\.|…)+$/u, "");
+  if (!strippedA || !strippedB) return false;
+  if (strippedA === strippedB) return true;
+  const shorter = strippedA.length <= strippedB.length ? strippedA : strippedB;
+  const longer = strippedA.length <= strippedB.length ? strippedB : strippedA;
+  const hadEllipsis = (strippedA !== normA && strippedA === shorter) || (strippedB !== normB && strippedB === shorter);
+  return longer.startsWith(shorter) && shorter.length >= (hadEllipsis ? 4 : 12);
+}
+
+function botPostWithinWindow(a, b) {
+  const aDay = a.dayKey || shanghaiDateKey(a.timeMs);
+  const bDay = b.dayKey || shanghaiDateKey(b.timeMs);
+  if (aDay && bDay && aDay === bDay) return true;
+  const diffMs = Math.abs(Number(a.timeMs || 0) - Number(b.timeMs || 0));
+  return Number.isFinite(diffMs) && diffMs <= 2 * 60 * 60 * 1000;
+}
+
+/** Reconcile synthetic `local_*` bot posts with real scanned posts and collapse rapid `local_*` duplicates. */
+export function reconcileLocalBotPosts(entries = [], agentQqId = "") {
+  const botId = String(agentQqId || "").trim();
+  const normalized = (entries || []).map(normalizeTodayFeed).filter(Boolean);
+  const isBotEntry = (entry) => Boolean(entry.isBotPost || (botId && entry.uin === botId));
+  const isLocalEntry = (entry) => isBotEntry(entry) && String(entry.tid || "").startsWith("local_");
+  const isRealBotEntry = (entry) => isBotEntry(entry) && !String(entry.tid || "").startsWith("local_");
+
+  const kept = [];
+  const locals = [];
+  for (const entry of normalized) {
+    if (isLocalEntry(entry)) locals.push(entry);
+    else kept.push(entry);
+  }
+
+  const realBotIndices = [];
+  for (let i = 0; i < kept.length; i += 1) {
+    if (isRealBotEntry(kept[i])) realBotIndices.push(i);
+  }
+
+  const unmatchedLocals = [];
+  for (const local of locals) {
+    let bestIdx = -1;
+    let bestDiff = Infinity;
+    for (const idx of realBotIndices) {
+      const candidate = kept[idx];
+      if (candidate.uin !== local.uin) continue;
+      if (!botPostWithinWindow(local, candidate)) continue;
+      if (!botPostTextsMatch(local.text, candidate.text)) continue;
+      const diff = Math.abs(Number(candidate.timeMs || 0) - Number(local.timeMs || 0));
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        bestIdx = idx;
+      }
+    }
+    if (bestIdx >= 0) {
+      kept[bestIdx] = mergeTodayFeed(local, kept[bestIdx], botId);
+    } else {
+      unmatchedLocals.push(local);
+    }
+  }
+
+  // Collapse duplicate local_* bot posts with identical normalized text within 2 minutes.
+  const collapsedLocals = [];
+  for (const local of unmatchedLocals) {
+    const localNorm = normalizeBotPostText(local.text);
+    const dupIdx = collapsedLocals.findIndex((existing) => (
+      existing.uin === local.uin
+      && localNorm
+      && normalizeBotPostText(existing.text) === localNorm
+      && Math.abs(Number(existing.timeMs || 0) - Number(local.timeMs || 0)) <= 2 * 60 * 1000
+    ));
+    if (dupIdx >= 0) {
+      collapsedLocals[dupIdx] = mergeTodayFeed(collapsedLocals[dupIdx], local, botId);
+    } else {
+      collapsedLocals.push(local);
+    }
+  }
+
+  return [...kept, ...collapsedLocals];
 }

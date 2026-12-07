@@ -18,6 +18,8 @@ import { QqMediaManager } from "./qq/media-manager.js";
 import { QqFaceAssetResolver } from "./qq/qq-face-assets.js";
 import { parseWslDockerContext } from "./qq/docker-command.js";
 import { QqStickerStore } from "./qq/sticker-store.js";
+import { StickerOptimizer } from "./qq/sticker-optimizer.js";
+import { StickerFavoriteSyncCoordinator } from "./qq/sticker-favorite-sync.js";
 import { EphemeralStickerLabeler } from "./qq/sticker-labeler.js";
 import { AgentTaskGate } from "./qq/agent-task-gate.js";
 import { SharedContexts } from "./qq/shared-contexts.js";
@@ -312,20 +314,27 @@ const storageHygiene = new StorageHygieneManager({
   fileManager,
   referencedMedia
 });
+let stickerFavoriteSync = null;
+const stickerOptimizer = new StickerOptimizer();
 const stickerManager = new QqStickerStore({
   filePath: stickerStorePath,
   libraryDir: stickerLibraryDir,
   oneBot,
   fileManager,
-  maxPromptItems: Number(process.env.WORKBUDDY_QQ_STICKER_PROMPT_LIMIT || settings.qq?.stickers?.promptLimit || 24)
+  maxPromptItems: Number(process.env.WORKBUDDY_QQ_STICKER_PROMPT_LIMIT || settings.qq?.stickers?.promptLimit || 24),
+  deferFavoriteSync: true,
+  trashOnDelete: true,
+  strictMirrorAutoPruneRemote: settings.qq?.stickers?.strictMirrorAutoPruneRemote !== false,
+  syncMarketEmojiToFavorites: Boolean(settings.qq?.stickers?.syncMarketEmojiToFavorites),
+  onSyncNeeded: (reason) => stickerFavoriteSync?.notify(reason)
 });
 await stickerManager.init();
 const removedInvalidStickers = await stickerManager.removeInvalidEntries();
 if (removedInvalidStickers.length) {
   console.warn(`Removed ${removedInvalidStickers.length} QQ sticker entries with invalid or empty labels: ${removedInvalidStickers.map((item) => item.id).join(", ")}`);
 }
-await stickerManager.retryPendingFavorites().catch((error) => {
-  console.warn(`QQ sticker favorite recovery failed: ${error.message}`);
+await stickerManager.purgeExpiredTrash().catch((error) => {
+  console.warn(`QQ sticker trash purge failed: ${error.message}`);
 });
 
 const agentTimeoutMs = Number(process.env.WORKBUDDY_QQ_AGENT_TIMEOUT_MS || 10 * 60 * 1000);
@@ -492,6 +501,18 @@ const stickerCuration = new StickerCurationCoordinator({
   canRun: () => agentDispatchStore.isEnabled(), onEvent: recordEvent
 });
 await stickerCuration.init();
+stickerFavoriteSync = new StickerFavoriteSyncCoordinator({
+  store: stickerManager,
+  oneBot,
+  fileManager,
+  optimizer: stickerOptimizer,
+  strictMirrorAutoPruneRemote: settings.qq?.stickers?.strictMirrorAutoPruneRemote !== false,
+  syncMarketEmojiToFavorites: Boolean(settings.qq?.stickers?.syncMarketEmojiToFavorites),
+  onEvent: recordEvent,
+  onStateChanged: () => {
+    if (sharedContextsReady) broadcast({ type: "stickers-sync", state: publicState() });
+  }
+});
 triggerManager.setWorker(worker);
 privateTriggerManager.setWorker(privateWorker);
 triggerManager.start();
@@ -509,7 +530,26 @@ await threadReservations.start();
 sharedContextsReady = true;
 qzone.start();
 stickerCuration.start();
+stickerFavoriteSync.start();
 speakerGreetings.start();
+
+let lastObservedOneBotOnline = false;
+function noteOneBotOnline(ok, source = "onebot-ready") {
+  if (ok) {
+    if (!lastObservedOneBotOnline) {
+      lastObservedOneBotOnline = true;
+      stickerFavoriteSync.onOneBotReady(source);
+    }
+  } else {
+    lastObservedOneBotOnline = false;
+  }
+}
+const bootStickerSyncTimer = setTimeout(() => {
+  oneBot.loginStatus()
+    .then((status) => noteOneBotOnline(Boolean(status?.ok), "startup"))
+    .catch(() => {});
+}, 3000);
+bootStickerSyncTimer.unref?.();
 
 const seenMessages = new Map();
 const seenTtlMs = 10 * 60 * 1000;
@@ -834,19 +874,62 @@ async function handleAuthorizedApi(req, res, url, rawBody) {
     res.end(body);
     return;
   }
+  if (req.method === "POST" && url.pathname === "/api/qq/stickers/favorite/reconcile") {
+    const result = await stickerFavoriteSync.reconcile("manual");
+    sendJson(res, 200, { ok: true, result, stickers: stickerResponseState() });
+    return;
+  }
+  if (req.method === "POST" && url.pathname === "/api/qq/stickers/favorite/retry-failed") {
+    const body = parseJson(rawBody);
+    const result = await stickerManager.retryAllFailedFavorites({
+      includeSkipped: body.includeSkipped === true
+    });
+    recordEvent({ type: "sticker-favorite-retry-queued", ...result, at: new Date().toISOString() });
+    sendJson(res, 200, { ok: true, result, stickers: stickerResponseState() });
+    return;
+  }
+  if (req.method === "POST" && url.pathname === "/api/qq/stickers/trash/empty") {
+    const result = await stickerManager.emptyTrash();
+    recordEvent({ type: "sticker-trash-emptied", ...result, at: new Date().toISOString() });
+    sendJson(res, 200, { ok: true, result, stickers: stickerResponseState() });
+    return;
+  }
+  const trashAction = url.pathname.match(/^\/api\/qq\/stickers\/trash\/(st_[a-f0-9]{12,64})\/(restore|purge)$/i);
+  if (req.method === "POST" && trashAction) {
+    const [, id, requestedTrashAction] = trashAction;
+    const action = requestedTrashAction.toLowerCase();
+    const result = action === "restore"
+      ? await stickerManager.restoreTrashedSticker(id)
+      : await stickerManager.purgeSticker(id);
+    if (!result) throw new HttpError(404, "Sticker not found in trash");
+    recordEvent({ type: `sticker-trash-${action}d`, stickerId: id, at: new Date().toISOString() });
+    sendJson(res, 200, { ok: true, result, stickers: stickerResponseState() });
+    return;
+  }
   if (req.method === "POST" && url.pathname === "/api/qq/stickers/blacklist/clean-files") {
-    const result = await stickerManager.cleanExcludedFiles();
-    recordEvent({ type: "sticker-blacklist-files-cleaned", ...result, at: new Date().toISOString() });
-    sendJson(res, 200, { result, stickers: stickerManager.publicState() });
+    const body = parseJson(rawBody);
+    const forceAll = body.forceAll !== false;
+    const result = await stickerManager.cleanExpiredBlacklistFiles({ forceAll });
+    recordEvent({ type: "sticker-blacklist-files-cleaned", ...result, forceAll, at: new Date().toISOString() });
+    sendJson(res, 200, { ok: true, result, stickers: stickerResponseState() });
     return;
   }
   if (req.method === "POST" && url.pathname === "/api/qq/stickers/blacklist/clean-qq-favorites") {
-    const result = await stickerManager.cleanupExcludedFavorites();
+    const result = await stickerFavoriteSync.reconcile("blacklist-cleanup");
     recordEvent({ type: "sticker-blacklist-qq-cleaned", ...result, at: new Date().toISOString() });
-    sendJson(res, 200, { result, stickers: stickerManager.publicState() });
+    sendJson(res, 200, { ok: true, result, stickers: stickerResponseState() });
     return;
   }
-  const stickerAction = url.pathname.match(/^\/api\/qq\/stickers\/(st_[a-f0-9]{12,64})\/(update|delete|blacklist|restore|forget)$/i);
+  const retrySingleFavorite = url.pathname.match(/^\/api\/qq\/stickers\/(st_[a-f0-9]{12,64})\/retry-favorite$/i);
+  if (req.method === "POST" && retrySingleFavorite) {
+    const id = retrySingleFavorite[1];
+    const result = await stickerManager.retryFavorite(id);
+    if (!result) throw new HttpError(404, "Sticker not found");
+    recordEvent({ type: "sticker-favorite-retried", stickerId: id, at: new Date().toISOString() });
+    sendJson(res, 200, { ok: true, result, stickers: stickerResponseState() });
+    return;
+  }
+  const stickerAction = url.pathname.match(/^\/api\/qq\/stickers\/(st_[a-f0-9]{12,64})\/(update|delete|trash|blacklist|restore|forget)$/i);
   if (req.method === "POST" && stickerAction) {
     const [, id, requestedAction] = stickerAction;
     const action = requestedAction.toLowerCase();
@@ -859,20 +942,27 @@ async function handleAuthorizedApi(req, res, url, rawBody) {
       const updated = await stickerManager.updateUsage(id, usage);
       if (!updated) throw new HttpError(404, "Sticker not found");
       recordEvent({ type: "sticker-usage-updated", stickerId: id, at: new Date().toISOString() });
-      sendJson(res, 200, { updated, stickers: stickerManager.publicState() });
+      sendJson(res, 200, { updated, stickers: stickerResponseState() });
       return;
     }
     if (action === "restore" || action === "forget") {
-      const result = action === "restore" ? await stickerManager.restoreExcluded(id) : await stickerManager.forgetSticker(id);
+      const result = action === "restore" ? await stickerManager.restoreSticker(id) : await stickerManager.forgetSticker(id);
       if (!result) throw new HttpError(404, "Sticker not found");
-      recordEvent({ type: `sticker-${action === "restore" ? "blacklist-removed" : "forgotten"}`, stickerId: id, at: new Date().toISOString() });
-      sendJson(res, 200, { result, stickers: stickerManager.publicState() });
+      recordEvent({ type: `sticker-${action === "restore" ? "restored" : "forgotten"}`, stickerId: id, at: new Date().toISOString() });
+      sendJson(res, 200, { result, stickers: stickerResponseState() });
       return;
     }
-    const deleted = await stickerManager.deleteSticker(id);
+    if (action === "blacklist") {
+      const deleted = await stickerManager.blacklistSticker(id, "manual");
+      if (!deleted) throw new HttpError(404, "Sticker not found");
+      recordEvent({ type: "sticker-blacklisted", stickerId: id, at: new Date().toISOString() });
+      sendJson(res, 200, { deleted, blacklisted: deleted, stickers: stickerResponseState() });
+      return;
+    }
+    const deleted = await stickerManager.trashSticker(id, { reason: "manual" });
     if (!deleted) throw new HttpError(404, "Sticker not found");
-    recordEvent({ type: "sticker-blacklisted", stickerId: id, at: new Date().toISOString() });
-    sendJson(res, 200, { deleted, stickers: stickerManager.publicState() });
+    recordEvent({ type: "sticker-trashed", stickerId: id, at: new Date().toISOString() });
+    sendJson(res, 200, { deleted, trashed: deleted, stickers: stickerResponseState() });
     return;
   }
   if (req.method === "POST" && url.pathname === "/api/qq/stickers/label-settings") {
@@ -899,6 +989,7 @@ async function handleAuthorizedApi(req, res, url, rawBody) {
   }
   if (req.method === "GET" && url.pathname === "/api/qq/login-status") {
     const status = await oneBot.loginStatus();
+    noteOneBotOnline(Boolean(status.ok), "login-status");
     if (status.ok && !metadataSyncedOnce) {
       refreshGroupMetadata().catch(() => {});
     }
@@ -1364,6 +1455,14 @@ async function handleAuthorizedApi(req, res, url, rawBody) {
 }
 
 async function handleOneBotEvent(payload) {
+  if (payload?.post_type === "meta_event" && payload?.meta_event_type === "lifecycle" && payload?.sub_type === "connect") {
+    lastObservedOneBotOnline = false;
+    noteOneBotOnline(true, "onebot-ws-connect");
+    return { status: "ok", lifecycle: "connect" };
+  }
+  if (payload?.post_type && payload.post_type !== "meta_event") {
+    noteOneBotOnline(true, "onebot-event");
+  }
   if (isGroupPokeEvent(payload)) return handleGroupPoke(payload);
   if (payload?.post_type === "notice" && ["group_recall", "friend_recall"].includes(payload?.notice_type)) {
     return handleMessageRecall(payload);
@@ -2103,6 +2202,7 @@ async function maintenanceState() {
   const threadLocks = threadReservations.snapshot();
   const threadLocksOk = Object.values(threadLocks).every((lock) => ["locked", "unbound"].includes(lock.status));
   const oneBotStatus = await qqStatus;
+  noteOneBotOnline(Boolean(oneBotStatus.ok), "maintenance");
   if (oneBotStatus.ok && !metadataSyncedOnce) {
     refreshGroupMetadata().catch(() => {});
   }
@@ -2301,6 +2401,14 @@ async function refreshAvailableModels({ force = false } = {}) {
   } finally {
     if (modelCatalogRefreshPromise === run) modelCatalogRefreshPromise = null;
   }
+}
+
+function stickerResponseState() {
+  return {
+    ...stickerManager.publicState(),
+    labeling: stickerLabelingState(),
+    curation: stickerCuration.snapshot()
+  };
 }
 
 function stickerLabelingState() {
@@ -2600,6 +2708,8 @@ async function shutdown() {
   qzone.stop();
   speakerGreetings.stop();
   stickerCuration.stop();
+  stickerFavoriteSync.stop();
+  clearTimeout(bootStickerSyncTimer);
   threadReservations.stop();
   clearInterval(subscriptionTimer);
   clearTimeout(bootHygieneTimer);

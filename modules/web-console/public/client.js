@@ -9,7 +9,8 @@ const els = Object.fromEntries([
   "settingsDrawer", "closeSettingsButton", "settingsTargetName", "globalSettingsBody", "storageSettingsBody", "settingsTabBtnGlobal", "settingsTabBtnStorage",
   "storageSummaryCards", "storagePolicyNote", "workspaceMaxMbInput", "saveWorkspaceLimitButton", "refreshStorageButton", "cleanupStorageButton", "storageActionStatus",
   "diagnosticsDetails", "usageSummary", "turnInputPreview", "refreshInputButton", "conversationSearch",
-  "stickerLibraryButton", "stickerBlacklistButton", "stickerLibraryCount", "stickerBlacklistCount", "stickerLibraryHelp", "stickerBlacklistTools", "cleanStickerBlacklistFilesButton",
+  "stickerLibraryButton", "stickerTrashButton", "stickerBlacklistButton", "stickerLibraryCount", "stickerTrashCount", "stickerBlacklistCount", "stickerLibraryHelp", "stickerTrashTools", "emptyStickerTrashButton", "stickerBlacklistTools", "cleanStickerBlacklistExpiredButton", "cleanStickerBlacklistFilesButton", "cleanStickerBlacklistQqButton",
+  "stickerMirrorBar", "stickerMirrorSummary", "stickerMirrorPills", "stickerMirrorMeta", "reconcileStickerFavoritesButton", "retryFailedStickersButton",
   "connectionBadge", "lanLogoutButton", "refreshButton", "agentDispatchToggle", "agentDispatchLabel", "qzoneButton", "stickerGalleryButton", "stickerGalleryButtonCount",
   "workspace", "qzonePanel", "qzoneBanner", "qzoneTodayHeading", "qzoneTodaySubtitle", "qzoneFilterAll", "qzoneFilterBot", "qzoneFilterBotPosts", "refreshQzoneTodayButton", "qzoneTodayStatus", "qzoneTodayFeeds", "qzoneForm", "qzoneTarget", "qzoneAutoPost", "qzonePostTimes", "qzoneAutoEngage", "qzoneLastSeenTime", "saveQzoneButton", "qzoneSaveStatus", "qzoneEvents",
   "stickerGallery", "stickerReadyCount", "stickerRecognizingCount", "stickerCommitCount", "stickerGalleryModel", "stickerRecognitionStatus", "stickerGalleryActionStatus", "stickerGalleryGrid",
@@ -275,21 +276,49 @@ function renderStickerGallery() {
   const stickers = state?.qq?.stickers || {};
   const items = [...(stickers.items || [])].sort((a, b) => stickerTimestamp(b) - stickerTimestamp(a));
   const candidates = [...(stickers.candidates || [])].sort((a, b) => stickerTimestamp(b) - stickerTimestamp(a));
+  const trash = [...(stickers.trash || stickers.trashItems || [])].sort((a, b) => Date.parse(b?.trashedAt || 0) - Date.parse(a?.trashedAt || 0));
   const excluded = [...(stickers.excludedItems || [])].sort((a, b) => stickerTimestamp(b) - stickerTimestamp(a));
-  const blacklist = stickerGalleryView === "blacklist";
+  const mirror = stickers.favoriteSync || stickers.mirror || {};
+  const view = stickerGalleryView === "trash" || stickerGalleryView === "blacklist" ? stickerGalleryView : "library";
+
+  const trashCount = Number(stickers.trashCount ?? trash.length);
+  const excludedCount = Number(stickers.excludedCount ?? excluded.length);
   els.stickerLibraryCount.textContent = `${items.length + candidates.length} / ${stickers.collectionLimit || 110}`;
-  els.stickerBlacklistCount.textContent = String(stickers.excludedCount || 0);
-  els.stickerLibraryButton.setAttribute("aria-pressed", String(!blacklist));
-  els.stickerBlacklistButton.setAttribute("aria-pressed", String(blacklist));
-  els.stickerLibraryButton.classList.toggle("selected", !blacklist);
-  els.stickerBlacklistButton.classList.toggle("selected", blacklist);
-  els.stickerBlacklistTools.hidden = !blacklist;
-  els.cleanStickerBlacklistFilesButton.disabled = Boolean(stickerActionSavingId) || !Number(stickers.excludedCount || 0);
+  if (els.stickerTrashCount) els.stickerTrashCount.textContent = String(trashCount);
+  els.stickerBlacklistCount.textContent = String(excludedCount);
+
+  for (const [btn, active] of [[els.stickerLibraryButton, view === "library"], [els.stickerTrashButton, view === "trash"], [els.stickerBlacklistButton, view === "blacklist"]]) {
+    if (!btn) continue;
+    btn.setAttribute("aria-pressed", String(active));
+    btn.classList.toggle("selected", active);
+  }
+  if (els.stickerTrashTools) els.stickerTrashTools.hidden = view !== "trash";
+  els.stickerBlacklistTools.hidden = view !== "blacklist";
+
+  if (els.emptyStickerTrashButton) {
+    els.emptyStickerTrashButton.disabled = Boolean(stickerActionSavingId) || trashCount === 0;
+    els.emptyStickerTrashButton.textContent = stickerActionSavingId === "empty-trash" ? "正在清空回收站…" : "清空回收站";
+  }
+  if (els.cleanStickerBlacklistExpiredButton) {
+    els.cleanStickerBlacklistExpiredButton.disabled = Boolean(stickerActionSavingId) || excludedCount === 0;
+    els.cleanStickerBlacklistExpiredButton.textContent = stickerActionSavingId === "clean-blacklist-expired" ? "正在清理过期缓存…" : "清理过期缓存(30天+)";
+  }
+  els.cleanStickerBlacklistFilesButton.disabled = Boolean(stickerActionSavingId) || excludedCount === 0;
   els.cleanStickerBlacklistFilesButton.setAttribute("aria-busy", String(stickerActionSavingId === "clean-blacklist-files"));
-  els.cleanStickerBlacklistFilesButton.textContent = stickerActionSavingId === "clean-blacklist-files" ? "正在清理本地文件…" : "清理黑名单本地文件";
-  els.stickerLibraryHelp.textContent = blacklist
-    ? `黑名单中的表情不再识别、入库或供${agentName()}发送。清理本地文件不会解除黑名单；清理后须先解除，再等下次收到恢复收录。彻底删除则忘记指纹，下次按新表情处理。`
-    : `最多收录 ${stickers.collectionLimit || 110} 个（含识别候选）。${stickers.collectionFull ? "已满额，暂停收集新表情。" : "AI 可选择收录或拉黑无使用价值的图。"}拉黑会同步删除匹配的 QQ 收藏，并保留本地预览和指纹；彻底删除则忘记该表情，下次收到重新识别。`;
+  els.cleanStickerBlacklistFilesButton.textContent = stickerActionSavingId === "clean-blacklist-files" ? "正在清理本地文件…" : "清理全部本地文件";
+  if (els.cleanStickerBlacklistQqButton) {
+    els.cleanStickerBlacklistQqButton.disabled = Boolean(stickerActionSavingId);
+    els.cleanStickerBlacklistQqButton.textContent = stickerActionSavingId === "clean-blacklist-qq" ? "正在核对 QQ 收藏…" : "核对并清理 QQ 收藏";
+  }
+
+  els.stickerLibraryHelp.textContent = view === "trash"
+    ? `移入回收站的表情保留 ${stickers.trashRetentionDays || 7} 天，到期自动彻底清理；7 天内可还原回表情库并自动补回 QQ 收藏。`
+    : view === "blacklist"
+    ? `黑名单中的表情不再识别、入库或供${agentName()}发送。超 30 天且不在 QQ 收藏的缓存可自动或手动清理；彻底删除则忘记指纹。`
+    : `最多收录 ${stickers.collectionLimit || 110} 个（含识别候选）。${stickers.collectionFull ? "已满额，暂停收集新表情。" : "AI 可选择收录或拉黑无使用价值的图。"}删除会先进入 7 天回收站；拉黑则永久屏蔽并同步清理 QQ 收藏。`;
+
+  renderStickerMirrorBar(items, mirror);
+
   const awaitingAi = Number(stickers.awaitingAi || 0);
   const awaitingCommit = Number(stickers.awaitingCommit || 0);
   const model = stickers.labeling?.model || "—";
@@ -321,48 +350,148 @@ function renderStickerGallery() {
   else if (curation?.status === "failed") curationText = `筛选失败：${curation.error || "模型未返回有效结果"}。回复和识别已恢复；下一次 05:00 再检查。`;
   if (curationEl) { if (curationEl.textContent !== curationText) curationEl.textContent = curationText; curationEl.className = `recognition-status ${["waiting", "running"].includes(curation?.status) ? "waiting" : "idle"}`; }
 
-  const signature = JSON.stringify([items, candidates, excluded, stickerGalleryView, model, statusText, stickerEditingId, stickerEditDraft, stickerActionSavingId]);
+  const signature = JSON.stringify([items, candidates, trash, excluded, mirror, view, model, statusText, stickerEditingId, stickerEditDraft, stickerActionSavingId]);
   if (signature === stickerGallerySignature) return;
   stickerGallerySignature = signature;
-  const cards = blacklist ? excluded.map((item) => renderStickerCard(item, false, true)) : [
-    ...candidates.map((candidate) => renderStickerCard(candidate, true)),
-    ...items.map((item) => renderStickerCard(item, false))
-  ];
+  const cards = view === "trash"
+    ? trash.map((item) => renderTrashStickerCard(item))
+    : view === "blacklist"
+    ? excluded.map((item) => renderStickerCard(item, false, true))
+    : [
+      ...candidates.map((candidate) => renderStickerCard(candidate, true)),
+      ...items.map((item) => renderStickerCard(item, false))
+    ];
   els.stickerGalleryGrid.innerHTML = cards.length
     ? cards.join("")
-    : blacklist ? '<div class="gallery-empty"><strong>黑名单为空</strong><span>手动移入或自动筛选排除的表情会出现在这里。</span></div>'
+    : view === "trash" ? '<div class="gallery-empty"><strong>回收站为空</strong><span>从表情库删除的表情会在这里保留 7 天，可随时还原。</span></div>'
+    : view === "blacklist" ? '<div class="gallery-empty"><strong>黑名单为空</strong><span>手动移入或自动筛选排除的表情会出现在这里。</span></div>'
     : '<div class="gallery-empty"><strong>还没有收录表情</strong><span>群里出现新的 QQ 原生表情包后，会在这里显示识别进度和使用场景。</span></div>';
+}
+
+function renderStickerMirrorBar(items, mirror) {
+  if (!els.stickerMirrorBar) return;
+  const synced = Number(mirror.synced ?? mirror.added ?? items.filter((x) => x.favoriteStatus === "added" || x.favoriteStatus === "synced").length);
+  const pending = Number(mirror.pending ?? 0) + Number(mirror.syncing ?? 0);
+  const retryWait = Number(mirror.retryWait ?? items.filter((x) => x.favoriteStatus === "retry_wait").length);
+  const failed = Number(mirror.failed ?? items.filter((x) => x.favoriteStatus === "failed").length);
+  const skipped = Number(mirror.skippedUnsupported ?? items.filter((x) => x.favoriteStatus === "skipped_unsupported").length);
+  const marketNative = Number(mirror.marketNative ?? items.filter((x) => x.favoriteStatus === "market_native").length);
+  const reconciling = Boolean(mirror.reconciling);
+  const online = mirror.oneBotOnline !== false;
+  const circuitBroken = Boolean(mirror.circuitBroken);
+
+  els.stickerMirrorBar.classList.toggle("circuit-broken", circuitBroken);
+  els.stickerMirrorSummary.textContent = `QQ 收藏镜像：${online ? "OneBot 在线" : "OneBot 离线（等待重连）"}${reconciling ? " · 正在全量对账…" : ""}`;
+  const pills = [
+    `<span class="mirror-pill ready">已同步 ${synced}</span>`,
+    `<span class="mirror-pill recognizing">待同步 ${pending}</span>`,
+    retryWait > 0 ? `<span class="mirror-pill waiting">等待重试 ${retryWait}</span>` : "",
+    failed > 0 ? `<span class="mirror-pill failed">失败 ${failed}</span>` : `<span class="mirror-pill">失败 0</span>`,
+    skipped > 0 ? `<span class="mirror-pill">已跳过 ${skipped}</span>` : "",
+    marketNative > 0 ? `<span class="mirror-pill native">原生市场 ${marketNative}</span>` : ""
+  ].filter(Boolean);
+  els.stickerMirrorPills.innerHTML = pills.join("");
+
+  const metaParts = [];
+  if (mirror.lastReconcileAt) {
+    const s = mirror.lastReconcileSummary;
+    const detail = s ? `（认领 ${Number(s.claimed || 0)} · 补回 ${Number(s.healed || 0)} · 清理未登记 ${Number(s.prunedUnregistered || 0)} · 清理黑名单 ${Number(s.prunedExcluded || 0)}）` : "";
+    metaParts.push(`上次对账 ${formatTime(mirror.lastReconcileAt)}${detail}`);
+  } else {
+    metaParts.push("尚未对账（每 30 分钟及重连后自动执行）");
+  }
+  if (mirror.nextScheduledRetryAt) metaParts.push(`下次自动重试 ${formatTime(mirror.nextScheduledRetryAt)}`);
+  if (circuitBroken) metaParts.push(`熔断保护：${mirror.circuitBreakerReason || mirror.lastError || "已中止远程清理"}`);
+  else if (mirror.lastError) metaParts.push(`最近提示：${mirror.lastError}`);
+  els.stickerMirrorMeta.textContent = metaParts.join(" · ");
+
+  if (els.reconcileStickerFavoritesButton) {
+    els.reconcileStickerFavoritesButton.disabled = Boolean(stickerActionSavingId) || reconciling;
+    els.reconcileStickerFavoritesButton.textContent = (stickerActionSavingId === "reconcile-favorites" || reconciling) ? "对账中…" : "立即全量对账";
+  }
+  if (els.retryFailedStickersButton) {
+    const actionable = failed + retryWait + skipped;
+    els.retryFailedStickersButton.disabled = Boolean(stickerActionSavingId) || actionable === 0;
+    els.retryFailedStickersButton.textContent = stickerActionSavingId === "retry-failed" ? "重试中…"
+      : failed + retryWait > 0 ? `重试失败项 (${failed + retryWait})`
+      : skipped > 0 ? `重试跳过项 (${skipped})` : "重试失败项";
+  }
+}
+
+function stickerFavoriteBadge(item) {
+  const status = item?.favoriteStatus || "pending";
+  const retryCount = Number(item?.favoriteRetryCount || 0);
+  if (status === "added" || status === "synced") return { label: "QQ已同步", tone: "ready" };
+  if (status === "pending") return { label: "待上传", tone: "recognizing" };
+  if (status === "syncing") return { label: "同步中", tone: "recognizing" };
+  if (status === "retry_wait") return { label: retryCount > 0 ? `等待重试(${retryCount})` : "等待重试", tone: "waiting" };
+  if (status === "failed") return { label: "同步失败", tone: "failed" };
+  if (status === "skipped_unsupported") return { label: "已跳过", tone: "muted" };
+  if (status === "market_native") return { label: "原生市场", tone: "native" };
+  return { label: "待同步", tone: "recognizing" };
 }
 
 function renderStickerCard(item, candidate, blacklisted = false) {
   const status = blacklisted ? { label: "黑名单", tone: "waiting" } : candidate ? stickerCandidateStatus(item.status) : { label: "已入库", tone: "ready" };
+  const favBadge = !candidate && !blacklisted ? stickerFavoriteBadge(item) : null;
   const description = candidate
     ? (item.usage || item.labelError || (item.status === "labeling" ? "正在读取画面并生成使用场景…" : "等待识别…"))
     : item.usage || (blacklisted ? "历史排除记录，暂无备注" : "");
   const imageUrl = stickerImageUrl(item.id, item.lastSeenAt || item.createdAt);
-  const cleanup = ({ absent: "QQ 收藏已核对：不存在", pending: "QQ 收藏待清理", unknown: "QQ 收藏删除未确认", protected: "QQ 收藏冲突保护，未删" })[item.favoriteCleanupStatus] || "QQ 收藏尚未核对";
-  const counts = blacklisted ? `${item.reason === "curation" ? "自动筛选排除" : item.reason === "ai_rejected" ? "AI 判断不收录" : "手动移入"} · ${cleanup} · 排除后又收到 ${Number(item.receiveCount || 0)} 次` : candidate
+  const cleanup = ({ deleted: "QQ 收藏已清理", absent: "QQ 收藏已核对：不存在", pending: "QQ 收藏待清理", unknown: "QQ 收藏删除未确认", protected: "QQ 收藏冲突保护，未删" })[item.favoriteCleanupStatus] || "QQ 收藏尚未核对";
+  const sizeHint = Number(item.size || 0) > 0 ? ` · ${formatBytes(item.size)}` : "";
+  const autoCleanHint = blacklisted && item.hasPreview && item.autoCleanPreviewAt ? ` · 缓存保留至 ${formatTime(item.autoCleanPreviewAt)}` : "";
+  const counts = blacklisted ? `${item.reason === "curation" ? "自动筛选排除" : item.reason === "ai_rejected" ? "AI 判断不收录" : "手动移入"} · ${cleanup}${autoCleanHint} · 排除后又收到 ${Number(item.receiveCount || 0)} 次` : candidate
     ? `收到 ${Number(item.receiveCount || 0)} 次`
-    : `收到 ${Number(item.receiveCount || 0)} 次 · 发送 ${Number(item.sendCount || 0)} 次`;
+    : `收到 ${Number(item.receiveCount || 0)} 次 · 发送 ${Number(item.sendCount || 0)} 次${sizeHint}`;
   const editing = !candidate && stickerEditingId === item.id;
   const saving = Boolean(stickerActionSavingId);
+  const favStatus = item.favoriteStatus || "pending";
+  const canRetryFav = !candidate && !blacklisted && (["failed", "retry_wait", "skipped_unsupported"].includes(favStatus) || item.favoriteDescDirty);
+  const favNotes = [];
+  if (!candidate && !blacklisted) {
+    if (item.favoriteError) favNotes.push(`<div class="sticker-favorite-note ${favStatus === "failed" ? "failed" : favStatus === "retry_wait" ? "waiting" : ""}">${escapeHtml(item.favoriteError)}</div>`);
+    if (favStatus === "retry_wait" && item.favoriteNextRetryAt) favNotes.push(`<div class="sticker-favorite-note">下次重试：${escapeHtml(formatTime(item.favoriteNextRetryAt))}</div>`);
+    if (Number(item.favoriteAutoHealCount || 0) > 0) favNotes.push(`<div class="sticker-favorite-note">已自动补回 QQ 收藏 ${Number(item.favoriteAutoHealCount)} 次</div>`);
+  }
   const actions = blacklisted
     ? `<div class="sticker-card-actions"><button class="button ghost" type="button" data-restore-sticker="${escapeHtml(item.id)}" ${saving ? "disabled" : ""}>${item.canRestore ? "恢复到表情库" : "解除黑名单"}</button><button class="button danger" type="button" data-forget-sticker="${escapeHtml(item.id)}" ${saving ? "disabled" : ""}>彻底删除并忘记</button></div>`
     : candidate ? "" : editing
     ? `<form class="sticker-edit-form" data-sticker-edit-form="${escapeHtml(item.id)}">
         <label for="sticker-usage-${escapeHtml(item.id)}">使用场景备注</label>
         <textarea id="sticker-usage-${escapeHtml(item.id)}" name="usage" rows="3" maxlength="80" required>${escapeHtml(stickerEditDraft)}</textarea>
-        <span class="field-note">写清楚适合在什么语境下使用，保存后会同步给 Agent。</span>
+        <span class="field-note">写清楚适合在什么语境下使用，保存后会同步给 Agent 与 QQ 收藏备注。</span>
         <div class="sticker-edit-actions"><button class="button primary" type="submit" ${saving ? "disabled" : ""}>${saving ? "保存中…" : "保存备注"}</button><button class="button ghost" type="button" data-cancel-sticker-edit ${saving ? "disabled" : ""}>取消</button></div>
       </form>`
-    : `<div class="sticker-card-actions"><button class="button ghost" type="button" data-edit-sticker="${escapeHtml(item.id)}" ${saving ? "disabled" : ""}>修改备注</button><button class="button ghost" type="button" data-delete-sticker="${escapeHtml(item.id)}" ${saving ? "disabled" : ""}>移入黑名单</button><button class="button danger" type="button" data-forget-sticker="${escapeHtml(item.id)}" ${saving ? "disabled" : ""}>彻底删除并忘记</button></div>`;
+    : `<div class="sticker-card-actions">${canRetryFav ? `<button class="button ghost" type="button" data-retry-favorite="${escapeHtml(item.id)}" ${saving ? "disabled" : ""}>重试同步</button>` : ""}<button class="button ghost" type="button" data-edit-sticker="${escapeHtml(item.id)}" ${saving ? "disabled" : ""}>修改备注</button><button class="button ghost" type="button" data-trash-sticker="${escapeHtml(item.id)}" ${saving ? "disabled" : ""}>移入回收站</button><button class="button danger" type="button" data-blacklist-sticker="${escapeHtml(item.id)}" ${saving ? "disabled" : ""}>移入黑名单</button></div>`;
+  const badgesHtml = `<div class="sticker-card-badges"><span class="sticker-state ${status.tone}">${escapeHtml(status.label)}</span>${favBadge ? `<span class="sticker-state ${favBadge.tone}">${escapeHtml(favBadge.label)}</span>` : ""}${item.favoriteDescDirty ? '<span class="sticker-state waiting">备注待同步</span>' : ""}</div>`;
   return `<article class="sticker-card ${candidate ? "candidate" : ""}" data-sticker-id="${escapeHtml(item.id)}">
     <div class="sticker-preview">${blacklisted && !item.hasPreview ? `<span class="sticker-preview-placeholder">${item.filesCleanedAt ? "本地文件已清理<br>仍在黑名单中；解除后等下次收到恢复" : "旧记录暂无预览<br>仍保留黑名单和备注"}</span>` : `<img src="${escapeHtml(imageUrl)}" alt="${escapeHtml(description || "待识别表情")}" loading="${candidate ? "eager" : "lazy"}" />`}</div>
     <div class="sticker-card-body">
-      <div class="sticker-card-meta"><span class="sticker-state ${status.tone}">${escapeHtml(status.label)}</span><time>${escapeHtml(formatTime(item.lastSeenAt || item.excludedAt || item.createdAt))}</time></div>
+      <div class="sticker-card-meta">${badgesHtml}<time>${escapeHtml(formatTime(item.lastSeenAt || item.excludedAt || item.createdAt))}</time></div>
       <p>${escapeHtml(description || "等待识别…")}</p>
+      ${favNotes.join("")}
       <small>${escapeHtml(counts)} · ${escapeHtml(item.id)}</small>
       ${actions}
+    </div>
+  </article>`;
+}
+
+function renderTrashStickerCard(item) {
+  const imageUrl = stickerImageUrl(item.id, item.trashedAt || item.id);
+  const saving = Boolean(stickerActionSavingId);
+  const remainDays = Number(item.remainingDays || 0);
+  const remainText = remainDays > 0 ? `剩余 ${remainDays} 天` : "即将到期清理";
+  const cleanup = ({ deleted: "QQ 收藏已清理", absent: "QQ 收藏已核对：不存在", pending: "QQ 收藏待清理", protected: "QQ 收藏冲突保护" })[item.favoriteCleanupStatus] || "待对账清理 QQ 收藏";
+  const sizeHint = Number(item.size || 0) > 0 ? ` · ${formatBytes(item.size)}` : "";
+  return `<article class="sticker-card" data-sticker-id="${escapeHtml(item.id)}">
+    <div class="sticker-preview">${item.hasPreview === false ? '<span class="sticker-preview-placeholder">暂无预览图</span>' : `<img src="${escapeHtml(imageUrl)}" alt="${escapeHtml(item.usage || "回收站表情")}" loading="lazy" />`}</div>
+    <div class="sticker-card-body">
+      <div class="sticker-card-meta"><div class="sticker-card-badges"><span class="sticker-state waiting">回收站</span><span class="sticker-state muted">${escapeHtml(remainText)}</span></div><time>${escapeHtml(formatTime(item.trashedAt))}</time></div>
+      <p>${escapeHtml(item.usage || "暂无备注")}</p>
+      <div class="sticker-favorite-note">到期自动清理：${escapeHtml(formatTime(item.purgeAt))} · ${escapeHtml(cleanup)}</div>
+      <small>${escapeHtml(item.id)}${escapeHtml(sizeHint)}</small>
+      <div class="sticker-card-actions"><button class="button primary" type="button" data-restore-trash="${escapeHtml(item.id)}" ${saving ? "disabled" : ""}>还原</button><button class="button danger" type="button" data-purge-trash="${escapeHtml(item.id)}" ${saving ? "disabled" : ""}>彻底删除</button><button class="button ghost" type="button" data-blacklist-sticker="${escapeHtml(item.id)}" ${saving ? "disabled" : ""}>移入黑名单</button></div>
     </div>
   </article>`;
 }
@@ -1973,8 +2102,8 @@ els.qzoneForm.addEventListener("submit", async (event) => {
 els.stickerGalleryButton.addEventListener("click", () => {
   location.hash = "stickers";
 });
-for (const [button, view] of [[els.stickerLibraryButton, "library"], [els.stickerBlacklistButton, "blacklist"]]) {
-  button.addEventListener("click", () => {
+for (const [button, view] of [[els.stickerLibraryButton, "library"], [els.stickerTrashButton, "trash"], [els.stickerBlacklistButton, "blacklist"]]) {
+  button?.addEventListener("click", () => {
     stickerGalleryView = view;
     stickerEditingId = "";
     stickerEditDraft = "";
@@ -1982,25 +2111,80 @@ for (const [button, view] of [[els.stickerLibraryButton, "library"], [els.sticke
     renderStickerGallery();
   });
 }
+
+async function runStickerGlobalAction(savingKey, progressText, path, body, formatSuccess) {
+  if (stickerActionSavingId) return;
+  stickerActionSavingId = savingKey;
+  setStickerGalleryActionStatus(progressText, "progress");
+  stickerGallerySignature = "";
+  renderStickerGallery();
+  try {
+    const response = await api(path, { method: "POST", body: JSON.stringify(body || {}) });
+    if (response.stickers) state.qq.stickers = { ...response.stickers, labeling: state.qq.stickers?.labeling, curation: state.qq.stickers?.curation };
+    setStickerGalleryActionStatus(formatSuccess(response), "success");
+  } catch (error) {
+    setStickerGalleryActionStatus(`操作失败：${error.message}`, "error");
+  } finally {
+    stickerActionSavingId = "";
+    stickerGallerySignature = "";
+    renderStickerGallery();
+  }
+}
+
+els.reconcileStickerFavoritesButton?.addEventListener("click", () => {
+  void runStickerGlobalAction("reconcile-favorites", "正在执行 QQ 收藏全量镜像对账…", "/api/qq/stickers/favorite/reconcile", {}, (res) => {
+    const r = res.result || {};
+    if (r.circuitBroken) return "对账触发防误清空熔断保护，未执行删除；请检查本地库或 OneBot 返回。";
+    return `全量对账完成：认领 ${Number(r.claimed || 0)} · 补回 ${Number(r.healed || 0)} · 清理未登记 ${Number(r.prunedUnregistered || 0)} · 清理黑名单 ${Number(r.prunedExcluded || 0)}。`;
+  });
+});
+
+els.retryFailedStickersButton?.addEventListener("click", () => {
+  const mirror = state?.qq?.stickers?.favoriteSync || state?.qq?.stickers?.mirror || {};
+  const failedAndRetry = Number(mirror.failed || 0) + Number(mirror.retryWait || 0);
+  const skipped = Number(mirror.skippedUnsupported || 0);
+  let includeSkipped = false;
+  if (failedAndRetry === 0 && skipped > 0) {
+    if (!window.confirm("当前没有失败或等待重试项，是否重新尝试上传此前已跳过的表情？")) return;
+    includeSkipped = true;
+  }
+  void runStickerGlobalAction("retry-failed", "正在将异常表情加入重传队列…", "/api/qq/stickers/favorite/retry-failed", { includeSkipped }, (res) => {
+    const count = Number(res.result?.queuedCount || 0);
+    return count > 0 ? `已将 ${count} 个表情加入 QQ 收藏同步队列。` : "当前没有需要重试的表情。";
+  });
+});
+
+els.emptyStickerTrashButton?.addEventListener("click", () => {
+  if (!Number(state?.qq?.stickers?.trashCount ?? state?.qq?.stickers?.trash?.length ?? 0)) return;
+  if (!window.confirm("清空 7 天回收站？\n\n将立即彻底删除回收站内全部表情的本地副本与记录，不可还原。")) return;
+  void runStickerGlobalAction("empty-trash", "正在清空回收站…", "/api/qq/stickers/trash/empty", {}, (res) =>
+    `已清空回收站，彻底删除 ${Number(res.result?.purgedCount || 0)} 个表情。`);
+});
+
+els.cleanStickerBlacklistExpiredButton?.addEventListener("click", () => {
+  if (!Number(state?.qq?.stickers?.excludedCount || 0)) return;
+  if (!window.confirm("清理超过 30 天且已确认不在 QQ 收藏中的黑名单本地缓存？\n\n黑名单与去重指纹仍保留。")) return;
+  void runStickerGlobalAction("clean-blacklist-expired", "正在清理过期黑名单缓存…", "/api/qq/stickers/blacklist/clean-files", { forceAll: false }, (res) => {
+    const r = res.result || {};
+    return `已清理 ${Number(r.cleanedCount || 0)} 个过期缓存文件，释放 ${formatBytes(r.freedBytes)}。`;
+  });
+});
+
+els.cleanStickerBlacklistQqButton?.addEventListener("click", () => {
+  if (!window.confirm("核对并清理 QQ 收藏中的残留项？\n\n将触发镜像对账，移除不在本地表情库内的 QQ 收藏。")) return;
+  void runStickerGlobalAction("clean-blacklist-qq", "正在核对并清理 QQ 收藏…", "/api/qq/stickers/blacklist/clean-qq-favorites", {}, () =>
+    "QQ 收藏核对与清理完成。");
+});
+
 els.cleanStickerBlacklistFilesButton.addEventListener("click", async () => {
   if (stickerActionSavingId || !Number(state?.qq?.stickers?.excludedCount || 0)) return;
   if (!window.confirm("清理全部黑名单表情的本地文件？\n\n仅删除网关保存的黑名单表情文件，释放空间；黑名单、去重指纹和备注仍保留。QQ 收藏及群消息原图不受影响。\n\n文件删除不可撤销，无法直接恢复。须先解除黑名单，再等下次收到该表情后恢复收录。")) return;
-  stickerActionSavingId = "clean-blacklist-files";
-  setStickerGalleryActionStatus("正在清理黑名单本地文件，黑名单和备注将保留…", "progress");
-  renderStickerGallery();
-  try {
-    const response = await api("/api/qq/stickers/blacklist/clean-files", { method: "POST", body: "{}" });
-    state.qq.stickers = { ...response.stickers, labeling: state.qq.stickers?.labeling, curation: state.qq.stickers?.curation };
+  await runStickerGlobalAction("clean-blacklist-files", "正在清理黑名单本地文件，黑名单和备注将保留…", "/api/qq/stickers/blacklist/clean-files", { forceAll: true }, (response) => {
     const result = response.result || {};
     const summary = `已清理 ${Number(result.cleanedCount || 0)} 个本地文件，释放 ${formatBytes(result.freedBytes)}。黑名单和备注保留。`;
-    setStickerGalleryActionStatus(result.pendingFiles ? `${summary} 仍有 ${Number(result.pendingFiles)} 个文件暂未删除，可稍后再次清理。`
-      : `${summary} 已清理的表情须先解除黑名单，再等下次收到才能恢复。`, result.pendingFiles ? "error" : "success");
-  } catch (error) {
-    setStickerGalleryActionStatus(`清理失败：${error.message}。黑名单仍保留，可稍后重试。`, "error");
-  } finally {
-    stickerActionSavingId = "";
-    renderStickerGallery();
-  }
+    return result.pendingFiles ? `${summary} 仍有 ${Number(result.pendingFiles)} 个文件暂未删除，可稍后再次清理。`
+      : `${summary} 已清理的表情须先解除黑名单，再等下次收到才能恢复。`;
+  });
 });
 els.stickerGalleryGrid.addEventListener("input", (event) => {
   const form = event.target.closest("[data-sticker-edit-form]");
@@ -2030,31 +2214,77 @@ els.stickerGalleryGrid.addEventListener("click", async (event) => {
     renderStickerGallery();
     return;
   }
-  const deleteButton = event.target.closest("[data-delete-sticker]");
+  const retryFavButton = event.target.closest("[data-retry-favorite]");
+  const trashButton = event.target.closest("[data-trash-sticker]");
+  const blacklistButton = event.target.closest("[data-blacklist-sticker]");
+  const restoreTrashButton = event.target.closest("[data-restore-trash]");
+  const purgeTrashButton = event.target.closest("[data-purge-trash]");
   const restoreButton = event.target.closest("[data-restore-sticker]");
   const forgetButton = event.target.closest("[data-forget-sticker]");
-  if (!(deleteButton || restoreButton || forgetButton) || stickerActionSavingId) return;
-  const id = deleteButton?.dataset.deleteSticker || restoreButton?.dataset.restoreSticker || forgetButton?.dataset.forgetSticker;
-  const item = [...(state?.qq?.stickers?.items || []), ...(state?.qq?.stickers?.excludedItems || [])].find((candidate) => candidate.id === id);
+  const targetBtn = retryFavButton || trashButton || blacklistButton || restoreTrashButton || purgeTrashButton || restoreButton || forgetButton;
+  if (!targetBtn || stickerActionSavingId) return;
+
+  const id = retryFavButton?.dataset.retryFavorite || trashButton?.dataset.trashSticker || blacklistButton?.dataset.blacklistSticker
+    || restoreTrashButton?.dataset.restoreTrash || purgeTrashButton?.dataset.purgeTrash
+    || restoreButton?.dataset.restoreSticker || forgetButton?.dataset.forgetSticker;
+  const allStickers = [
+    ...(state?.qq?.stickers?.items || []),
+    ...(state?.qq?.stickers?.trash || state?.qq?.stickers?.trashItems || []),
+    ...(state?.qq?.stickers?.excludedItems || [])
+  ];
+  const item = allStickers.find((candidate) => candidate.id === id);
   if (!item) return;
-  const action = forgetButton ? "forget" : restoreButton ? "restore" : "blacklist";
-  if (action === "forget" && !window.confirm(`彻底删除并忘记这个表情？\n\n${item.usage || item.id}\n\n将清除网关记录、所有去重指纹和表情库副本。下次收到会作为新表情重新识别。群消息原图和 QQ 客户端收藏不受影响。此操作不可撤销。`)) return;
-  if (action === "blacklist" && !window.confirm(`将这个表情移入黑名单？\n\n${item.usage}\n\n保留预览和备注，以后收到也不识别、不入库。可在黑名单中恢复。群消息原图和 QQ 客户端收藏不受影响。`)) return;
-  if (action === "restore" && !item.canRestore && !window.confirm("解除这个表情的黑名单？\n\n本地没有可直接恢复的完整副本。解除后，须等下次收到该表情才能恢复收录。")) return;
+
+  let route = "";
+  let progressMsg = "正在处理…";
+  let doneMsg = () => "操作完成。";
+  if (retryFavButton) {
+    route = `/api/qq/stickers/${encodeURIComponent(id)}/retry-favorite`;
+    progressMsg = "正在触发 QQ 收藏重试同步…";
+    doneMsg = () => "已触发单张重试同步。";
+  } else if (trashButton) {
+    if (!window.confirm(`将这个表情移入 7 天回收站？\n\n${item.usage || item.id}\n\n移入后将从表情库移除并在对账时清理 QQ 收藏；7 天内可在「回收站 (7天)」随时还原。`)) return;
+    route = `/api/qq/stickers/${encodeURIComponent(id)}/delete`;
+    progressMsg = "正在移入 7 天回收站…";
+    doneMsg = () => "已移入 7 天回收站，7 天内可随时还原。";
+  } else if (blacklistButton) {
+    if (!window.confirm(`将这个表情移入黑名单？\n\n${item.usage || item.id}\n\n保留预览和备注，以后收到也不识别、不入库，并自动清理 QQ 收藏。可在黑名单中恢复。`)) return;
+    route = `/api/qq/stickers/${encodeURIComponent(id)}/blacklist`;
+    progressMsg = "正在移入黑名单…";
+    doneMsg = () => "已移入黑名单，以后不再自动收录，可随时恢复。";
+  } else if (restoreTrashButton) {
+    route = `/api/qq/stickers/trash/${encodeURIComponent(id)}/restore`;
+    progressMsg = "正在从回收站还原…";
+    doneMsg = () => `已还原回表情库并加入 QQ 收藏同步队列，${agentName()}可再次使用。`;
+  } else if (purgeTrashButton) {
+    if (!window.confirm(`彻底删除这个表情？\n\n${item.usage || item.id}\n\n将立即删除网关记录、去重指纹和本地文件，不可还原。`)) return;
+    route = `/api/qq/stickers/trash/${encodeURIComponent(id)}/purge`;
+    progressMsg = "正在彻底删除…";
+    doneMsg = () => "已从回收站彻底删除。";
+  } else if (forgetButton) {
+    if (!window.confirm(`彻底删除并忘记这个表情？\n\n${item.usage || item.id}\n\n将清除网关记录、所有去重指纹和表情库副本。下次收到会作为新表情重新识别。此操作不可撤销。`)) return;
+    route = `/api/qq/stickers/${encodeURIComponent(id)}/forget`;
+    progressMsg = "正在彻底删除并忘记…";
+    doneMsg = () => "已彻底忘记所有指纹；下次收到会重新识别入库。";
+  } else if (restoreButton) {
+    if (!item.canRestore && !window.confirm("解除这个表情的黑名单？\n\n本地没有可直接恢复的完整副本。解除后，须等下次收到该表情才能恢复收录。")) return;
+    route = `/api/qq/stickers/${encodeURIComponent(id)}/restore`;
+    progressMsg = "正在移出黑名单…";
+    doneMsg = (result) => result.result?.restored ? `已恢复到表情库并重新同步 QQ 收藏，${agentName()}可再次使用。` : "已解除黑名单；没有可直接恢复的完整副本，下次收到该表情后才能恢复收录。";
+  }
+
   stickerActionSavingId = id;
-  setStickerGalleryActionStatus(action === "forget" ? "正在彻底删除并忘记…" : action === "restore" ? "正在移出黑名单…" : "正在移入黑名单…", "progress");
+  setStickerGalleryActionStatus(progressMsg, "progress");
   stickerGallerySignature = "";
   renderStickerGallery();
   try {
-    const result = await api(`/api/qq/stickers/${encodeURIComponent(id)}/${action}`, { method: "POST", body: "{}" });
-    state.qq.stickers = { ...result.stickers, labeling: state.qq.stickers?.labeling, curation: state.qq.stickers?.curation };
+    const result = await api(route, { method: "POST", body: "{}" });
+    if (result.stickers) state.qq.stickers = { ...result.stickers, labeling: state.qq.stickers?.labeling, curation: state.qq.stickers?.curation };
     if (stickerEditingId === id) {
       stickerEditingId = "";
       stickerEditDraft = "";
     }
-    setStickerGalleryActionStatus(action === "forget" ? "已彻底忘记所有指纹；下次收到会重新识别入库。QQ 客户端收藏未改动。"
-      : action === "restore" ? result.result?.restored ? `已恢复到表情库，${agentName()}可再次使用。` : "已解除黑名单；没有可直接恢复的完整副本，下次收到该表情后才能恢复收录。"
-      : "已移入黑名单，预览和备注保留；以后不再自动收录，可随时恢复。", "success");
+    setStickerGalleryActionStatus(doneMsg(result), "success");
   } catch (error) {
     setStickerGalleryActionStatus(`操作失败：${error.message}`, "error");
   } finally {

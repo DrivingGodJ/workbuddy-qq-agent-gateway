@@ -490,7 +490,10 @@ export class OneBotClient {
   }
 
   async addCustomFace(file) {
-    const result = await this.request("/add_custom_face", { file: String(file) });
+    const result = await this.request("/add_custom_face", { file: String(file) }, {
+      longRunning: true,
+      timeoutMs: 45_000
+    });
     return {
       emojiId: String(result.data?.emoji_id || result.data || "").trim() || null,
       body: result.body
@@ -546,12 +549,41 @@ export class OneBotClient {
     });
   }
 
-  async commentQzone({ uin, tid, content }) {
-    return this.requestQzone("/comment_qzone", {
-      target_uin: requireNumericQqId(uin, "user id"),
-      tid: String(tid || ""),
-      content: String(content || "")
-    });
+  async commentQzone({ uin, tid, content, commentId = "", commentUin = "", replyUin = "", replyName = "" }) {
+    const targetUin = requireNumericQqId(uin, "user id");
+    const feedTid = String(tid || "");
+    const text = String(content || "");
+    const replyCommentId = String(commentId || "").trim();
+    if (!replyCommentId) {
+      return this.requestQzone("/comment_qzone", {
+        target_uin: targetUin,
+        tid: feedTid,
+        content: text
+      });
+    }
+    const payload = {
+      target_uin: targetUin,
+      tid: feedTid,
+      content: text,
+      comment_id: replyCommentId
+    };
+    const normalizedCommentUin = String(commentUin || "").trim();
+    if (/^\d{5,14}$/.test(normalizedCommentUin)) payload.comment_uin = Number(normalizedCommentUin);
+    const normalizedReplyUin = String(replyUin || "").trim();
+    if (/^\d{5,14}$/.test(normalizedReplyUin)) payload.reply_uin = Number(normalizedReplyUin);
+    const normalizedReplyName = String(replyName || "").trim();
+    if (normalizedReplyName) payload.reply_name = normalizedReplyName;
+    try {
+      return await this.requestQzone("/comment_qzone", payload);
+    } catch (error) {
+      if (!isQzoneCommentParamError(error)) throw error;
+      const fallbackContent = normalizedReplyName ? `回复 ${normalizedReplyName}：${text}` : text;
+      return this.requestQzone("/comment_qzone", {
+        target_uin: targetUin,
+        tid: feedTid,
+        content: fallbackContent
+      });
+    }
   }
 
   async requestQzone(path, body) {
@@ -559,6 +591,9 @@ export class OneBotClient {
     if (result.body?.retcode != null && Number(result.body.retcode) !== 0) {
       const error = new Error(result.body?.wording || result.body?.message || `QQ 空间请求失败 (${result.body.retcode})`);
       error.code = "QZONE_ACTION_FAILED";
+      error.status = result.status;
+      error.body = result.body;
+      error.retcode = result.body.retcode;
       throw error;
     }
     return result;
@@ -666,6 +701,14 @@ function requestJsonOverNodeHttp(url, { method = "POST", headers = {}, body = nu
 function normalizeTimeout(value, fallback) {
   const parsed = Number(value);
   return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallback;
+}
+
+function isQzoneCommentParamError(error) {
+  if (!error) return false;
+  if (Number(error.status) === 400) return true;
+  if (Number(error.retcode ?? error.body?.retcode) === -10004) return true;
+  const detail = [error.message, error.body?.wording, error.body?.message].filter(Boolean).join(" ");
+  return /-10004|参数错误|invalid param|bad request/iu.test(detail);
 }
 
 const EXPIRED_ONEBOT_PATTERN = /expired|not.?found|deleted|no such|不存在|已过期|过期|失效|已删除|已撤回|无法找到/iu;

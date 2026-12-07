@@ -292,6 +292,12 @@ public actor GatewayAPIClient {
 
     // MARK: - Stickers
 
+    private struct StickerEmptyBody: Encodable {}
+
+    private struct StickerStateEnvelope: Decodable {
+        let stickers: StickerCollectionState
+    }
+
     public func fetchStickers() async throws -> StickerCollectionState {
         try await get("/api/qq/stickers")
     }
@@ -312,29 +318,54 @@ public actor GatewayAPIClient {
 
     public func updateStickerUsage(id: String, usage: String) async throws -> StickerCollectionState {
         struct Body: Encodable { let usage: String }
-        struct Envelope: Decodable { let stickers: StickerCollectionState }
-        let res: Envelope = try await post("/api/qq/stickers/\(encoded(id))/update", body: Body(usage: usage))
+        let res: StickerStateEnvelope = try await post("/api/qq/stickers/\(encoded(id))/update", body: Body(usage: usage))
         return res.stickers
     }
 
     public func performStickerAction(id: String, action: String) async throws -> StickerCollectionState {
-        struct Empty: Encodable {}
-        struct Envelope: Decodable { let stickers: StickerCollectionState }
-        let res: Envelope = try await post("/api/qq/stickers/\(encoded(id))/\(encoded(action))", body: Empty())
+        let res: StickerStateEnvelope = try await post("/api/qq/stickers/\(encoded(id))/\(encoded(action))", body: StickerEmptyBody())
         return res.stickers
     }
 
-    public func cleanStickerBlacklistFiles() async throws -> StickerCollectionState {
-        struct Empty: Encodable {}
-        struct Envelope: Decodable { let stickers: StickerCollectionState }
-        let res: Envelope = try await post("/api/qq/stickers/blacklist/clean-files", body: Empty())
+    public func reconcileStickerFavorites() async throws -> StickerCollectionState {
+        let res: StickerStateEnvelope = try await post("/api/qq/stickers/favorite/reconcile", body: StickerEmptyBody(), timeoutInterval: 60)
+        return res.stickers
+    }
+
+    public func retryFailedStickerFavorites(includeSkipped: Bool = false) async throws -> StickerCollectionState {
+        struct Body: Encodable { let includeSkipped: Bool }
+        let res: StickerStateEnvelope = try await post("/api/qq/stickers/favorite/retry-failed", body: Body(includeSkipped: includeSkipped))
+        return res.stickers
+    }
+
+    public func retryStickerFavorite(id: String) async throws -> StickerCollectionState {
+        let res: StickerStateEnvelope = try await post("/api/qq/stickers/\(encoded(id))/retry-favorite", body: StickerEmptyBody())
+        return res.stickers
+    }
+
+    public func restoreTrashedSticker(id: String) async throws -> StickerCollectionState {
+        let res: StickerStateEnvelope = try await post("/api/qq/stickers/trash/\(encoded(id))/restore", body: StickerEmptyBody())
+        return res.stickers
+    }
+
+    public func purgeTrashedSticker(id: String) async throws -> StickerCollectionState {
+        let res: StickerStateEnvelope = try await post("/api/qq/stickers/trash/\(encoded(id))/purge", body: StickerEmptyBody())
+        return res.stickers
+    }
+
+    public func emptyStickerTrash() async throws -> StickerCollectionState {
+        let res: StickerStateEnvelope = try await post("/api/qq/stickers/trash/empty", body: StickerEmptyBody())
+        return res.stickers
+    }
+
+    public func cleanStickerBlacklistFiles(forceAll: Bool = true) async throws -> StickerCollectionState {
+        struct Body: Encodable { let forceAll: Bool }
+        let res: StickerStateEnvelope = try await post("/api/qq/stickers/blacklist/clean-files", body: Body(forceAll: forceAll))
         return res.stickers
     }
 
     public func cleanStickerBlacklistFavorites() async throws -> StickerCollectionState {
-        struct Empty: Encodable {}
-        struct Envelope: Decodable { let stickers: StickerCollectionState }
-        let res: Envelope = try await post("/api/qq/stickers/blacklist/clean-qq-favorites", body: Empty())
+        let res: StickerStateEnvelope = try await post("/api/qq/stickers/blacklist/clean-qq-favorites", body: StickerEmptyBody(), timeoutInterval: 60)
         return res.stickers
     }
 
@@ -419,8 +450,11 @@ public actor GatewayAPIClient {
         return try decodeResponse(data: data, response: response)
     }
 
-    private func post<Body: Encodable, T: Decodable>(_ path: String, body: Body) async throws -> T {
+    private func post<Body: Encodable, T: Decodable>(_ path: String, body: Body, timeoutInterval: TimeInterval? = nil) async throws -> T {
         var request = makeRequest(path: path, method: "POST", authorized: true)
+        if let timeoutInterval {
+            request.timeoutInterval = timeoutInterval
+        }
         request.httpBody = try JSONEncoder().encode(body)
         let (data, response) = try await performData(request)
         return try decodeResponse(data: data, response: response)

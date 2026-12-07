@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { createLiveConversationTools } from "../src/qq/live-conversation.js";
 import { OneBotClient } from "../src/qq/onebot-client.js";
-import { QzoneCoordinator, normalizeFeeds, parseQzoneFeedHtml } from "../src/qq/qzone-coordinator.js";
-import { QzoneStore } from "../src/qq/qzone-store.js";
+import { QzoneCoordinator, normalizeFeeds, parseEngagementDecisions, parseQzoneFeedHtml } from "../src/qq/qzone-coordinator.js";
+import { QzoneStore, reconcileLocalBotPosts } from "../src/qq/qzone-store.js";
 
 test("parseQzoneFeedHtml & normalizeFeeds extract text, images, likes, friend & bot comments, and drop ads", () => {
   const sampleHtml = `
@@ -188,6 +189,335 @@ test("QzoneCoordinator.refreshTodayFeeds pulls today items and filters previous 
     const refreshed = await coordinator.refreshTodayFeeds();
     assert.equal(refreshed.todayFeeds.length, 1);
     assert.equal(refreshed.todayFeeds[0].tid, "today_feed_1");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("parseQzoneFeedHtml & normalizeFeeds keep pure-image / no-text feeds clean without chrome leakage", () => {
+  const emptyInfoHtml = `
+    <div class="f-single">
+      <div class="f-single-top"><div class="f-user-info"><a class="f-name">好友A</a><span>12:00</span></div></div>
+      <div class="f-info"></div>
+      <div class="f-ct"><div class="img-box"><img src="https://photo.store.qq.com/pure1.jpg" /></div></div>
+      <div class="f-op-wrap"><a href="javascript:;">赞</a><a href="javascript:;">评论</a><a href="javascript:;">转发</a></div>
+      <div class="f-like-list f-like _likeInfo" likeinfo="2"><div class="user-list">张三、李四 等觉得很赞</div></div>
+      <div class="mod-comments"><ul><li class="comments-item" data-type="commentroot" data-tid="1" data-uin="100000003"><div class="comments-content"><a class="nickname">小明</a> : 好看</div></li></ul></div>
+    </div>
+  `;
+  const parsedWithEmptyInfo = parseQzoneFeedHtml(emptyInfoHtml, { agentQqId: "100000002" });
+  assert.equal(parsedWithEmptyInfo.hasHtmlCard, true);
+  assert.equal(parsedWithEmptyInfo.bodyText, "");
+  assert.equal(parsedWithEmptyInfo.imageCount, 1);
+  assert.deepEqual(parsedWithEmptyInfo.imageUrls, ["https://photo.store.qq.com/pure1.jpg"]);
+
+  const noInfoHtml = `
+    <div class="f-single">
+      <div class="f-single-top"><div class="f-user-info"><a class="f-name">好友B</a><span>13:00</span></div></div>
+      <div class="f-ct"><div class="img-box"><img src="https://photo.store.qq.com/pure2.jpg" /></div></div>
+      <div class="f-detail"><a href="javascript:;">来自 iPhone</a></div>
+      <div class="f-op-wrap"><a href="javascript:;">赞</a><a href="javascript:;">评论</a><a href="javascript:;">转发</a></div>
+      <div class="f-like-list f-like"><div class="user-list">王五、赵六 等觉得很赞</div></div>
+    </div>
+  `;
+  const parsedNoInfo = parseQzoneFeedHtml(noInfoHtml, { agentQqId: "100000002" });
+  assert.equal(parsedNoInfo.hasHtmlCard, true);
+  assert.equal(parsedNoInfo.bodyText, "");
+  assert.equal(parsedNoInfo.imageCount, 1);
+
+  const normalized = normalizeFeeds([
+    { uin: 100000001, key: "pure_1", nickname: "好友A", time: 1_795_514_400, html: emptyInfoHtml },
+    { uin: 100000003, key: "pure_2", nickname: "好友B", time: 1_795_514_500, html: noInfoHtml },
+    { uin: 100000004, key: "plain_1", nickname: "好友C", time: 1_795_514_600, content: "纯文本内容 <b>加粗</b>" }
+  ], { agentQqId: "100000002" });
+  assert.equal(normalized[0].text, "");
+  assert.equal(normalized[1].text, "");
+  assert.equal(normalized[2].text, "纯文本内容 加粗");
+});
+
+test("QzoneCoordinator.publish uses server tid when available and QzoneStore reconciles local_* duplicates", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "qzone-reconcile-"));
+  let currentNow = new Date("2026-11-24T12:00:00+08:00");
+  try {
+    const filePath = join(dir, "qzone.json");
+    const store = new QzoneStore({
+      filePath,
+      clock: () => currentNow,
+      agentQqId: "100000002",
+      agentNameProvider: () => "老代"
+    });
+    await store.init();
+
+    // 1. Server returns real tid -> no local_* duplicate created
+    const oneBotWithTid = new OneBotClient({
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ status: "ok", retcode: 0, data: { tid: "real_tid_100" } })
+      })
+    });
+    const coordinator = new QzoneCoordinator({ store, oneBot: oneBotWithTid, clock: () => currentNow });
+    await coordinator.publish({ content: "带真实tid的说说", images: [] });
+    let state = store.publicState();
+    assert.equal(state.todayFeeds.length, 1);
+    assert.equal(state.todayFeeds[0].tid, "real_tid_100");
+
+    // 2. Fallback local_* bot post reconciles with scanned real bot post (whitespace/[图片]/truncated prefix)
+    await store.recordBotPost({ content: "今天在校园拍到超好看的晚霞\n心情很好", imageCount: 1 });
+    currentNow = new Date("2026-11-24T12:01:00+08:00");
+    // Rapid duplicate local_* within 2 minutes collapses cleanly
+    await store.recordBotPost({ content: "今天在校园拍到超好看的晚霞 心情很好", imageCount: 1 });
+    assert.equal(store.publicState().todayFeeds.filter((f) => f.tid.startsWith("local_")).length, 1);
+
+    await store.recordScannedFeeds([
+      {
+        id: "100000002:real_tid_200",
+        uin: "100000002",
+        tid: "real_tid_200",
+        nickname: "老代",
+        timeMs: Date.parse("2026-11-24T12:02:00+08:00"),
+        text: "今天在校园拍到超好看的晚霞... [图片]",
+        imageCount: 1,
+        imageUrls: ["https://photo.store.qq.com/sunset.jpg"],
+        likeCount: 5,
+        isBotPost: true,
+        comments: [{ id: "100000003:1:0", uin: "100000003", nickname: "小明", content: "真好看", isBot: false }]
+      }
+    ]);
+    state = store.publicState();
+    assert.equal(state.todayFeeds.length, 2);
+    const merged = state.todayFeeds.find((f) => f.tid === "real_tid_200");
+    assert.ok(merged);
+    assert.equal(merged.likeCount, 5);
+    assert.deepEqual(merged.imageUrls, ["https://photo.store.qq.com/sunset.jpg"]);
+    assert.equal(merged.comments.length, 1);
+    assert.equal(merged.text, "今天在校园拍到超好看的晚霞\n心情很好");
+    assert.equal(state.todayFeeds.some((f) => f.tid.startsWith("local_")), false);
+
+    // 3. init() also reconciles stale local_* entries persisted on disk
+    const rawOnDisk = JSON.parse(await readFile(filePath, "utf8"));
+    rawOnDisk.todayFeeds.push({
+      id: "100000002:local_99999",
+      uin: "100000002",
+      tid: "local_99999",
+      nickname: "老代",
+      timeMs: Date.parse("2026-11-24T12:00:30+08:00"),
+      text: "带真实tid的说说",
+      isBotPost: true,
+      dayKey: "2026-11-24",
+      comments: [{ id: "c:local", uin: "100000005", nickname: "小红", content: "赞", isBot: false }]
+    });
+    await writeFile(filePath, JSON.stringify(rawOnDisk, null, 2));
+    const reloadedStore = new QzoneStore({ filePath, clock: () => currentNow, agentQqId: "100000002" });
+    await reloadedStore.init();
+    const reloaded = reloadedStore.publicState();
+    assert.equal(reloaded.todayFeeds.filter((f) => f.tid.startsWith("local_")).length, 0);
+    assert.equal(reloaded.todayFeeds.find((f) => f.tid === "real_tid_100").comments.length, 1);
+    assert.equal(reconcileLocalBotPosts([], "100000002").length, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("parseQzoneFeedHtml detects replies to bot comments, readUnseenFeeds restricts replies to page 1, and replies obey cap & -10004 fallback", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "qzone-replies-"));
+  const fixedNow = new Date("2026-11-24T18:30:00+08:00");
+  try {
+    const friendFeedHtml = `
+      <div class="f-info">周末去爬山</div>
+      <div class="f-ct"><div class="img-box"><img src="https://photo.store.qq.com/hill.jpg" /></div></div>
+      <div class="mod-comments"><ul>
+        <li class="comments-item bor3" data-type="commentroot" data-tid="10" data-uin="100000002" data-nick="老代">
+          <div class="comments-item-bd"><div class="comments-content"><a class="nickname">老代</a> : 注意防晒<div class="comments-op"><span class="state">18:00</span></div></div></div>
+          <div class="mod-comments-sub"><ul>
+            <li class="comments-item bor3" data-type="replyroot" data-tid="11" data-uin="100000003" data-nick="小明">
+              <div class="comments-item-bd"><div class="comments-content"><a class="nickname">小明</a> 回复 <a href="https://user.qzone.qq.com/100000002" link="nameCard_100000002">老代</a> : 收到啦<div class="comments-op"><span class="state">18:05</span></div></div></div>
+            </li>
+            <li class="comments-item bor3" data-type="replyroot" data-tid="12" data-uin="100000004" data-nick="小红">
+              <div class="comments-item-bd"><div class="comments-content"><a class="nickname">小红</a> 回复 <a href="https://user.qzone.qq.com/100000003" link="nameCard_100000003">小明</a> : 我也去<div class="comments-op"><span class="state">18:06</span></div></div></div>
+            </li>
+            <li class="comments-item bor3" data-type="replyroot" data-tid="13" data-uin="100000005" data-nick="阿强">
+              <div class="comments-item-bd"><div class="comments-content"><a class="nickname">阿强</a> : 没写回复前缀但在bot楼下<div class="comments-op"><span class="state">18:07</span></div></div></div>
+            </li>
+          </ul></div>
+        </li>
+      </ul></div>
+    `;
+    const parsed = parseQzoneFeedHtml(friendFeedHtml, { agentQqId: "100000002" });
+    assert.equal(parsed.comments.length, 4);
+    assert.equal(parsed.comments[0].isBot, true);
+    assert.equal(parsed.comments[0].commentTid, "10");
+    assert.equal(parsed.comments[1].repliesToBot, true);
+    assert.equal(parsed.comments[1].replyToUin, "100000002");
+    assert.equal(parsed.comments[1].parentCommentId, parsed.comments[0].id);
+    assert.equal(parsed.comments[2].repliesToBot, false);
+    assert.equal(parsed.comments[2].replyToUin, "100000003");
+    assert.equal(parsed.comments[3].repliesToBot, true);
+
+    const botPostHtml = `
+      <div class="f-info">今天发个自拍</div>
+      <div class="mod-comments"><ul>
+        <li class="comments-item bor3" data-type="commentroot" data-tid="20" data-uin="100000003" data-nick="小明">
+          <div class="comments-item-bd"><div class="comments-content"><a class="nickname">小明</a> : 帅气<div class="comments-op"><span class="state">18:10</span></div></div></div>
+        </li>
+      </ul></div>
+    `;
+
+    const store = new QzoneStore({
+      filePath: join(dir, "qzone.json"),
+      clock: () => fixedNow,
+      agentQqId: "100000002",
+      agentNameProvider: () => "老代"
+    });
+    await store.init();
+    // Mark checkpoint before feed times, and mark friendFeed already seen (timeMs older than since to also test seen older feed!)
+    const sinceMs = Date.parse("2026-11-24T18:20:00+08:00");
+    await store.markFeeds(["100000001:friend_tid_1"], { newestFeed: { id: "100000001:friend_tid_1", timeMs: sinceMs } });
+
+    const commentCalls = [];
+    const oneBot = new OneBotClient({
+      fetchImpl: async (url, request) => {
+        const body = JSON.parse(request.body);
+        if (url.endsWith("/get_qzone_feeds")) {
+          if (body.page_num === 1) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                retcode: 0,
+                data: {
+                  has_more: true,
+                  feeds: [
+                    { uin: 100000002, key: "bot_tid_1", nickname: "老代", time: Math.floor(Date.parse("2026-11-24T18:25:00+08:00") / 1000), html: botPostHtml },
+                    { uin: 100000001, key: "friend_tid_1", nickname: "好友A", time: Math.floor(Date.parse("2026-11-24T18:22:00+08:00") / 1000), html: friendFeedHtml }
+                  ]
+                }
+              })
+            };
+          }
+          // Page 2 contains a reply-to-bot comment that MUST NOT emit newRepliesToBot
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              retcode: 0,
+              data: {
+                has_more: false,
+                feeds: [
+                  { uin: 100000001, key: "friend_page2_seen", nickname: "好友P2", time: Math.floor(Date.parse("2026-11-24T17:00:00+08:00") / 1000), html: friendFeedHtml }
+                ]
+              }
+            })
+          };
+        }
+        if (url.endsWith("/comment_qzone")) {
+          commentCalls.push(body);
+          if (body.comment_id) {
+            return { ok: false, status: 400, json: async () => ({ status: "failed", retcode: -10004, wording: "参数错误" }) };
+          }
+          return { ok: true, status: 200, json: async () => ({ status: "ok", retcode: 0 }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ status: "ok", retcode: 0 }) };
+      }
+    });
+
+    const coordinator = new QzoneCoordinator({ store, oneBot, clock: () => fixedNow });
+    const scanResult = await coordinator.readUnseenFeeds();
+    assert.equal(scanResult.fresh.length, 2);
+    const resurfacedFriend = scanResult.fresh.find((f) => f.tid === "friend_tid_1");
+    const resurfacedBotPost = scanResult.fresh.find((f) => f.tid === "bot_tid_1");
+    assert.equal(resurfacedFriend.reviewReason, "reply_to_bot");
+    assert.equal(resurfacedFriend.newRepliesToBot.length, 2);
+    assert.equal(resurfacedFriend.imageCount, 1);
+    assert.equal(resurfacedBotPost.reviewReason, "reply_to_bot");
+    assert.equal(resurfacedBotPost.isBotPost, true);
+    assert.equal(resurfacedBotPost.newRepliesToBot.length, 1);
+    // Page 2 feed must not emit newRepliesToBot or observedReplyKeys
+    assert.equal(scanResult.fresh.some((f) => f.tid === "friend_page2_seen"), false);
+    assert.equal(scanResult.observedReplyKeys.some((k) => k.includes("friend_page2_seen")), false);
+
+    // live-conversation read_qzone_feeds exposes full feed + newRepliesToBot and preserves qzoneFeeds for image fetch
+    const liveStore = {
+      snapshot: () => ({ pendingMessages: [], agentConfig: { calendarRemindersEnabled: false } }),
+      assertReplyEnabled() {}
+    };
+    const scheduledTools = createLiveConversationTools({
+      store: liveStore,
+      targetId: "20001",
+      targetType: "group",
+      oneBot,
+      qzone: coordinator,
+      qzoneActions: {
+        readFeeds: async () => ({ pageNum: 1, hasMore: false, feeds: scanResult.fresh }),
+        engageFeed: async ({ feed, type, content, replyToCommentId }) => {
+          const parsedActions = parseEngagementDecisions(JSON.stringify({
+            actions: [{ type, uin: feed.uin, tid: feed.tid, content, ...(replyToCommentId ? { replyToCommentId } : {}) }]
+          }), [feed]);
+          return coordinator.executeEngagement(parsedActions[0], "group:20001", () => {}, feed);
+        }
+      },
+      scheduledTask: true,
+      fetchImpl: async () => new Response(Buffer.from("iVBORw0KGgo=", "base64"), { status: 200, headers: { "content-type": "image/png" } }),
+      security: {}
+    });
+
+    const readRes = await scheduledTools.liveTool("read_qzone_feeds", {}, {});
+    const readData = JSON.parse(readRes.content[0].text);
+    assert.match(readData.note, /newRepliesToBot/);
+    assert.match(readData.note, /reply_to_comment_id/);
+    const friendItem = readData.feeds.find((f) => f.tid === "friend_tid_1");
+    assert.equal(friendItem.text, "周末去爬山");
+    assert.equal(friendItem.imageCount, 1);
+    assert.equal(friendItem.hasImages, true);
+    assert.equal(friendItem.newRepliesToBot.length, 2);
+
+    // read_qzone_feed_images works on the re-surfaced feed!
+    const imgRes = await scheduledTools.liveTool("read_qzone_feed_images", { uin: "100000001", tid: "friend_tid_1" }, {});
+    assert.equal(imgRes.isError, false);
+
+    // engage_qzone_feed with reply_to_comment_id tries comment_id then falls back ONCE to "回复 小明：..."
+    const replyRes = await scheduledTools.liveTool("engage_qzone_feed", {
+      type: "comment",
+      uin: "100000001",
+      tid: "friend_tid_1",
+      content: "一起爬呀",
+      reply_to_comment_id: resurfacedFriend.newRepliesToBot[0].id
+    }, {});
+    assert.equal(replyRes.isError, false);
+    assert.equal(commentCalls.length, 2);
+    assert.equal(commentCalls[0].comment_id, "10");
+    assert.equal(commentCalls[0].reply_uin, 100000003);
+    assert.equal(commentCalls[0].reply_name, "小明");
+    assert.equal(commentCalls[1].comment_id, undefined);
+    assert.equal(commentCalls[1].content, "回复 小明：一起爬呀");
+
+    // Re-scan after marking seen replies must not re-surface the same replies
+    await store.markSeenReplies(scanResult.observedReplyKeys);
+    const secondScan = await coordinator.readUnseenFeeds();
+    assert.equal(secondScan.fresh.length, 0);
+
+    // Enforce max 3 bot comments/replies per feed
+    await store.claimAction("reply:100000001:friend_tid_1:c2", "comment", { target: "group:20001" });
+    await store.finishAction("reply:100000001:friend_tid_1:c2", { status: "done" });
+    await store.claimAction("reply:100000001:friend_tid_1:c3", "comment", { target: "group:20001" });
+    await store.finishAction("reply:100000001:friend_tid_1:c3", { status: "done" });
+    assert.equal(store.countFeedReplyActions("100000001", "friend_tid_1"), 3);
+
+    const cappedAction = await coordinator.executeEngagement({
+      type: "comment",
+      uin: "100000001",
+      tid: "friend_tid_1",
+      content: "第四条",
+      replyToCommentId: "100000005:13:3",
+      commentId: "13",
+      replyName: "阿强"
+    }, "group:20001", () => {}, resurfacedFriend);
+    assert.equal(cappedAction.status, "rejected");
+    assert.equal(cappedAction.reason, "reply_limit_reached");
+
+    // Verify qq-mcp-stdio.mjs schema exposes reply_to_comment_id
+    const stdioSource = await readFile(new URL("../modules/workbuddy-agent/qq-mcp-stdio.mjs", import.meta.url), "utf8");
+    assert.match(stdioSource, /reply_to_comment_id/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

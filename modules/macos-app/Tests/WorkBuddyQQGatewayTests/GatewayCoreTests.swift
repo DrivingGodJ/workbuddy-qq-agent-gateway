@@ -1129,4 +1129,218 @@ struct GatewayCoreTests {
         try await Task.sleep(for: .milliseconds(120))
         #expect(appState.streamedStateRevision == revAfterMerge)
     }
+
+    @Test("StickerCollectionState decodes mirror sync summary, all favoriteStatus variants, and 7-day trash")
+    func stickerCollectionMirrorAndTrashDecoding() throws {
+        let json = """
+        {
+          "total": 7,
+          "collectionLimit": 110,
+          "collectionFull": false,
+          "ready": 7,
+          "awaitingAi": 0,
+          "awaitingCommit": 0,
+          "needsReview": 0,
+          "favoritePending": 5,
+          "cleanupPending": 1,
+          "excludedCount": 1,
+          "trashCount": 1,
+          "trashRetentionDays": 7,
+          "strictMirrorAutoPruneRemote": true,
+          "favoriteSync": {
+            "total": 7,
+            "synced": 2,
+            "added": 2,
+            "pending": 1,
+            "syncing": 1,
+            "retryWait": 1,
+            "failed": 1,
+            "skippedUnsupported": 1,
+            "marketNative": 1,
+            "trashed": 1,
+            "blacklisted": 1,
+            "reconciling": true,
+            "oneBotOnline": true,
+            "lastReconcileAt": "2026-12-07T01:00:00.000Z",
+            "lastReconcileReason": "manual",
+            "lastReconcileSummary": {
+              "claimed": 2,
+              "healed": 1,
+              "descSynced": 1,
+              "prunedExcluded": 1,
+              "prunedUnregistered": 3,
+              "failed": 0,
+              "skippedProtected": 5,
+              "skippedAmbiguous": 0,
+              "trashPurged": 1,
+              "blacklistFilesCleaned": 0,
+              "circuitBroken": false
+            },
+            "nextScheduledRetryAt": "2026-12-07T01:05:00.000Z",
+            "lastError": null,
+            "circuitBroken": false,
+            "circuitBreakerReason": null
+          },
+          "trash": [
+            {
+              "id": "st_trash00000001",
+              "usage": "误删测试表情",
+              "trashedAt": "2026-12-06T01:00:00.000Z",
+              "purgeAt": "2026-12-13T01:00:00.000Z",
+              "remainingMs": 518400000,
+              "remainingDays": 6,
+              "reason": "manual",
+              "previousFavoriteStatus": "added",
+              "favoriteCleanupStatus": "deleted",
+              "favoriteCleanupError": null,
+              "size": 102400,
+              "mimeType": "image/gif",
+              "hasPreview": true,
+              "canRestore": true
+            }
+          ],
+          "excludedItems": [
+            {
+              "id": "st_excl00000001",
+              "reason": "manual",
+              "excludedAt": "2026-12-01T00:00:00.000Z",
+              "autoCleanPreviewAt": "2026-12-31T00:00:00.000Z",
+              "favoriteCleanupStatus": "absent",
+              "favoriteCleanupCheckedAt": "2026-12-07T01:00:00.000Z",
+              "hasPreview": true,
+              "canRestore": true
+            }
+          ],
+          "items": [
+            {
+              "id": "st_111111111111",
+              "usage": "开心点赞",
+              "favoriteStatus": "added",
+              "favoriteEmojiId": "emoji_1",
+              "favoriteOptimizedMd5": "0123456789abcdef0123456789abcdef",
+              "favoriteOptimizedSize": 1800000,
+              "favoriteAutoHealCount": 2,
+              "favoriteDescDirty": false,
+              "size": 5800000,
+              "mimeType": "image/gif"
+            },
+            {
+              "id": "st_222222222222",
+              "usage": "兼容已同步",
+              "favoriteStatus": "synced"
+            },
+            {
+              "id": "st_333333333333",
+              "usage": "待上传",
+              "favoriteStatus": "pending"
+            },
+            {
+              "id": "st_444444444444",
+              "usage": "上传中",
+              "favoriteStatus": "syncing"
+            },
+            {
+              "id": "st_555555555555",
+              "usage": "退避重试中",
+              "favoriteStatus": "retry_wait",
+              "favoriteError": "OneBot 暂时超时",
+              "favoriteRetryCount": 2,
+              "favoriteNextRetryAt": "2026-12-07T01:05:00.000Z"
+            },
+            {
+              "id": "st_666666666666",
+              "usage": "失败表情",
+              "favoriteStatus": "failed",
+              "favoriteError": "远程拒绝上传",
+              "favoriteErrorCode": "REMOTE_REJECTED",
+              "favoriteRetryCount": 5
+            },
+            {
+              "id": "st_777777777777",
+              "usage": "超大动图",
+              "favoriteStatus": "skipped_unsupported",
+              "favoriteError": "压缩后仍超过 4.5 MB",
+              "favoriteErrorCode": "FILE_TOO_LARGE"
+            },
+            {
+              "id": "st_888888888888",
+              "usage": "商城表情",
+              "favoriteStatus": "market_native",
+              "isMarketEmoji": true
+            }
+          ]
+        }
+        """
+
+        let decoded = try JSONDecoder().decode(StickerCollectionState.self, from: Data(json.utf8))
+        #expect(decoded.resolvedTrashCount == 1)
+        #expect(decoded.resolvedTrashRetentionDays == 7)
+        #expect(decoded.strictMirrorAutoPruneRemote == true)
+        #expect(decoded.resolvedTrashItems.first?.resolvedRemainingDays == 6)
+        #expect(decoded.resolvedFavoriteSync.reconciling == true)
+        #expect(decoded.resolvedFavoriteSync.resolvedSyncedCount == 2)
+        #expect(decoded.resolvedFavoriteSync.resolvedPendingCount == 3)
+        #expect(decoded.resolvedFavoriteSync.resolvedFailedCount == 1)
+        #expect(decoded.resolvedFavoriteSync.resolvedSkippedCount == 1)
+        #expect(decoded.resolvedFavoriteSync.lastReconcileSummary?.healed == 1)
+        #expect(decoded.resolvedFavoriteSync.lastReconcileSummary?.prunedUnregistered == 3)
+        #expect(decoded.excludedItems?.first?.autoCleanPreviewAt == "2026-12-31T00:00:00.000Z")
+
+        let itemsById = Dictionary(uniqueKeysWithValues: (decoded.items ?? []).map { ($0.id, $0) })
+        #expect(itemsById["st_111111111111"]?.resolvedFavoriteStatus == .synced)
+        #expect(itemsById["st_111111111111"]?.favoriteOptimizedMd5 == "0123456789abcdef0123456789abcdef")
+        #expect(itemsById["st_111111111111"]?.favoriteAutoHealCount == 2)
+        #expect(itemsById["st_222222222222"]?.resolvedFavoriteStatus == .synced)
+        #expect(itemsById["st_333333333333"]?.resolvedFavoriteStatus == .pending)
+        #expect(itemsById["st_444444444444"]?.resolvedFavoriteStatus == .syncing)
+        #expect(itemsById["st_555555555555"]?.resolvedFavoriteStatus == .retryWait)
+        #expect(itemsById["st_555555555555"]?.resolvedFavoriteStatus.canManualRetry == true)
+        #expect(itemsById["st_666666666666"]?.resolvedFavoriteStatus == .failed)
+        #expect(itemsById["st_666666666666"]?.resolvedFavoriteStatus.canManualRetry == true)
+        #expect(itemsById["st_777777777777"]?.resolvedFavoriteStatus == .skippedUnsupported)
+        #expect(itemsById["st_777777777777"]?.resolvedFavoriteStatus.canManualRetry == true)
+        #expect(itemsById["st_888888888888"]?.resolvedFavoriteStatus == .marketNative)
+        #expect(itemsById["st_888888888888"]?.resolvedFavoriteStatus.canManualRetry == false)
+    }
+
+    @Test("StickerCollectionState stays backward compatible with legacy v4 payloads and alias fields")
+    func stickerCollectionLegacyCompatibility() throws {
+        let legacyJSON = """
+        {
+          "total": 2,
+          "collectionLimit": 110,
+          "ready": 2,
+          "excludedCount": 1,
+          "items": [
+            { "id": "st_legacy000001", "usage": "旧已同步", "favoriteStatus": "added" },
+            { "id": "st_legacy000002", "usage": "旧待同步", "favoriteStatus": "not_added" }
+          ],
+          "excludedItems": [
+            { "id": "st_legacyexcl01", "reason": "manual", "hasPreview": false, "canRestore": false }
+          ]
+        }
+        """
+        let legacy = try JSONDecoder().decode(StickerCollectionState.self, from: Data(legacyJSON.utf8))
+        #expect(legacy.resolvedTrashItems.isEmpty)
+        #expect(legacy.resolvedTrashCount == 0)
+        #expect(legacy.resolvedTrashRetentionDays == 7)
+        #expect(legacy.resolvedFavoriteSync.resolvedSyncedCount == 1)
+        #expect(legacy.resolvedFavoriteSync.pending == 1)
+        #expect(legacy.resolvedFavoriteSync.blacklisted == 1)
+
+        let aliasJSON = """
+        {
+          "mirror": { "synced": 4, "failed": 1, "circuitBroken": true, "circuitBreakerReason": "空库熔断" },
+          "trashItems": [
+            { "id": "st_aliastrash01", "remainingMs": 172800001 }
+          ]
+        }
+        """
+        let aliased = try JSONDecoder().decode(StickerCollectionState.self, from: Data(aliasJSON.utf8))
+        #expect(aliased.resolvedTrashCount == 1)
+        #expect(aliased.resolvedTrashItems.first?.resolvedRemainingDays == 3)
+        #expect(aliased.resolvedFavoriteSync.resolvedSyncedCount == 4)
+        #expect(aliased.resolvedFavoriteSync.circuitBroken == true)
+        #expect(aliased.resolvedFavoriteSync.circuitBreakerReason == "空库熔断")
+    }
 }
