@@ -1454,7 +1454,7 @@ struct GatewayCoreTests {
         )
         let launchAgents = LaunchAgentManager(fileManager: fm, homeDirectory: tempRoot, launchAgentsDirectory: launchDir)
         let supervisor = RuntimeSupervisor(
-            fileManager: fm,
+            fileManager: FileManager(),
             runner: MockQQDetectRunner(containerRunning: true, hasSavedLoginProfile: true),
             detector: detector,
             launchAgents: launchAgents,
@@ -1553,7 +1553,7 @@ struct GatewayCoreTests {
         )
         let launchAgents = LaunchAgentManager(fileManager: fm, homeDirectory: tempRoot, launchAgentsDirectory: launchDir)
         let supervisor = RuntimeSupervisor(
-            fileManager: fm,
+            fileManager: FileManager(),
             runner: MockQQDetectRunner(containerRunning: true, hasSavedLoginProfile: false),
             detector: detector,
             launchAgents: launchAgents,
@@ -1679,7 +1679,7 @@ private final class MockGatewayURLProtocol: URLProtocol, @unchecked Sendable {
     }
 
     static func unregister(port: Int) {
-        handlers.withLock { $0.removeValue(forKey: port) }
+        handlers.withLock { _ = $0.removeValue(forKey: port) }
     }
 
     override class func canInit(with request: URLRequest) -> Bool {
