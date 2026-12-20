@@ -15,6 +15,7 @@ struct AccountsLoginTab: View {
     @State private var statusMessage: String?
     @State private var errorMessage: String?
     @State private var localWebSheet: EmbeddedWebSheetKind?
+    @State private var sdkMessage = "更新前会验证新版本。请在空闲时重启网关使更改生效，原有登录与会话会保留。"
 
     var body: some View {
         Form {
@@ -95,6 +96,17 @@ struct AccountsLoginTab: View {
                 }
             }
 
+            Section("WorkBuddy Agent SDK") {
+                HStack {
+                    Button("检查更新") { Task { await manageSDK("check") } }
+                    Button("立即更新") { Task { await manageSDK("install") } }
+                    Button("恢复初始版本") { Task { await manageSDK("restore") } }
+                    if activeTask == "sdk" { ProgressView().controlSize(.small) }
+                }
+                .disabled(activeTask != nil)
+                Text(sdkMessage).font(.caption).foregroundStyle(.secondary)
+            }
+
             Section("QQ 小号 & SnowLuma 容器") {
                 LabeledContent("OneBot 状态") {
                     let ok = appState.isQQOneBotOnline
@@ -136,6 +148,25 @@ struct AccountsLoginTab: View {
                 appState: appState
             )
         }
+    }
+
+    private func manageSDK(_ action: String) async {
+        guard activeTask == nil else { return }
+        activeTask = "sdk"
+        defer { activeTask = nil }
+        sdkMessage = action == "install" ? "正在下载并验证 SDK…" : "正在检查 SDK…"
+        let capabilities = await appState.detector.probeCapabilities()
+        guard let python = capabilities.pythonVenvPath,
+              let script = Bundle.main.resourceURL?.appendingPathComponent("gateway/modules/workbuddy-agent/sdk_manager.py") else {
+            sdkMessage = "请先在安装向导准备 Python 和 WorkBuddy SDK。"
+            return
+        }
+        do {
+            let result = try await ShellRunner().run(executable: python,
+                arguments: ["-I", "-X", "utf8", script.path, action],
+                extraEnv: ShellRunner.systemProxyEnvironment(), timeoutSeconds: 480)
+            sdkMessage = (result.succeeded ? result.stdout : result.stderr).trimmingCharacters(in: .whitespacesAndNewlines)
+        } catch { sdkMessage = error.localizedDescription }
     }
 
     private func refreshCLI() async {

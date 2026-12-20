@@ -221,6 +221,22 @@ public sealed partial class MainWindow
         page.Children.Add(authSection.Root);
         var section = authSection;
         page.Loaded += (_, _) => section.StartAutoProbe();
+        page.Children.Add(Heading("WorkBuddy Agent SDK"));
+        var sdkStatus = Muted("更新前会验证新版本。请在空闲时重启网关使更改生效，原有登录与会话会保留。");
+        var sdkControls = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        async Task ManageSdk(string action)
+        {
+            sdkControls.IsHitTestVisible = false;
+            sdkStatus.Text = action == "install" ? "正在下载并验证 SDK…" : "正在检查 SDK…";
+            try { sdkStatus.Text = await WindowsDependencySetup.ManageSdkAsync(action); }
+            catch (Exception error) { sdkStatus.Text = error.Message; }
+            finally { sdkControls.IsHitTestVisible = true; }
+        }
+        sdkControls.Children.Add(Button("检查更新", () => ManageSdk("check")));
+        sdkControls.Children.Add(Button("立即更新", () => ManageSdk("install")));
+        sdkControls.Children.Add(Button("恢复初始版本", () => ManageSdk("restore")));
+        page.Children.Add(sdkControls);
+        page.Children.Add(sdkStatus);
         page.Children.Add(Heading("QQ 小号 & SnowLuma 容器"));
         var qq = Body(settings.Configured
             ? $"OneBot {(qqOnline ? "已连通" : "未连接")} · 管理员 {settings.OwnerQq} · 机器人 {settings.BotQq}"

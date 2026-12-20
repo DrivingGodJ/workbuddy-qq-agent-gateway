@@ -119,6 +119,10 @@ SESSION_MAP_PATH = os.environ.get("WB_AGENT_SESSION_MAP_PATH") or os.path.join(
 
 # 先取出自己的配置（白名单会把它们一起丢掉）
 CLI_PATH = os.environ.get("WB_AGENT_CLI", DEFAULT_CLI_PATH)
+if __name__ == "__main__":
+    from sdk_manager import activate, prune_inactive
+    CLI_PATH = activate(CLI_PATH)
+    prune_inactive()
 FULL_ACCESS_ROOTS_RAW = os.environ.get("WB_AGENT_FULL_ACCESS_ROOTS", "")
 _EXTRA_KEEP = {
     k.strip()

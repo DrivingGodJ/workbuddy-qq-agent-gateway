@@ -26,9 +26,14 @@ jobs:
           python-version: '3.13'
       - run: npm ci
       - run: npm test
-      - run: pip install -r modules/workbuddy-agent/requirements.txt
+      - if: runner.os != 'Windows'
+        run: pip install -r modules/workbuddy-agent/requirements.txt
       - if: runner.os == 'Windows'
-        run: pip install Pillow==12.3.0
+        run: |
+          python -I modules/workbuddy-agent/sdk_manager.py lock modules/windows-app/windows-requirements.txt "$env:RUNNER_TEMP/sdk.txt"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pip install --require-hashes --only-binary=:all: -r "$env:RUNNER_TEMP/sdk.txt"
+      - run: python test/sdk-manager.test.py
       - run: python test/workbuddy-bridge-recovery.test.py
       - run: python test/workbuddy-image-preview.test.py
       - run: npm run audit:public

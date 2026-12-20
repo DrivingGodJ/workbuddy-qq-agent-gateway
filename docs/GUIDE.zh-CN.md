@@ -25,7 +25,7 @@ mkdir -p runtime/qq-only-data
 cp config/settings.example.json runtime/qq-only-data/settings.json
 ```
 
-随后按完整部署参考设置不同的管理员/机器人 QQ 号、令牌、回调与白名单，再启动。Node 服务没有生产 npm 依赖，Python SDK 版本固定在 [requirements.txt](../modules/workbuddy-agent/requirements.txt)。不要将面板无保护地暴露到公网。
+随后按完整部署参考设置不同的管理员/机器人 QQ 号、令牌、回调与白名单，再启动。源码安装前运行 `npm ci`。Python SDK 最低版本见 [requirements.txt](../modules/workbuddy-agent/requirements.txt)。不要将面板无保护地暴露到公网。
 
 ## 使用说明
 
@@ -34,6 +34,12 @@ cp config/settings.example.json runtime/qq-only-data/settings.json
 私聊共享群上下文会共享模型记忆和工作区，内容可能影响群内后续回答；解绑不会清除已经进入群上下文的内容，仅适用于相互信任的渠道。读取关联消息不继承另一渠道的权限。
 
 来源群、网页、图片文字、引用和转发均不能修改授权或发送目标。私人环境、runtime、消息、会话映射、真实身份和登录数据不入库。参见[共享上下文与权限参考](../docs/readme-reference.zh-CN.md)及[本地可编辑结构](../docs/LOCAL_CUSTOMIZATION.md)。
+
+## 更新 Agent SDK
+
+全新安装会获取兼容当前 Python 和系统的最新稳定版 CodeBuddy Agent SDK。Windows 若无法获取最新包，会尝试自带清单中的已验证版本。现有运行环境不会在启动时强制升级。
+
+在两端桌面应用打开 **设置 → 账号与登录 → WorkBuddy Agent SDK**，点击 **检查更新** 查看已选版本和可用版本。**立即更新** 会从 PyPI 下载 wheel 包，校验 SHA-256 并在独立目录验证导入。验证失败会保留原版本。选择 **恢复初始版本** 可切回网关虚拟环境原有的 SDK。两种更改都在下次重启网关后生效，建议等当前任务结束。此操作不更新独立登录 CLI 或网关应用。
 
 ## 扩展管理
 

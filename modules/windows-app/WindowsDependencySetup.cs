@@ -8,7 +8,7 @@ internal static class WindowsDependencySetup
     private static readonly SemaphoreSlim LoginCliGate = new(1);
     private const string PythonPackage = "python/3.13.17/python.3.13.17.nupkg";
     private const string PythonSha256 = "DCE409744B088F94C6E37BA41F8100C384C27E029E843237364C602D30D475E5";
-    // Pin the interactive login CLI to the verified CodeBuddy CLI 2.189.0 release (SDK remains codebuddy-agent-sdk==0.3.261 in windows-requirements.txt).
+    // Pin the interactive login CLI to the verified CodeBuddy CLI 2.189.0 release (the Agent SDK is managed separately).
     private const string LoginCliVersion = "2.189.0";
     private const string LoginCliArchive = "/@tencent-ai/codebuddy-code/releases/download/" + LoginCliVersion + "/codebuddy-code_Windows_x86_64.zip";
     private const string LoginCliSha256 = "C7E1D6A9C689ED31A98BC9A53E076A779C3FD67770665EC0F6437AA9DCDEECC2";
@@ -89,7 +89,20 @@ internal static class WindowsDependencySetup
             await RetryAsync("创建 Python 环境", progress, log,
                 () => PythonAsync(basePython, ["-I", "-m", "venv", "--clear", venv], 4, log));
             using var wheels = new InstallerStaging(root, log);
-            await DownloadSdkAsync(python, requirements, wheels.DirectoryPath, progress, log);
+            progress(new("正在检查最新兼容的 WorkBuddy SDK…"));
+            var resolved = Path.Combine(wheels.DirectoryPath, "current-sdk.txt");
+            try
+            {
+                await PythonAsync(python, ["-I", Path.Combine(Path.GetDirectoryName(requirements)!, "sdk_manager.py"),
+                    "lock", requirements, resolved], 2, log);
+                await DownloadSdkAsync(python, resolved, wheels.DirectoryPath, progress, log);
+                requirements = resolved;
+            }
+            catch (IOException)
+            {
+                progress(new("无法获取最新 SDK，改用随附清单中的已验证版本…"));
+                await DownloadSdkAsync(python, requirements, wheels.DirectoryPath, progress, log);
+            }
             await RetryAsync("安装 WorkBuddy SDK 和图像组件", progress, log,
                 () => PythonAsync(python, ["-I", "-m", "pip", "--isolated", "install", "--disable-pip-version-check",
                     "--no-index", "--find-links", wheels.DirectoryPath, "--require-hashes", "--only-binary=:all:",
@@ -97,6 +110,17 @@ internal static class WindowsDependencySetup
             await RetryAsync("验证 WorkBuddy SDK", progress, log, () => PythonAsync(python, ["-I", "-c", probe], 1, log));
             if (!File.Exists(GatewayRuntime.CodeBuddy))
                 throw new IOException("未找到 WorkBuddy SDK 附带的 CodeBuddy Headless CLI。请查看 sdk-setup.log 后重试。");
+        }
+        finally { SdkGate.Release(); }
+    }
+
+    public static async Task<string> ManageSdkAsync(string action)
+    {
+        if (!await SdkGate.WaitAsync(0)) throw new IOException("正在处理 SDK，请稍后重试。");
+        try
+        {
+            var script = Path.Combine(AppContext.BaseDirectory, "gateway", "modules", "workbuddy-agent", "sdk_manager.py");
+            return (await GatewayRuntime.RunAsync(GatewayRuntime.Python, ["-I", "-X", "utf8", script, action], 8)).Trim();
         }
         finally { SdkGate.Release(); }
     }

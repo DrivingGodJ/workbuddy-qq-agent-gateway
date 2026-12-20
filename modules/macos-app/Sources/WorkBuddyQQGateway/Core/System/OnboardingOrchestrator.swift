@@ -463,7 +463,12 @@ public final class OnboardingOrchestrator {
                 if let indexURL = source.indexURL {
                     pipArgs.append(contentsOf: ["-i", indexURL])
                 }
-                pipArgs.append(contentsOf: ["codebuddy-agent-sdk", "anyio"])
+                if let requirements = Bundle.main.resourceURL?.appendingPathComponent("gateway/modules/workbuddy-agent/requirements.txt"),
+                   FileManager.default.fileExists(atPath: requirements.path) {
+                    pipArgs.append(contentsOf: ["-r", requirements.path])
+                } else {
+                    pipArgs.append(contentsOf: ["codebuddy-agent-sdk", "anyio"])
+                }
 
                 let pipRes = try await runner.run(
                     executable: venvPip,

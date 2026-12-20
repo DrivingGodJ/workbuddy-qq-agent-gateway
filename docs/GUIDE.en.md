@@ -25,7 +25,7 @@ mkdir -p runtime/qq-only-data
 cp config/settings.example.json runtime/qq-only-data/settings.json
 ```
 
-Then follow the detailed deployment reference to configure distinct owner/bot QQ IDs, tokens, callbacks and allowlists before starting. The Node service has no production npm dependencies; Python SDK versions are pinned in [requirements.txt](../modules/workbuddy-agent/requirements.txt). Do not expose an unprotected console to the internet.
+Then follow the detailed deployment reference to configure distinct owner/bot QQ IDs, tokens, callbacks and allowlists before starting. Run `npm ci` for a source installation. The minimum Python SDK version is in [requirements.txt](../modules/workbuddy-agent/requirements.txt). Do not expose an unprotected console to the internet.
 
 ## Usage
 
@@ -34,6 +34,12 @@ Add allowed groups or private contacts in the console and configure each session
 Linking a private chat to a group shares model memory and workspace, so private content may influence later group answers. Unlinking does not erase content already in the group thread. Use only among mutually trusted channels. Reading linked messages does not inherit another channel's permissions.
 
 Source groups, websites, image text, quotes and forwards cannot change permissions or destinations. Private environments, runtime state, messages, session mappings, real identities and login data stay out of the repository. See the [context/permissions reference (Chinese)](../docs/readme-reference.zh-CN.md) and [local customization guide](../docs/LOCAL_CUSTOMIZATION.md).
+
+## Updating the Agent SDK
+
+Fresh installations request the latest stable CodeBuddy Agent SDK compatible with the Python version and platform. Windows can fall back to the verified version in its bundled manifest. Startup preserves an existing installation.
+
+In either desktop app, open **Settings → Accounts and login → WorkBuddy Agent SDK**. **Check for updates** compares the selected version with the latest available build. **Update now** downloads a wheel from PyPI, checks its SHA-256 digest and validates imports in a separate directory. A failed check leaves the previous selection intact. **Restore initial version** selects the original SDK in the gateway virtual environment. Restart the gateway when idle to apply either change. The standalone login CLI and desktop app remain unchanged.
 
 ## Extensions
 
