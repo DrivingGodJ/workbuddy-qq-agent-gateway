@@ -49,6 +49,25 @@ test("policy revision 30 opens subscription_auto to normal workspace/OWNER permi
   assert.equal(nonOwnerSub.allowQqFiles, false);
 });
 
+test("extension management requires a direct, independent full-access OWNER private turn", { skip: !OWNER_QQ_ID }, () => {
+  const trigger = { reason: "mention", senderId: OWNER_QQ_ID, trust: "OWNER" };
+  const scope = (changes = {}) => createLiveConversationTools({
+    store: { snapshot: () => ({}) },
+    targetType: "private", targetId: OWNER_QQ_ID, trigger, independentPrivateChat: true,
+    security: { turnSandbox: { type: "dangerFullAccess" } }, ...changes
+  }).extensionAccess?.manage ?? false;
+  assert.equal(scope(), true);
+  assert.equal(scope({ trigger: { ...trigger, reason: "followup" } }), true);
+  for (const changes of [
+    { targetType: "group" }, { targetId: "200011" }, { independentPrivateChat: false },
+    { scheduledTask: true }, { requireSourceRead: true }, { trigger: null },
+    { trigger: { ...trigger, reason: "subscription_auto" } },
+    { trigger: { ...trigger, reason: "qzone_scheduled" } },
+    { trigger: { ...trigger, trust: "UNTRUSTED" } }, { trigger: { ...trigger, senderId: "200011" } },
+    { security: { turnSandbox: { type: "workspaceWrite" } } }, { security: { turnSandbox: { type: "readOnly" } } }
+  ]) assert.equal(scope(changes), false);
+});
+
 test("qq-mcp-stdio.mjs registers save_chat_media with 120s timeout and WorkBuddyClient keeps sourceReadOnly false in liveMode", async () => {
   const stdioSource = await readFile(new URL("../modules/workbuddy-agent/qq-mcp-stdio.mjs", import.meta.url), "utf8");
   assert.match(stdioSource, /name:\s*"save_chat_media"/);
@@ -77,6 +96,7 @@ test("qq-mcp-stdio.mjs registers save_chat_media with 120s timeout and WorkBuddy
   });
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(starts[0].sourceReadOnly, false);
+  assert.equal(starts[0].extensions, null);
   client.handleMessage({ method: "turn/completed", params: { threadId: "t1", turn: { id: "turn-1", status: "completed", items: [] } } });
   await liveTurn;
 
@@ -378,12 +398,22 @@ test("GroupWorker and PrivateWorker unify subscription_auto into liveMode with M
   assert.equal(turnRequests[1].outputSchema, null);
   assert.equal(turnRequests[1].turnSandbox.type, OWNER_QQ_ID ? "dangerFullAccess" : "workspaceWrite");
   assert.equal(turnRequests[1].qqToolContext.liveMode, true);
+  assert.equal(turnRequests[1].qqToolContext.extensionAccess, null);
   assert.equal(turnRequests[1].qqToolContext.sourceReadCalled, true);
   assert.equal(existsSync(join(privateWorkspaceRoot, userId, WORKSPACE_MEMORY_FILE)), true);
   assert.equal(existsSync(join(privateWorkspaceRoot, userId, "qq-members.json")), true);
   assert.equal(sentMessages[1][0], "private");
   assert.ok(events.some((ev) => ev.type === "private-subscription-auto-completed" && ev.userId === userId && ev.notified === true));
   assert.deepEqual(subStore.dueAutoTargets(), []);
+  if (OWNER_QQ_ID) {
+    const message = await privateStore.appendMessage({
+      groupId: userId, senderId: userId, trust: "OWNER", source: "qq",
+      messageId: "owner-direct", text: "查看可用工具", timestamp: now.toISOString()
+    });
+    await privateStore.requestTrigger(userId, "mention", message);
+    await privateWorker.runAgent(userId, await privateStore.beginWork(userId));
+    assert.equal(turnRequests[2].qqToolContext.extensionAccess.manage, true);
+  }
 });
 
 test("server.js wires WorkspaceQuotaSettings, WorkspaceMediaDownloader, MEMORY.md, private directory, and /api/maintenance/workspace-limit without eager attachment caching", async () => {

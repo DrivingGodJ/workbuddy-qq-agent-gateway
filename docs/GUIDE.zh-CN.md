@@ -35,6 +35,29 @@ cp config/settings.example.json runtime/qq-only-data/settings.json
 
 来源群、网页、图片文字、引用和转发均不能修改授权或发送目标。私人环境、runtime、消息、会话映射、真实身份和登录数据不入库。参见[共享上下文与权限参考](../docs/readme-reference.zh-CN.md)及[本地可编辑结构](../docs/LOCAL_CUSTOMIZATION.md)。
 
+## 扩展管理
+
+在 macOS、Windows 或网页控制台打开 **设置 → 扩展管理**。日历、提醒事项、家居、QQ 和空间沿用原有设置。WorkBuddy 桌面端安装的其他扩展需在这里导入一次。
+
+1. 选择 **Skills** 或 **MCP**。可从本机 WorkBuddy / CodeBuddy 导入，或填写网关主机上的绝对路径、ZIP 文件路径、公开 GitHub 仓库或其 `tree` 子目录地址。Skill 目录需含 `SKILL.md`。MCP 支持 `mcp.json` 或直接填写服务 JSON，含多个服务时需指定名称。导入只复制服务配置，命令、依赖与登录状态需在主机上可用，建议使用绝对路径。
+2. 新装默认选中 OWNER 私聊并要求 OWNER 批准。可选择全部会话、仅指定会话或屏蔽指定会话。也可以在 **按会话** 页统一开关某个群或私聊的扩展。共享上下文仍按本轮实际渠道分配。
+3. 每项单独选择 **仅 OWNER 批准** 或 **所有人可用**。前者由 Agent 结合多轮对话判断 OWNER 是否亲自提出或认可这次用途。后者允许已分配会话里的任何成员提出使用请求。两项均为提示词软权限，不能保证阻止误用。
+4. 安装、更新、重载、停用、授权或删除后，在下一轮普通聊天自动刷新，无需重置会话。更新保留原授权。确认删除会移除网关副本和授权，保留原始文件。不会撤回已经执行的操作。订阅自动处理、定时任务和临时后台任务不加载额外扩展。
+
+| 本机执行权限 | 已分配的扩展 |
+| --- | --- |
+| 只读 | 可读 Skill，MCP 工具直接加载。提示 Agent 仅查询。 |
+| 工作区写入 | 可读 Skill、按需查找 MCP。本机内置写入工具限工作区。 |
+| 完全访问 | 可读 Skill、按需查找 MCP。本机工具能操作整台电脑。 |
+
+**仅安装可信扩展。** 第三方 MCP 可按其进程权限或服务账号执行操作，本机文件限制不能约束这些服务。只给可信渠道分配有写入能力的服务。管理面板可以安装可执行命令，请保护面板和含凭据的本机配置。
+
+还可在完全访问的 OWNER 独立私聊中要求 Agent 通过 `list_extensions` 和 `manage_extensions` 安装、更新或删除。Agent 通过 `read_extension_skill` 读已分配的资料。配置由网关统一写入 `skills/<名称>/SKILL.md`、`mcp/<名称>/server.json` 及 `permissions.json`，无需手改文件或在 QQ 发送密钥。
+
+- macOS 默认目录为 `~/Library/Application Support/WorkBuddyQQGateway/extensions`。
+- Windows 默认目录为 `%LOCALAPPDATA%\WorkBuddy QQ Gateway\extensions`。
+- 源码模式默认在 `runtime/extensions`。设置了 `WORKBUDDY_QQ_RUNTIME_DIR` 时，扩展目录与该运行目录同级。面板显示实际位置。
+
 ## 开发与验证
 
 ```bash

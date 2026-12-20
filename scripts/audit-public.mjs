@@ -11,6 +11,7 @@ const FORBIDDEN_PATHS = [
   "modules/workbuddy-agent/.session-map.json",
   "modules/workbuddy-agent/.venv",
   "runtime",
+  "extensions",
   "data"
 ];
 

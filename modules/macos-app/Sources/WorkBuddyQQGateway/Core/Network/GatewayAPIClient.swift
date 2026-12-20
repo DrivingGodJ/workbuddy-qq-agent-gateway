@@ -404,6 +404,11 @@ public actor GatewayAPIClient {
         return try await post("/api/qq/qzone/refresh-today", body: EmptyBody())
     }
 
+    func extensions(_ command: GatewayExtension? = nil) async throws -> ExtensionLibrary {
+        if let command { return try await post("/api/extensions", body: command, timeoutInterval: 50) }
+        return try await get("/api/extensions")
+    }
+
     public func fetchStorageUsage() async throws -> StorageUsageReport {
         try await get("/api/maintenance/storage")
     }

@@ -51,7 +51,7 @@ public sealed partial class MainWindow
         finally { dialogOpen = false; }
     }
 
-    private async Task OpenSettingsAsync(int selected)
+    private async Task OpenSettingsAsync(int selected, string? extensionTarget = null)
     {
         if (dialogOpen || quitting || Root.XamlRoot is null) return;
         var panel = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch };
@@ -65,6 +65,7 @@ public sealed partial class MainWindow
         pages.MenuItems.Add(NavigationItem("账号与登录", 1, "\uE77B"));
         pages.MenuItems.Add(new NavigationViewItemHeader { Content = "智能与联动" });
         pages.MenuItems.Add(NavigationItem("人格与模型", 2, "\uE8D4"));
+        pages.MenuItems.Add(NavigationItem("扩展管理", 6, "\uEA86"));
         pages.MenuItems.Add(NavigationItem("局域网面板", 3, "\uE774"));
         pages.MenuItems.Add(NavigationItem("智能家居与权限", 4, "\uE72E"));
         pages.MenuItems.Add(new NavigationViewItemHeader { Content = "存储与维护" });
@@ -84,6 +85,7 @@ public sealed partial class MainWindow
                 2 => NativePersonaPage(),
                 3 => LanPage(),
                 4 => PermissionsPage(),
+                6 => ExtensionsPage(extensionTarget),
                 _ => NativeMaintenancePage()
             };
         };

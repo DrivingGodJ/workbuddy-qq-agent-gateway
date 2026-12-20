@@ -1,5 +1,6 @@
 # WorkBuddy QQ Agent Gateway — Private & Build Ignores
 runtime/
+/extensions/
 data/
 build/
 dist/

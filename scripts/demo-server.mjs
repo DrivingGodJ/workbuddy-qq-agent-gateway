@@ -144,7 +144,13 @@ const server = createServer(async (req,res) => {
   const path = new URL(req.url,"http://localhost").pathname;
   res.setHeader("Cache-Control","no-store");
   if (req.method !== "GET") { res.writeHead(403,{"Content-Type":"application/json"});res.end(JSON.stringify({error:"演示模式：禁止真实操作"}));return; }
-  if (path === "/api/qq/groups/available") {
+  if (path === "/api/extensions") {
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ root: "演示目录 / extensions", available: [],
+      targets: [{ id: "group:200000001", label: "群聊 · 演示群" }],
+      items: ["skill","mcp"].map(kind => ({ kind, name: kind === "skill" ? "meeting-notes" : "search-library",
+        enabled: true, scope: "include", targets: ["group:200000001"], approval: "owner", detail: "演示扩展" })) }));
+  } else if (path === "/api/qq/groups/available") {
     res.setHeader("Content-Type","application/json");
     res.end(JSON.stringify({ groups: [
       { groupId: "200000003", groupName: "新群聊（演示）" },
@@ -161,7 +167,7 @@ const server = createServer(async (req,res) => {
     const [label,color] = tiles.get(path.split("/")[4]) || ["?","#888"];
     res.setHeader("Content-Type","image/svg+xml");
     res.end('<svg xmlns="http://www.w3.org/2000/svg" width="320" height="220" viewBox="0 0 320 220"><rect width="320" height="220" rx="24" fill="'+color+'"/><circle cx="160" cy="98" r="62" fill="#fff" fill-opacity=".85"/><text x="160" y="118" text-anchor="middle" font-family="sans-serif" font-size="50" font-weight="700" fill="#182635">'+label+'</text><text x="160" y="195" text-anchor="middle" font-family="sans-serif" font-size="16" fill="#182635">DEMO · 示例表情</text></svg>');
-  } else if (["/","/client.html","/index.html","/client.css","/client.js","/client-status.js"].includes(path)) {
+  } else if (["/","/client.html","/index.html","/client.css","/client.js","/client-status.js","/extensions.js"].includes(path)) {
     const file = path === "/" || path === "/index.html" ? "client.html" : path.slice(1);
     res.setHeader("Content-Type",file.endsWith(".js")?"text/javascript":file.endsWith(".css")?"text/css":"text/html");
     res.end(await readFile(resolve(root,file)));

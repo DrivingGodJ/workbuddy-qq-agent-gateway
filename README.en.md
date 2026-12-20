@@ -40,6 +40,7 @@ The assistant can detect and take over an existing deployment. The app supports 
 | **Route notices to the right conversations** | Subscribe groups or DMs to read-only sources. The gateway batches and summarizes notices, delivers them to each subscriber, and shows delivery progress. |
 | **Manage stickers and persona** | Search the sticker collection, edit descriptions, and manage the blacklist. Import or export the shared persona used across conversations. |
 | **Enable tools where you need them** | Grant access to Calendar, Reminders, and smart home controls per conversation. Home Assistant, XiaoAI announcements, and Qzone features depend on local configuration and the QQ bridge. |
+| **Manage Skills and MCP servers** | [Install extensions once](docs/GUIDE.en.md#extensions), then include or exclude individual chats. Choose OWNER approval or access for everyone. Changes and removals take effect on the next turn. |
 
 <details>
 <summary>Open the LAN panel on your phone</summary>

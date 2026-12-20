@@ -219,6 +219,7 @@
                     <select id="agentPermissionMode" required></select>
                     <div id="agentPermissionModeGuide" class="permission-mode-guide" aria-live="polite"></div>
                   </label>
+                  <button class="button ghost" id="conversationExtensions" type="button">管理当前会话的扩展</button>
                   <label class="settings-switch" for="agentCalendarRemindersEnabled">
                     <span id="calendarPermissionCopy"><strong>日历与待办自动化权限</strong><small>开启后每轮聊天都可查询和添加日历、待办，不限通知；日历进入“学习 / 社团 / 活动”，提醒进入“待办”并加旗标</small></span>
                     <input id="agentCalendarRemindersEnabled" type="checkbox" role="switch" checked />
@@ -322,6 +323,7 @@
         <div id="mobileGlobalControls" class="phone-only"></div>
         <div class="settings-tabs" role="tablist" aria-label="全局设置分类">
           <button id="settingsTabBtnGlobal" class="settings-tab selected" type="button" role="tab" aria-selected="true" data-settings-tab="global">全局人格与模型</button>
+          <button id="settingsTabBtnExtensions" class="settings-tab" type="button" role="tab" aria-selected="false" data-settings-tab="extensions">扩展管理</button>
           <button id="settingsTabBtnStorage" class="settings-tab" type="button" role="tab" aria-selected="false" data-settings-tab="storage">存储与防膨胀清理</button>
         </div>
         <div class="settings-scroll">
@@ -385,6 +387,16 @@
             </details>
           </section>
 
+          <section id="extensionSettingsBody" class="settings-tab-pane" aria-label="扩展管理" hidden>
+            <div class="ext-bar">
+              <button class="button ghost" data-ext="skill" type="button">Skills</button>
+              <button class="button ghost" data-ext="mcp" type="button">MCP</button>
+              <button class="button ghost" data-ext="target" type="button">按会话</button>
+              <button class="button ghost" id="refreshExtensions" type="button">刷新</button>
+            </div>
+            <p id="extensionNotice" class="field-note" role="status"></p>
+            <div id="extensionList"></div>
+          </section>
           <section id="storageSettingsBody" class="settings-tab-pane" aria-label="存储与防膨胀清理" hidden>
             <div class="storage-summary-box">
               <div class="storage-summary-head">

@@ -35,6 +35,29 @@ Linking a private chat to a group shares model memory and workspace, so private 
 
 Source groups, websites, image text, quotes and forwards cannot change permissions or destinations. Private environments, runtime state, messages, session mappings, real identities and login data stay out of the repository. See the [context/permissions reference (Chinese)](../docs/readme-reference.zh-CN.md) and [local customization guide](../docs/LOCAL_CUSTOMIZATION.md).
 
+## Extensions
+
+Open **Settings → Extensions** on macOS, Windows or the web console. Calendar, Reminders, home automation, QQ and Qzone retain their own controls. Import any additional WorkBuddy desktop extensions you want the gateway to use.
+
+1. Choose **Skills** or **MCP**. Import from local WorkBuddy or CodeBuddy, enter an absolute path on the gateway host, select a ZIP path, or provide a public GitHub repository or `tree` URL. Skills require a directory containing `SKILL.md`. For MCP, use `mcp.json` or paste a server definition. Specify a name when the file lists multiple servers. The gateway copies the configuration only. Use absolute paths and make sure commands, dependencies and sign-in are available on the host.
+2. New extensions default to the OWNER private chat with OWNER approval. Choose all chats, include selected chats or exclude selected chats. The **By chat** tab lets you toggle extensions for one group or contact. Linked chats use the actual channel of each turn.
+3. Choose **OWNER approval** or **Everyone** for each item. The Agent considers whether the OWNER requested or approved this use across relevant turns. Everyone lets any member of an assigned chat request use. Both settings are prompt instructions and cannot guarantee enforcement.
+4. Installation, updates, reloads, disabling, policy changes and deletion take effect on the next ordinary chat turn. No conversation reset is required. Updates retain grants. Confirming deletion removes the gateway copy and grants, preserving the original source. Completed actions remain in effect. Automatic subscriptions, scheduled jobs and temporary background tasks omit extra extensions.
+
+| Local permission | Assigned extensions |
+| --- | --- |
+| Read only | The Agent can read Skills and sees MCP tools directly. Instructions limit use to queries. |
+| Workspace write | The Agent can read Skills and discover MCP tools on demand. Built-in local writes stay in the workspace. |
+| Full access | The Agent can read Skills and discover MCP tools on demand. Local tools can operate the entire computer. |
+
+**Install trusted extensions only.** MCP servers act with their own process or account permissions. Local file limits cannot constrain these services. Limit write-capable servers to trusted channels. Protect the management console, which can install executable commands, and local configuration files that may contain credentials.
+
+The OWNER can also ask the Agent to install, update or remove extensions via `list_extensions` and `manage_extensions` in an independent, full-access private chat. The Agent uses `read_extension_skill` to read assigned materials. The gateway manages `skills/<name>/SKILL.md`, `mcp/<name>/server.json` and `permissions.json`. Keep secrets out of QQ.
+
+- macOS defaults to `~/Library/Application Support/WorkBuddyQQGateway/extensions`.
+- Windows defaults to `%LOCALAPPDATA%\WorkBuddy QQ Gateway\extensions`.
+- Source deployments default to `runtime/extensions`. When `WORKBUDDY_QQ_RUNTIME_DIR` is set, the extensions directory sits next to that runtime directory. The console displays the actual location.
+
 ## Development and checks
 
 ```bash

@@ -329,6 +329,12 @@ private struct ConversationConfigTab: View {
                     }
                     .padding(.leading, 2)
 
+                    Button("管理当前会话的扩展…") {
+                        appState.extensionTarget = target.targetType + ":" + target.targetId
+                        appState.settingsRequestedTab = "extensions"
+                        openSettings()
+                    }
+
                     Toggle("日历与待办自动化权限", isOn: calendarReady ? $calendarEnabled : .constant(false))
                         .font(.callout)
                         .disabled(!calendarReady || isSavingConfig || isSavingContextLink || isBusy)

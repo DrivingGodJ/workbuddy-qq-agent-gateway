@@ -174,6 +174,7 @@ export class WorkBuddyClient {
     model,
     effort,
     systemPrompt = "",
+    extensions = null,
     timeoutMs = 10 * 60 * 1000,
     idleTimeoutMs = 3 * 60 * 1000,
     compactionTimeoutMs = 6 * 60 * 1000,
@@ -187,6 +188,7 @@ export class WorkBuddyClient {
       process.env.WORKBUDDY_QQ_WB_PYTHON ||
       (existsSync(DEFAULT_VENV_PYTHON) ? DEFAULT_VENV_PYTHON : isWindows ? "python.exe" : "python3");
     this.bridgePath = bridgePath;
+    this.extensions = extensions;
     this.cwd = cwd;
     this.model = model;
     this.effort = effort;
@@ -291,7 +293,18 @@ export class WorkBuddyClient {
           result = { isError: true, content: [{ type: "text", text: "当前 WorkBuddy 会话没有可用的 QQ 轮次。" }] };
         } else if (active.qqToolContext?.liveMode) {
           this.reportProgress(active, "tool", input.name);
-          const run = () => active.qqToolContext.liveTool(input.name, input.arguments || {}, active);
+          const run = async () => {
+            if (!["read_extension_skill", "list_extensions", "manage_extensions"].includes(input.name))
+              return active.qqToolContext.liveTool(input.name, input.arguments || {}, active);
+            try {
+              if (!this.extensions || active.cancelRequested || active.qqToolContext.canRead?.() === false)
+                throw new Error("扩展服务不可用");
+              const result = await this.extensions.tool(active.extensions, input.name, input.arguments || {});
+              return { content: [{ type: "text", text: JSON.stringify(result) }] };
+            } catch (error) {
+              return { isError: true, content: [{ type: "text", text: error.code ? "扩展读写失败，请检查路径和权限" : error.message }] };
+            }
+          };
           active.mcpChain = active.mcpChain.then(run, run);
           result = await active.mcpChain;
         } else if (["read_forward_messages", "read_link", "read_gif_frames", "read_attachment"].includes(input.name) && active.qqToolContext?.messageReader) {
@@ -602,6 +615,7 @@ export class WorkBuddyClient {
     // calls the same scoped reader and advances exactly the same read cutoff;
     // delivery, cleanup and subsequent autonomous MCP reads stay unchanged.
     if (prefetchQqMessages) prompt = await prepareLiveConversationPrompt(qqToolContext, prompt);
+    const extensions = await this.extensions?.turn(qqToolContext, turnSandbox.type);
     if (recoverySignal?.aborted) throw new WorkBuddyTurnCancelledError();
     this.diagnostics.start(String(threadId), { prompt, model, groupId: String(groupId), imagePaths });
     this.onTurnEvent({ type: "agent-input", threadId: String(threadId), groupId: String(groupId) });
@@ -618,6 +632,8 @@ export class WorkBuddyClient {
       outputSchema,
       refreshClientBeforeTurn: Boolean(refreshClientBeforeTurn),
       sourceReadOnly: !qqToolContext?.liveMode && Boolean(qqToolContext?.requireSourceRead),
+      extensions: extensions ? { servers: extensions.servers, instructions: extensions.instructions,
+        revision: extensions.revision, manage: extensions.manage } : null,
       systemPrompt: /^(?:sticker-(?:label|prune)|persona-style)-/u.test(String(threadId)) ? "" : this.systemPrompt,
       turnSandbox,
     }).catch((error) => {
@@ -651,6 +667,7 @@ export class WorkBuddyClient {
         compactionDeadlineAt: null,
         cancelRequested: false,
         qqToolContext,
+        extensions,
         mcpActions: [],
         mcpChain: Promise.resolve(),
         timeout: null,

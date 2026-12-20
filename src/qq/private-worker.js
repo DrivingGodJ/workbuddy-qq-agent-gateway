@@ -522,6 +522,7 @@ export class PrivateWorker {
       const imagePaths = uniqueImagePaths([...inputMessages, ...inputContexts.flatMap((context) => context.messages || [])]);
       const qqToolContext = useMcpRead ? createLiveConversationTools({
         store: this.store, targetId: userId, targetType: "private", oneBot: this.oneBot,
+        independentPrivateChat: thread.store === this.store,
         fileManager: this.fileManager, mediaDownloader: this.mediaDownloader, stickerManager: this.stickerManager, qzone: this.qzone, automationClient: this.automationClient,
         homeAssistant: this.homeAssistant,
         readSharedContext: this.readSharedContextFor?.("private", userId),

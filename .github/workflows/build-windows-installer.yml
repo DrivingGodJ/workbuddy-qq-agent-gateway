@@ -1,0 +1,36 @@
+name: 构建 Windows 安装包
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  installer:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build WinUI and Inno Setup package
+        shell: pwsh
+        run: |
+          $iscc = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Inno Setup 6\ISCC.exe'
+          if (!(Test-Path -LiteralPath $iscc)) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Inno Setup installation failed' }
+          }
+          ./modules/windows-app/Build-Installer.ps1 -IsccPath $iscc
+          Get-FileHash dist/*-win-x64-setup.exe -Algorithm SHA256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: dist/*-win-x64-setup.exe
+          if-no-files-found: error

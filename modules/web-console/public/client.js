@@ -1,4 +1,5 @@
 import { collectTargetErrors, conversationStatus, failedSubscriptionsForTarget, isSpeakerGreetingBusy, speakerGreetingStatus } from "./client-status.js";
+import { extensionPanel } from "./extensions.js";
 const HUB = location.protocol.startsWith("http") ? "" : "http://127.0.0.1:3789";
 const els = Object.fromEntries([
   "deleteTargetButton", "deleteTargetHint", "deleteTargetDialog", "deleteTargetForm", "deleteTargetName", "deleteTargetStatus", "cancelDeleteTargetButton", "confirmDeleteTargetButton",
@@ -6,7 +7,7 @@ const els = Object.fromEntries([
   "topActions", "globalControls", "mobileGlobalControls", "mobileReplyControls",
   "conversationInspector", "inspectorEmptyState", "inspectorTabBtnConfig", "inspectorTabBtnSubscriptions", "inspectorTabBtnSession", "inspectorTabBtnDiagnostics",
   "inspectorPaneConfig", "inspectorPaneSubscriptions", "inspectorPaneSession", "inspectorPaneDiagnostics",
-  "settingsDrawer", "closeSettingsButton", "settingsTargetName", "globalSettingsBody", "storageSettingsBody", "settingsTabBtnGlobal", "settingsTabBtnStorage",
+  "settingsDrawer", "closeSettingsButton", "settingsTargetName", "globalSettingsBody", "storageSettingsBody", "settingsTabBtnGlobal", "settingsTabBtnStorage", "settingsTabBtnExtensions", "extensionSettingsBody",
   "storageSummaryCards", "storagePolicyNote", "workspaceMaxMbInput", "saveWorkspaceLimitButton", "refreshStorageButton", "cleanupStorageButton", "storageActionStatus",
   "diagnosticsDetails", "usageSummary", "turnInputPreview", "refreshInputButton", "conversationSearch",
   "stickerLibraryButton", "stickerTrashButton", "stickerBlacklistButton", "stickerLibraryCount", "stickerTrashCount", "stickerBlacklistCount", "stickerLibraryHelp", "stickerTrashTools", "emptyStickerTrashButton", "stickerBlacklistTools", "cleanStickerBlacklistExpiredButton", "cleanStickerBlacklistFilesButton", "cleanStickerBlacklistQqButton",
@@ -1723,10 +1724,12 @@ function selectTarget(key) {
   else els.workspace.dataset.mobilePane = "chat";
 }
 
-function setSettingsTab(tab) {
-  settingsActiveTab = ["global", "storage"].includes(tab) ? tab : "global";
+const extensions = extensionPanel(api, escapeHtml);
+function setSettingsTab(tab, target = "") {
+  settingsActiveTab = ["global", "extensions", "storage"].includes(tab) ? tab : "global";
   const panes = [
     ["global", els.settingsTabBtnGlobal, els.globalSettingsBody],
+    ["extensions", els.settingsTabBtnExtensions, els.extensionSettingsBody],
     ["storage", els.settingsTabBtnStorage, els.storageSettingsBody]
   ];
   for (const [key, btn, pane] of panes) {
@@ -1737,6 +1740,7 @@ function setSettingsTab(tab) {
     }
     if (pane) pane.hidden = !active;
   }
+  if (settingsActiveTab === "extensions") extensions.open(target);
   if (settingsActiveTab === "storage") {
     loadStorageUsage();
   }
@@ -1894,6 +1898,11 @@ async function loadStorageUsage() {
 for (const btn of [els.inspectorTabBtnConfig, els.inspectorTabBtnSubscriptions, els.inspectorTabBtnSession, els.inspectorTabBtnDiagnostics]) {
   btn?.addEventListener("click", () => setInspectorTab(btn.dataset.inspectorTab));
 }
+els.settingsTabBtnExtensions?.addEventListener("click", () => setSettingsTab("extensions"));
+document.getElementById("conversationExtensions")?.addEventListener("click", () => {
+  setSettingsTab("extensions", selectedKey);
+  els.settingsDrawer.showModal();
+});
 els.settingsTabBtnGlobal?.addEventListener("click", () => setSettingsTab("global"));
 els.settingsTabBtnStorage?.addEventListener("click", () => setSettingsTab("storage"));
 els.refreshStorageButton?.addEventListener("click", () => loadStorageUsage());

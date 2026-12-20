@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { MacActionClient } from "./automation/macos-actions.js";
 import { HomeAssistantClient } from "./automation/home-assistant.js";
 import { WorkBuddyClient } from "./workbuddy/client.js";
+import { ExtensionCatalog } from "./extensions/catalog.js";
 import { PersonaStore } from "./persona/persona-store.js";
 import { ThreadReservationManager } from "./storage/thread-reservations.js";
 import { GroupWorker } from "./groups/group-worker.js";
@@ -340,7 +341,20 @@ await stickerManager.purgeExpiredTrash().catch((error) => {
 });
 
 const agentTimeoutMs = Number(process.env.WORKBUDDY_QQ_AGENT_TIMEOUT_MS || 10 * 60 * 1000);
+const extensions = new ExtensionCatalog({
+  root: join(process.env.WORKBUDDY_QQ_RUNTIME_DIR ? dirname(runtimeDir) : runtimeDir, "extensions"),
+  owner: OWNER_QQ_ID,
+  targets: () => [
+    ...privateStore.listGroups().map(({ groupId: id }) => ({
+      id: "private:" + id, label: "私聊 · " + (privateMetadata[id]?.displayName || id)
+    })),
+    ...store.listGroups().map(({ groupId: id }) => ({
+      id: "group:" + id, label: "群聊 · " + (groupMetadata[id]?.groupName || id)
+    }))
+  ]
+});
 const agent = new WorkBuddyClient({
+  extensions,
   // python / bridgePath 默认取 WORKBUDDY_QQ_WB_PYTHON 与模块内路径
   cwd: defaultAgentCwd,
   model: defaultModel,
@@ -354,6 +368,8 @@ const agent = new WorkBuddyClient({
     });
   }
 });
+extensions.python = agent.python;
+await extensions.init();
 console.log(`agent engine: workbuddy (model=${defaultModel}, effort=${defaultEffort})`);
 let availableModels = fallbackWorkBuddyModels(defaultModel, defaultEffort);
 let modelCatalogSource = "fallback";
@@ -742,6 +758,20 @@ async function handleAuthorizedApi(req, res, url, rawBody) {
   if (req.method === "POST" && !String(req.headers["content-type"] || "").toLowerCase().startsWith("application/json")) {
     sendJson(res, 415, { error: "Content-Type must be application/json" });
     return;
+  }
+  if (url.pathname === "/api/extensions" && ["GET", "POST"].includes(req.method)) {
+    const origin = req.headers.origin;
+    if (origin && origin !== "http://" + req.headers.host && origin !== "https://" + req.headers.host)
+      return sendJson(res, 403, { error: "请从网关面板管理扩展" });
+    if (req.socket.localPort === hubPort && !apiToken && !/^(?:127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/u.test(req.headers.host || ""))
+      return sendJson(res, 403, { error: "仅允许本机访问" });
+    res.setHeader("cache-control", "no-store");
+    try {
+      if (req.method === "POST") await extensions.change(parseJson(rawBody));
+      return sendJson(res, 200, await extensions.snapshot());
+    } catch (error) {
+      return sendJson(res, 400, { error: error.code ? "无法访问来源或扩展目录，请检查路径和权限" : error.message });
+    }
   }
   if (req.method === "GET" && url.pathname === "/api/state") {
     const forceRefresh = url.searchParams.get("refresh") === "1";

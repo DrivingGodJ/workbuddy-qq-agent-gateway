@@ -160,13 +160,13 @@ export async function prepareLiveConversationPrompt(context, prompt) {
   return [...sections, String(prompt || "")].join("\n\n");
 }
 
-/** The scope and callback never leave the Node gateway process. */
+/** QQ callbacks and the extension management capability stay in Node. */
 export function createLiveConversationTools({
   store, targetId, targetType, oneBot, fileManager, mediaDownloader = null, mediaRoot = null, stickerManager, qzone, homeAssistant = null, automationClient = null,
   trigger, triggerMessages, security, initialImageSequence, renderMessages,
   pokeSenderId = null, allowedPokeUserIds = [], stickers = [], canRun = () => true,
   readOnlyContextMessages = [], messageReader = new QqMessageReader({ oneBot, mediaDownloader, mediaRoot }), onEvent = () => {},
-  scheduledTask = false, qzoneActions = null, readSharedContext = null,
+  scheduledTask = false, qzoneActions = null, readSharedContext = null, independentPrivateChat = false,
   sourceContexts = [], sourceGroupId = null, sourceReadContent = "", requireSourceRead = false, isSourceRecalled = null,
   humanPacing = false, pacingConfig = DEFAULT_HUMAN_PACING, pacingRandom = Math.random, fetchImpl = fetch
 }) {
@@ -177,8 +177,15 @@ export function createLiveConversationTools({
     ? formatSubscriptionContexts(sourceContexts, { heading: "本轮唯一只读通知来源；必须向当前目标会话总结，不得向来源群发送" })
     : "");
   const effectiveRequireSourceRead = Boolean(requireSourceRead);
+  // Management changes executable code. Usage approval is assessed by the
+  // agent from conversation context, independently of this administrative grant.
+  const manage = independentPrivateChat && targetType === "private" && Boolean(OWNER_QQ_ID)
+    && String(targetId) === OWNER_QQ_ID && String(trigger?.senderId) === OWNER_QQ_ID
+    && trigger?.trust === "OWNER" && ["mention", "followup"].includes(trigger.reason)
+    && security?.turnSandbox?.type === "dangerFullAccess";
   const context = {
     liveMode: true,
+    extensionAccess: scheduledTask || effectiveRequireSourceRead ? null : { target: targetType + ":" + targetId, manage },
     canRead: () => canRun() && !context.failed && !context.ended,
     targetType,
     allowMessage: true,

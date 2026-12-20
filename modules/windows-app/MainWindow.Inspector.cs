@@ -284,6 +284,7 @@ public sealed partial class MainWindow
             () => SelectEfforts(FirstText(Selected(effort), modelConfig.Text("reasoningEffort", "low"))));
         model.IsEnabled = effort.IsEnabled = context.IsEnabled = !target.Linked;
         foreach (var control in new UIElement[] { model, catalogNote, effort, context, permission, permissionGuide, calendar, calendarNote, ha, haNote }) stack.Children.Add(control);
+        stack.Children.Add(Button("管理当前会话的扩展…", () => OpenSettingsAsync(6, target.Key)));
         if (target.Linked) stack.Children.Add(Muted("模型、思考强度与压缩阈值跟随目标群聊。"));
         if (target.Kind == "group")
         {

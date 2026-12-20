@@ -47,6 +47,7 @@ import tempfile
 import time
 import traceback
 import uuid
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
@@ -676,8 +677,9 @@ def _is_safe_workspace_bash(session: "Session", command: Any) -> bool:
     return True
 
 
-def session_extra_args(session: "Session") -> Dict[str, str]:
-    args: Dict[str, str] = {"autocompact": session.context_token_limit}
+def session_extra_args(session: "Session") -> Dict[str, Optional[str]]:
+    # Never let a workspace, plugin or unrelated CLI profile add servers to a QQ turn.
+    args: Dict[str, Optional[str]] = {"autocompact": session.context_token_limit, "strict-mcp-config": None}
     # Do not pass WorkBuddy CLI --json-schema here.  Some otherwise capable
     # models answer the AUTO notice correctly but never invoke the CLI's
     # synthetic StructuredOutput tool.  The CLI then keeps injecting
@@ -696,6 +698,25 @@ def session_extra_args(session: "Session") -> Dict[str, str]:
 def log(*args: Any) -> None:
     """日志一律走 stderr，绝不污染 stdout 的协议流。"""
     print("[bridge]", *args, file=sys.stderr, flush=True)
+
+
+def turn_extensions(session: "Session", params: Dict[str, Any]) -> Dict[str, Any]:
+    """The Node catalog resolves the real channel for every turn, including shared threads."""
+    scope = params.get("extensions")
+    if session.ephemeral or params.get("sourceReadOnly") or not isinstance(scope, dict):
+        return {}
+    servers = scope.get("servers")
+    if not isinstance(servers, dict):
+        return {}
+    return {
+        "servers": {name: spec for name, spec in servers.items()
+                    if re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", name)
+                    and "__" not in name and name.lower() != "qq_gateway"
+                    and isinstance(spec, dict) and not spec.get("disabled")},
+        "revision": str(scope.get("revision", "")),
+        "instructions": str(scope.get("instructions", "")),
+        "manage": scope.get("manage") is True,
+    }
 
 
 def emit(payload: Dict[str, Any]) -> None:
@@ -818,6 +839,7 @@ class Session:
         self.system_prompt: str = ""
         self.output_schema: Optional[str] = None
         self.source_read_only: bool = False
+        self.extensions: Dict[str, Any] = {}
         self.ephemeral: bool = False
         # SDK 自己生成的真实会话 id（ResultMessage.session_id）。
         # 注意：thread_id 是桥这边自己编的，不能拿去当 resume 参数 —— 用它续接
@@ -916,6 +938,7 @@ class Bridge:
             # 故意传一个不存在的模型：SDK 会抛错并列出本账号可用模型
             opts = CodeBuddyAgentOptions(
                 cwd=os.getcwd(), model="__probe__", permission_mode="plan",
+                extra_args={"strict-mcp-config": None},
                 request_timeout_ms=CONTROL_TIMEOUT_MS,
             )
             async with asyncio.timeout(25):
@@ -1106,9 +1129,20 @@ class Bridge:
         ready: asyncio.Future[None] = loop.create_future()
         close_event = asyncio.Event()
         self._active_clients[id(client)] = client
+        resources = ExitStack()
 
         async def lifecycle() -> None:
             try:
+                # The SDK serializes dictionaries on argv, including headers and
+                # env secrets. The CLI reads a file asynchronously after connect().
+                options = getattr(client, "options", None)
+                servers = getattr(options, "mcp_servers", None)
+                if isinstance(servers, dict) and servers:
+                    directory = resources.enter_context(tempfile.TemporaryDirectory(prefix="wb-qq-mcp-"))
+                    path = os.path.join(directory, "mcp.json")
+                    with open(path, "x", encoding="utf-8") as stream:
+                        json.dump({"mcpServers": servers}, stream)
+                    options.mcp_servers = path
                 await client.connect()
             except BaseException as exc:
                 self._active_clients.pop(id(client), None)
@@ -1137,6 +1171,7 @@ class Bridge:
                         await disconnect_fn()
 
         owner_task = asyncio.create_task(lifecycle())
+        owner_task.add_done_callback(lambda _: resources.close())
         setattr(client, "_wb_lifecycle", (close_event, owner_task))
         try:
             await ready
@@ -1425,13 +1460,28 @@ class Bridge:
             HookMatcher, PermissionResultAllow, PermissionResultDeny,
         )
 
+        extensions = {} if session.ephemeral or session.source_read_only else session.extensions
+        # Read-only CLI sessions have no ToolSearch. Inline their scoped tools.
+        mcp_servers = {
+            name: {**spec, "defer_loading": session.permission_mode != "dontAsk"}
+            for name, spec in extensions.get("servers", {}).items()
+        }
+
+        def permitted_mcp(name: str) -> bool:
+            parts = name.split("__", 2)
+            return (not session.ephemeral and len(parts) == 3 and bool(parts[2])
+                    and (parts[1] == "qq_gateway" or parts[1] in mcp_servers))
+
         async def can_use_tool(name: str, _input: Dict[str, Any], _options: Any):
-            # This approves only our local MCP route and sandboxed built-in tools.
             # The Node gateway still validates the active turn, OWNER/poke scope and exact sticker ID.
             requested = _input.get("toolName") if name == "DeferExecuteTool" else name
             tool_input = _extract_tool_input(name, _input)
-            if isinstance(requested, str) and requested.startswith("mcp__qq_gateway__"):
+            if requested == "ToolSearch" and extensions.get("servers") and session.permission_mode != "dontAsk":
                 return PermissionResultAllow()
+            if isinstance(requested, str) and requested.startswith("mcp__"):
+                if permitted_mcp(requested):
+                    return PermissionResultAllow()
+                return PermissionResultDeny(message="MCP server not enabled for this turn")
             if requested == "ViewImage":
                 if _can_use_view_image(session, tool_input):
                     return PermissionResultAllow()
@@ -1500,13 +1550,16 @@ class Bridge:
             turn.tool_attempts.add(name)
             emit({"jsonrpc": "2.0", "method": "turn/toolAttempt", "params": {
                 "threadId": turn.thread_id, "turnId": turn.turn_id, "name": name}})
+            if name == "Skill":
+                return {"continue_": False, "stopReason": "请通过 read_extension_skill 加载本轮已分配的 Skill"}
+            if name.startswith("mcp__") and not permitted_mcp(name):
+                return {"continue_": False, "stopReason": "本轮未授权该 MCP 服务"}
             return {"continue_": True}
 
         self._ensure_resume_history(session.cwd, resume)
         extra_args = session_extra_args(session)
         mcp_endpoint = os.environ.get("WORKBUDDY_QQ_MCP_ENDPOINT", "")
         mcp_secret = os.environ.get("WORKBUDDY_QQ_MCP_SECRET", "")
-        mcp_servers = {}
         # Read-only scheduled QQ Space turns still need the scoped gateway MCP.
         # The Node active-turn context denies tools outside that scheduled task.
         if not session.ephemeral and mcp_endpoint and mcp_secret:
@@ -1522,10 +1575,14 @@ class Bridge:
                 "env": {
                     "WORKBUDDY_QQ_MCP_ENDPOINT": mcp_endpoint,
                     "WORKBUDDY_QQ_MCP_SECRET": mcp_secret,
+                    **({"WORKBUDDY_QQ_EXTENSIONS": "manage" if extensions.get("manage") else "use"}
+                       if extensions else {}),
                     **({"WORKBUDDY_QQ_MCP_SOURCE_ONLY": "1"} if session.source_read_only else {}),
                 },
             }
         system_parts = [session.system_prompt] if session.system_prompt else []
+        if extensions.get("instructions"):
+            system_parts.append(extensions["instructions"])
         opts = CodeBuddyAgentOptions(
             cwd=session.cwd,
             model=session.model,
@@ -1537,6 +1594,8 @@ class Bridge:
             tools=[] if session.source_read_only
             else READ_ONLY_TOOLS if session.permission_mode == "dontAsk" else None,
             mcp_servers=mcp_servers,
+            # Only the qq_gateway subprocess receives the real bridge credentials.
+            env={"WORKBUDDY_QQ_MCP_ENDPOINT": "", "WORKBUDDY_QQ_MCP_SECRET": ""},
             system_prompt=AppendSystemPrompt(append="\n\n".join(system_parts))
             if system_parts else None,
             hooks={
@@ -1776,7 +1835,9 @@ class Bridge:
             async with session.lock:
                 # 档位是 CLI 启动参数（--effort），热改不了：变了就重建 client 并续接同一 thread
                 incoming_effort = normalize_effort(params.get("effort"))
+                incoming_extensions = turn_extensions(session, params)
                 launch_changed = any([
+                    incoming_extensions != session.extensions,
                     model != session.model,
                     incoming_effort != session.effort,
                     incoming_context != session.context_token_limit,
@@ -1805,6 +1866,7 @@ class Bridge:
                     session.permission_mode = permission_mode
                     session.output_schema = incoming_output_schema
                     session.source_read_only = incoming_source_read_only
+                    session.extensions = incoming_extensions
                     session.system_prompt = incoming_system_prompt
 
                 if refresh_client and session.client is not None and session.sdk_session_id:
@@ -2390,7 +2452,8 @@ async def serve() -> None:
             # Windows subprocess pipes may not support overlapped IO on the inherited handle.
             return await asyncio.to_thread(sys.stdin.buffer.readline)
     else:
-        reader = asyncio.StreamReader()
+        # One JSON line includes the prompt plus scoped MCP definitions.
+        reader = asyncio.StreamReader(limit=16 * 1024 * 1024)
         await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
         read_line = reader.readline
 

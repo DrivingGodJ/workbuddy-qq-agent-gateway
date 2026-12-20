@@ -11,7 +11,7 @@ const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const RATE_LIMIT_WINDOW_MS = 5 * 60 * 1000;
 const RATE_LIMIT_MAX_ATTEMPTS = 5;
 const RESERVED_PORTS = new Set([3000, 3001, 5099, 6081]);
-const STATIC_ASSET_PATHS = new Set(["/client.css", "/client.js", "/client-status.js"]);
+const STATIC_ASSET_PATHS = new Set(["/client.css", "/client.js", "/client-status.js", "/extensions.js"]);
 
 export function isPrivateLanAddress(address) {
   let raw = String(address || "").trim();

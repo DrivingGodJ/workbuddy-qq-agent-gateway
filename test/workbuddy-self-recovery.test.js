@@ -59,7 +59,7 @@ test("a second timeout cannot start a third model turn", async () => {
   assert.equal(starts.length, 2);
 });
 
-for (const name of ["Bash", "Write", "Agent", "mcp__qq_gateway__send_message", "mcp__qq_gateway__control_home_device", "unknown"]) {
+for (const name of ["Bash", "Write", "Agent", "mcp__qq_gateway__send_message", "mcp__qq_gateway__control_home_device", "mcp__personal__edit", "unknown"]) {
   test(`a possibly side-effecting tool attempt (${name}) forbids replay`, async () => {
     const { client, starts, request } = fixture();
     const result = client.runTurn(request).catch((e) => e);

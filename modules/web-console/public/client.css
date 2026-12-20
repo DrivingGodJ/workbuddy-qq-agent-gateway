@@ -1406,7 +1406,7 @@ h2 { font-size: 17px; line-height: 1.25; letter-spacing: -0.015em; }
 .settings-drawer::backdrop { background: rgb(0 0 0 / 55%); }
 .settings-heading { display: flex; flex: 0 0 auto; align-items: center; justify-content: space-between; gap: 14px; padding: 16px 18px; border-bottom: 1px solid var(--border); }
 .settings-heading h2 { margin: 5px 0; }
-.settings-tabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; padding: 10px 18px; border-bottom: 1px solid var(--border); background: #0e1217; flex: 0 0 auto; }
+.settings-tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; padding: 10px 18px; border-bottom: 1px solid var(--border); background: #0e1217; flex: 0 0 auto; }
 .settings-tab { min-height: 34px; border: 1px solid var(--border); border-radius: 8px; padding: 6px 8px; color: var(--muted); background: #151b22; font-size: 12px; font-weight: 600; transition: all 140ms ease; }
 .settings-tab.selected { color: #d8f1ff; border-color: #376c8e; background: var(--accent-soft); }
 .settings-scroll { flex: 1; min-height: 0; overflow: auto; padding: 12px 18px 24px; }
@@ -1629,3 +1629,21 @@ h2 { font-size: 17px; line-height: 1.25; letter-spacing: -0.015em; }
   .sticker-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .qzone-filter-group { flex-wrap: wrap; }
 }
+
+.ext-bar, .ext-actions { display:flex; align-items:center; flex-wrap:wrap; gap:8px }
+.ext-bar [aria-pressed=true] { color:var(--accent); background:var(--accent-soft); border-color:var(--accent) }
+#refreshExtensions { margin-left:auto }
+#extensionList, #extensionList form, .ext-choices { display:grid; gap:10px }
+#extensionList form { padding:14px; border-top:1px solid var(--border) }
+#extensionList label { display:grid; gap:6px; font-size:13px; color:var(--muted) }
+#extensionList label:has(input[type=checkbox]) { display:flex; align-items:center; gap:10px; min-height:30px; color:var(--text) }
+#extensionList input:not([type=checkbox]), #extensionList select, #extensionList textarea {
+  min-width:0; width:100%; border:1px solid var(--border-strong); border-radius:8px; padding:9px;
+  font:inherit; background:var(--surface); color:var(--text)
+}
+#extensionList input[type=checkbox] { accent-color:var(--accent); width:16px; height:16px }
+#extensionList summary span { font-size:12px; color:var(--muted); font-weight:400 }
+#extensionList p { margin:0; overflow-wrap:anywhere }
+#extensionList .ext-remove { color:var(--danger); margin-left:auto }
+#extensionNotice { margin:12px 0 }
+#extensionNotice.error { color:var(--danger) }

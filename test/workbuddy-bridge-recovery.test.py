@@ -40,6 +40,110 @@ class FakeClient:
 
 
 class BridgeRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    def test_catalog_excludes_builtin_overrides_and_disposable_turns(self) -> None:
+        session = BRIDGE_MODULE.Session("thread", "/tmp")
+        params = {"extensions": {"servers": {
+            "example-app": {"command": "example"}, "qq_gateway": {}, "bad__prefix": {},
+            "disabled": {"disabled": True}, "bad": None,
+        }}}
+        scope = BRIDGE_MODULE.turn_extensions(session, params)
+        self.assertEqual(set(scope["servers"]), {"example-app"})
+        self.assertEqual(BRIDGE_MODULE.turn_extensions(session, {**params, "sourceReadOnly": True}), {})
+        self.assertEqual(BRIDGE_MODULE.turn_extensions(session, {}), {})
+        session.ephemeral = True
+        self.assertEqual(BRIDGE_MODULE.turn_extensions(session, params), {})
+
+    async def test_mcp_credentials_stay_off_argv_and_servers_are_scoped_for_direct_and_deferred_calls(self) -> None:
+        from codebuddy_agent_sdk import PermissionResultAllow, PermissionResultDeny
+        bridge = BRIDGE_MODULE.Bridge()
+        session = BRIDGE_MODULE.Session("private-thread", "/tmp")
+        session.permission_mode = "bypassPermissions"
+        session.extensions = {"servers": {"example-app": {"command": "example", "env": {"TEST": "fixture"}}}, "instructions": "test"}
+        fake = FakeClient()
+        fake.connect = AsyncMock()
+
+        def factory(*, options):
+            fake.options = options
+            return fake
+
+        with patch.dict(os.environ, {"WORKBUDDY_QQ_MCP_ENDPOINT": "http://127.0.0.1:1/call",
+                                     "WORKBUDDY_QQ_MCP_SECRET": "test-secret"}), \
+                patch("codebuddy_agent_sdk.CodeBuddySDKClient", side_effect=factory):
+            await bridge._make_client(session)
+        options = fake.options
+        path = pathlib.Path(options.mcp_servers)
+        try:
+            self.assertIn("strict-mcp-config", options.extra_args)
+            self.assertEqual(options.env["WORKBUDDY_QQ_MCP_SECRET"], "")
+            servers = json.loads(path.read_text(encoding="utf-8"))["mcpServers"]
+            self.assertEqual(servers["qq_gateway"]["env"]["WORKBUDDY_QQ_MCP_SECRET"], "test-secret")
+            self.assertEqual(servers["example-app"]["env"], {"TEST": "fixture"})
+            self.assertNotIn("test-secret", options.system_prompt.append)
+            turn = BRIDGE_MODULE.Turn(session.thread_id, "current-turn", "private:fixture")
+            bridge.turns[turn.turn_id] = turn
+            pre_tool = options.hooks["PreToolUse"][0].hooks[0]
+            for name, allowed in [("mcp__example-app__query", True), ("mcp__qq_gateway__read_messages", True),
+                                  ("mcp__example-app-other__query", False), ("mcp__other__query", False)]:
+                for tool, data in [(name, {}), ("DeferExecuteTool", {"toolName": name})]:
+                    decision = await options.can_use_tool(tool, data, None)
+                    self.assertIsInstance(decision, PermissionResultAllow if allowed else PermissionResultDeny)
+                    with patch.object(BRIDGE_MODULE, "emit"):
+                        pre = await pre_tool({"tool_name": tool, "tool_input": data}, None, {})
+                    self.assertEqual(pre["continue_"], allowed)
+                    self.assertIn(name, turn.tool_attempts)
+        finally:
+            await bridge._disconnect_client(fake)
+        self.assertFalse(path.exists())
+
+    async def test_scoped_mcp_change_and_revocation_reconnect_the_same_session_before_query(self) -> None:
+        from codebuddy_agent_sdk import ResultMessage
+        bridge = BRIDGE_MODULE.Bridge()
+        session = BRIDGE_MODULE.Session("private-thread", "/tmp")
+        session.permission_mode = "bypassPermissions"
+        session.sdk_session_id = "original-session"
+        bridge._remember_session_id = lambda *_: None
+        bridge._ensure_resume_history = lambda *_: None
+        created = []
+
+        async def response():
+            yield ResultMessage(subtype="success", duration_ms=0, duration_api_ms=0, is_error=False,
+                                num_turns=1, session_id="original-session", result="ok")
+
+        def factory(*, options):
+            client = FakeClient()
+            client.connect = AsyncMock()
+            client.query = AsyncMock()
+            client.receive_response = response
+            created.append((client, options))
+            return client
+
+        async def run(command=None):
+            turn = BRIDGE_MODULE.Turn(session.thread_id, "turn", "private:fixture")
+            bridge.turns[turn.turn_id] = turn
+            await bridge._run_turn(turn, session, {
+                "prompt": "test", "groupId": turn.group_id, "turnSandbox": {"type": "dangerFullAccess"},
+                "extensions": {"servers": {"personal": {"command": command}}} if command else None,
+            })
+            self.assertIsNotNone(session.client)
+            self.assertEqual(session.sdk_session_id, "original-session")
+
+        with patch("codebuddy_agent_sdk.CodeBuddySDKClient", side_effect=factory), patch.object(BRIDGE_MODULE, "emit"):
+            await run()
+            for command in ["first", "first", "changed"]:
+                await run(command)
+                self.assertEqual(session.extensions["servers"]["personal"]["command"], command)
+            self.assertEqual(len(created), 3)
+            await run()
+            self.assertEqual(session.extensions, {})
+            await run("added")
+            await run()
+            self.assertEqual(session.extensions, {})
+            self.assertEqual(len(created), 6)
+            self.assertTrue(all(opts.resume == "original-session" for _, opts in created))
+            self.assertTrue(all(client.disconnected for client, _ in created[:-1]))
+            self.assertEqual(sum(client.query.await_count for client, _ in created), 7)
+            await bridge._disconnect_client(session.client)
+
     def test_usage_keeps_sdk_fields_raw_and_missing_cache_unknown(self) -> None:
         from types import SimpleNamespace
         result = SimpleNamespace(usage={"input_tokens": 7, "output_tokens": 3}, num_turns=2)

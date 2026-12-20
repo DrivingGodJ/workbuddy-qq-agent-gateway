@@ -143,6 +143,7 @@ public final class AppState {
     public var inspectorPresented: Bool = true
     public var searchQuery: String = ""
     public var embeddedWebSheet: EmbeddedWebSheetKind?
+    public var extensionTarget: String?
     public var settingsRequestedTab: String?
     public var pendingDeleteTarget: ConversationTarget?
     public var pendingResetTarget: ConversationTarget?

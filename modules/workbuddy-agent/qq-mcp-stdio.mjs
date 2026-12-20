@@ -313,6 +313,29 @@ const allTools = [
     }, required: ["type", "uin", "tid"], additionalProperties: false }
   }
 ];
+if (process.env.WORKBUDDY_QQ_EXTENSIONS) {
+  allTools.push({
+    name: "list_extensions",
+    description: "查看本轮可用的扩展与批准规则。OWNER 管理轮可查看全局安装列表、可导入来源和会话编号。",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false }
+  }, {
+    name: "read_extension_skill",
+    description: "按名称读取当前会话已分配的 Skill，默认 SKILL.md。需要资料时传入相对路径。遵守此扩展的批准规则。",
+    inputSchema: { type: "object", properties: { name: { type: "string" }, path: { type: "string" } },
+      required: ["name"], additionalProperties: false }
+  });
+}
+if (process.env.WORKBUDDY_QQ_EXTENSIONS === "manage") allTools.push({
+  name: "manage_extensions",
+  description: "仅限 OWNER 明确要求的扩展管理。先 list_extensions 核对，安装或更新传 source（来源标识、本机绝对路径、GitHub 地址或 MCP JSON，禁止在对话粘贴凭据）。save 传完整策略。安装默认仅 OWNER 私聊。变更下一轮生效。",
+  inputSchema: { type: "object", properties: {
+    action: { type: "string", enum: ["install", "update", "save", "remove", "reload"] },
+    kind: { type: "string", enum: ["skill", "mcp"] }, name: { type: "string" }, source: { type: "string" },
+    enabled: { type: "boolean" }, scope: { type: "string", enum: ["all", "include", "exclude"] },
+    targets: { type: "array", items: { type: "string" }, description: "会话键，如 group:12345 或 private:12345" },
+    revision: { type: "string" }, approval: { type: "string", enum: ["owner", "everyone"] }
+  }, required: ["action", "kind"], additionalProperties: false }
+});
 const tools = process.env.WORKBUDDY_QQ_MCP_SOURCE_ONLY === "1"
   ? allTools.filter((tool) => ["read_source_messages", "read_forward_messages", "read_link", "read_gif_frames"].includes(tool.name))
   : allTools;
@@ -341,6 +364,7 @@ for await (const line of lines) {
         body: JSON.stringify({ threadId, name: request.params?.name, arguments: request.params?.arguments || {} }),
         signal: AbortSignal.timeout(request.params?.name === "wait_for_messages"
           ? Math.min(126_000, Number(request.params?.arguments?.seconds || 0) * 1000 + 6000)
+          : request.params?.name === "manage_extensions" ? 120_000
           : request.params?.name === "save_chat_media" ? 120_000
           : ["read_calendar_reminders", "add_calendar_reminder", "delete_calendar_reminder", "read_attachment", "read_qzone_feed_images"].includes(request.params?.name) ? 30_000
           : request.params?.name === "inspect_sticker" ? 20_000
