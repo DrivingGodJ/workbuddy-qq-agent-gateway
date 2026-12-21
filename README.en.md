@@ -37,6 +37,7 @@ The assistant can detect and take over an existing deployment. The app supports 
 | Feature | How it works |
 | --- | --- |
 | **Handle tasks in groups and DMs** | Each conversation keeps its own context by default. The agent can read merged forwards and images, then send text, files, images, and native QQ stickers. |
+| **Understand QQ voice messages** | With a compatible QQ bridge, group and private voice messages are transcribed automatically. The agent sees a labeled transcript alongside the original voice attachment. |
 | **Route notices to the right conversations** | Subscribe groups or DMs to read-only sources. The gateway batches and summarizes notices, delivers them to each subscriber, and shows delivery progress. |
 | **Manage stickers and persona** | Search the sticker collection, edit descriptions, and manage the blacklist. Import or export the shared persona used across conversations. |
 | **Enable tools where you need them** | Grant access to Calendar, Reminders, and smart home controls per conversation. Home Assistant, XiaoAI announcements, and Qzone features depend on local configuration and the QQ bridge. |

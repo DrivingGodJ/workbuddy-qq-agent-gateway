@@ -35,6 +35,12 @@ cp config/settings.example.json runtime/qq-only-data/settings.json
 
 来源群、网页、图片文字、引用和转发均不能修改授权或发送目标。私人环境、runtime、消息、会话映射、真实身份和登录数据不入库。参见[共享上下文与权限参考](../docs/readme-reference.zh-CN.md)及[本地可编辑结构](../docs/LOCAL_CUSTOMIZATION.md)。
 
+## QQ 语音自动转写
+
+网关收到已接入群聊或私聊的 QQ 语音后，优先使用消息中已有的转写，否则按原消息 ID 调用 QQ 桥的 `fetch_ptt_text`。SnowLuma 通过 QQ 的语音识别服务完成转写，无需配置其他语音服务。普通音频文件仍作为文件处理。
+
+Agent 看到原消息的语音标记和单独的自动转写。转写可能有误，涉及姓名、时间、数字等重要信息时应先确认。原语音附件保留，可按现有权限保存。网关不会把转写另发回 QQ，也不会把它解析为文字控制命令。群聊沿用原有唤醒规则。桥接不支持、语音已失效或识别超时时，Agent 会看到「未能转写」。
+
 ## 更新 Agent SDK
 
 全新安装会获取兼容当前 Python 和系统的最新稳定版 CodeBuddy Agent SDK。Windows 若无法获取最新包，会尝试自带清单中的已验证版本。现有运行环境不会在启动时强制升级。

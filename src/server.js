@@ -34,6 +34,7 @@ import { SpeakerGreetingCoordinator } from "./qq/speaker-greeting-coordinator.js
 import { normalizeSpeakerGreetings } from "./qq/speaker-greeting-settings.js";
 import { parseSpeakerWeatherLocation } from "./qq/speaker-greeting-weather.js";
 import { normalizeOneBotGroupMessage, normalizeOneBotGroupPoke, normalizeOneBotPrivateMessage, formatLocalTime, renderOneBotMessageText } from "./qq/message-normalizer.js";
+import { createVoiceMessageOrder, fetchVoiceTranscript } from "./qq/voice-message.js";
 import { OneBotClient } from "./qq/onebot-client.js";
 import { PrivateWorker } from "./qq/private-worker.js";
 import { AGENT_QQ_ID, OWNER_QQ_ID, getAgentName, parseOwnerControlCommand } from "./security/policy.js";
@@ -214,6 +215,7 @@ await personaStore.init();
 await migrateWorkBuddyConversationConfigs(store);
 await migrateWorkBuddyConversationConfigs(privateStore);
 
+const inVoiceOrder = createVoiceMessageOrder();
 const oneBot = new OneBotClient({
   baseUrl: oneBotBaseUrl, accessToken: oneBotAccessToken, readOnlyGroupIds: subscriptionStore.sourceGroupIds(),
   fileUploadTimeoutMs: Number(process.env.WORKBUDDY_QQ_FILE_UPLOAD_TIMEOUT_MS || settings.qq?.files?.uploadTimeoutMs || 6 * 60 * 60 * 1000),
@@ -391,6 +393,49 @@ const stickerLabeler = new EphemeralStickerLabeler({
   onEvent: recordEvent
 });
 await stickerLabeler.init();
+
+const TARGET_UPDATE_EVENTS = new Set([
+  "message",
+  "private-message",
+  "poke",
+  "message-recalled",
+  "private-message-recalled",
+  "own-message-recalled",
+  "thread-created",
+  "private-thread-created",
+  "turn-started",
+  "turn-completed",
+  "turn-failed",
+  "error",
+  "private-turn-started",
+  "private-turn-completed",
+  "private-turn-failed",
+  "private-error",
+  "agent-recovering",
+  "agent-finished",
+  "messages-read",
+  "messages-processed",
+  "conversation-queued",
+  "conversation-waiting",
+  "conversation-stopped",
+  "conversation-completed",
+  "recall-cancelled",
+  "private-recall-cancelled",
+  "send-tool-recovery",
+  "private-send-tool-recovery",
+  "delivery-completed",
+  "private-delivery-completed",
+  "file-upload-started",
+  "group-management",
+  "home-assistant-action",
+  "control",
+  "instruction-refresh-started",
+  "instruction-refresh-completed",
+  "instruction-refresh-error",
+  "superseded-thread-deleted",
+  "superseded-thread-delete-failed",
+  "persona-error"
+]);
 
 const sseClients = new Set();
 const recentEvents = [];
@@ -1516,8 +1561,15 @@ async function handleOneBotEvent(payload) {
     return { ignored: true, reason: "Only QQ group and private messages are handled" };
   }
   if (String(payload.user_id || "") === String(payload.self_id || "")) return { status: "ignored", reason: "Self message" };
-  if (payload.message_type === "private") return handlePrivateMessage(payload);
+  if (payload.message_type === "private") {
+    const message = normalizeOneBotPrivateMessage(payload);
+    return inVoiceOrder(message, () => handlePrivateMessage(payload, message));
+  }
   const message = normalizeOneBotGroupMessage(payload);
+  return inVoiceOrder(message, () => handleGroupMessage(payload, message));
+}
+
+async function handleGroupMessage(payload, message) {
   const isSource = subscriptionStore.sourceGroupIds().includes(message.groupId);
   if (removingTargets.has(`group:${message.groupId}`)) return {status:"ignored",reason:"Conversation is being removed"};
   if (!isSource && !allowedGroups.includes(message.groupId)) return { status: "ignored", reason: "Group is not managed" };
@@ -1668,8 +1720,7 @@ async function handleGroupPoke(payload) {
   };
 }
 
-async function handlePrivateMessage(payload) {
-  const message = normalizeOneBotPrivateMessage(payload);
+async function handlePrivateMessage(payload, message) {
   if (targetAllowlist.isRemoved("private",message.senderId) || removingTargets.has(`private:${message.senderId}`)) return {status:"ignored",reason:"Conversation was removed"};
   const known = privateStore.listGroups().some((item) => item.groupId === message.senderId);
   if (!known && message.senderId !== OWNER_QQ_ID) return { status: "ignored", reason: "Private Agent chat is not configured" };
@@ -1716,6 +1767,8 @@ async function handlePrivateMessage(payload) {
 }
 
 async function hydrateMessage(payload, message) {
+  // Start only after allowlist, self, duplicate and recall checks. Run in parallel with media caching.
+  const voice = fetchVoiceTranscript(message, oneBot);
   await hydrateMentionNames(payload, message);
   if (message.replyToMessageId) {
     const quotedRecalled = payload.message_type === "private"
@@ -1794,6 +1847,8 @@ async function hydrateMessage(payload, message) {
       timeoutMs: Number(process.env.WORKBUDDY_QQ_ATTACHMENT_PRECACHE_TIMEOUT_MS || 12_000)
     });
   }
+  const transcript = await voice;
+  if (transcript) message.attachments[transcript.index].voiceTranscript = transcript.text;
 }
 
 function findSessionQuote(snapshot, messageId) {
@@ -2494,49 +2549,6 @@ function referencedMedia() {
   const sourceMedia = Object.values(subscriptionState.sources || {}).flatMap((source) => source.messages || []).flatMap((message) => [...(message.images || []), ...(message.attachments || [])]);
   return [...store.referencedMedia(), ...privateStore.referencedMedia(), ...sourceMedia];
 }
-
-const TARGET_UPDATE_EVENTS = new Set([
-  "message",
-  "private-message",
-  "poke",
-  "message-recalled",
-  "private-message-recalled",
-  "own-message-recalled",
-  "thread-created",
-  "private-thread-created",
-  "turn-started",
-  "turn-completed",
-  "turn-failed",
-  "error",
-  "private-turn-started",
-  "private-turn-completed",
-  "private-turn-failed",
-  "private-error",
-  "agent-recovering",
-  "agent-finished",
-  "messages-read",
-  "messages-processed",
-  "conversation-queued",
-  "conversation-waiting",
-  "conversation-stopped",
-  "conversation-completed",
-  "recall-cancelled",
-  "private-recall-cancelled",
-  "send-tool-recovery",
-  "private-send-tool-recovery",
-  "delivery-completed",
-  "private-delivery-completed",
-  "file-upload-started",
-  "group-management",
-  "home-assistant-action",
-  "control",
-  "instruction-refresh-started",
-  "instruction-refresh-completed",
-  "instruction-refresh-error",
-  "superseded-thread-deleted",
-  "superseded-thread-delete-failed",
-  "persona-error"
-]);
 
 function eventTargetKey(event = {}) {
   if (event.targetType && event.targetId) {

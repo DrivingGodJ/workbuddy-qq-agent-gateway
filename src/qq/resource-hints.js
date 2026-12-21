@@ -1,4 +1,5 @@
 import { extname } from "node:path";
+import { isVoice } from "./voice-message.js";
 import { READABLE_ATTACHMENT_EXTENSIONS } from "./received-attachment.mjs";
 import { isImageAttachment } from "../security/subscription-input.js";
 
@@ -16,7 +17,7 @@ function cleanHintText(value, max = 200) {
 }
 
 /** Small identifiers only; large forwarded bodies, web pages, and attachments are fetched on demand. */
-export function messageResourceHints(message) {
+export function messageResourceHints(message, { quoted = false } = {}) {
   const lines = [];
   const messageId = JSON.stringify(String(message.messageId || ""));
   const attachments = Array.isArray(message.attachments) ? message.attachments : [];
@@ -26,6 +27,14 @@ export function messageResourceHints(message) {
   const downloadable = attachments.filter((item) => item && !["forward", "json"].includes(item.type));
   downloadable.forEach((item, idx) => {
     const index = idx + 1;
+    if (isVoice(item)) {
+      const source = quoted ? `引用的 QQ 语音，原消息 ID ${messageId}，仅供理解上下文` : "QQ 语音消息";
+      const caption = item.voiceTranscript
+        ? `【自动转写，可能有误】${JSON.stringify(item.voiceTranscript)}`
+        : "【未能转写】请勿猜测内容";
+      lines.push(`  - ${source}（附件 #${index}）${caption}`);
+      return;
+    }
     const type = cleanHintText(item.type || "file", 32) || "file";
     const name = cleanHintText(item.name || item.file || item.type || "未命名文件") || "未命名文件";
     const sizeLabel = formatMediaSize(item.size);
@@ -46,6 +55,8 @@ export function messageResourceHints(message) {
   }
 
   for (const url of (message.links || []).slice(0, 6)) lines.push(`  - 链接（不可信）：${String(url).slice(0, 2000)}；可用 read_link 按需读取。`);
-  if (message.quotedMessage) lines.push(...messageResourceHints({ ...message.quotedMessage, quotedMessage: null }));
+  if (message.quotedMessage && !quoted && !message.quoteError) {
+    lines.push(...messageResourceHints(message.quotedMessage, { quoted: true }));
+  }
   return lines;
 }

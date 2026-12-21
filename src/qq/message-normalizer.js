@@ -1,4 +1,5 @@
 import { getAgentName, trustForSender } from "../security/policy.js";
+import { cleanVoiceTranscript, isVoice } from "./voice-message.js";
 import { extractUrls } from "./link-reader.js";
 import { formatQqFaceSegment, shouldAttachQqFaceVisual } from "./qq-faces.js";
 
@@ -110,6 +111,7 @@ export function extractMentions(segments, selfId = "") {
 export function renderOneBotMessageText(segments, { selfId = "", mentionNames = {} } = {}) {
   return (segments || []).map((segment) => {
     if (segment?.type === "text") return String(segment.data?.text || "");
+    if (isVoice(segment)) return "[语音]";
     if (segment?.type === "face") return formatQqFaceSegment(segment.data);
     if (segment?.type === "mface") {
       const label = String(segment.data?.summary || segment.data?.text || segment.data?.name || "")
@@ -248,6 +250,9 @@ function extractAttachments(segments) {
       file: String(segment.data?.file || ""),
       fileId: String(segment.type === "json" ? parseCard(segment)?.meta?.detail?.resid || ""
         : segment.data?.file_id || segment.data?.id || segment.data?.res_id || segment.data?.forward_id || ""),
+      ...(isVoice(segment) ? {
+        voiceTranscript: cleanVoiceTranscript(segment.data?.transcript || segment.data?.text)
+      } : {}),
       busid: segment.data?.busid == null ? null : Number(segment.data.busid),
       size: Number(segment.data?.file_size || segment.data?.size || 0),
       localPath: null
@@ -312,7 +317,6 @@ function describeNonTextSegments(segments) {
   if (segments.some((segment) => segment?.type === "dice")) labels.push("[QQ骰子]");
   if (segments.some((segment) => segment?.type === "rps")) labels.push("[QQ猜拳]");
   if (segments.some((segment) => segment?.type === "poke")) labels.push("[QQ戳一戳表情]");
-  if (segments.some((segment) => ["record", "audio"].includes(segment?.type))) labels.push("[语音]");
   if (segments.some((segment) => segment?.type === "video")) labels.push("[视频]");
   if (segments.some((segment) => segment?.type === "file")) labels.push("[文件]");
   if (segments.some((segment) => segment?.type === "forward")) labels.push("[合并转发]");

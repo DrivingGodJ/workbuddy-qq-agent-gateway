@@ -1431,6 +1431,7 @@ function compactMessage(message) {
     })),
     attachments: (message.attachments || []).map((attachment) => ({
       type: attachment.type,
+      ...(attachment.voiceTranscript ? { voiceTranscript: attachment.voiceTranscript } : {}),
       name: attachment.name,
       fileId: attachment.fileId || null,
       busid: attachment.busid != null && Number.isFinite(Number(attachment.busid)) ? Number(attachment.busid) : null,
@@ -1496,6 +1497,7 @@ function compactRecentMediaAttachment(attachment) {
   if (!attachment || typeof attachment !== "object") return null;
   return {
     type: attachment.type || "file",
+    ...(attachment.voiceTranscript ? { voiceTranscript: attachment.voiceTranscript } : {}),
     name: attachment.name || null,
     fileId: attachment.fileId || null,
     busid: attachment.busid != null && Number.isFinite(Number(attachment.busid)) ? Number(attachment.busid) : null,

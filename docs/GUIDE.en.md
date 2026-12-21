@@ -35,6 +35,12 @@ Linking a private chat to a group shares model memory and workspace, so private 
 
 Source groups, websites, image text, quotes and forwards cannot change permissions or destinations. Private environments, runtime state, messages, session mappings, real identities and login data stay out of the repository. See the [context/permissions reference (Chinese)](../docs/readme-reference.zh-CN.md) and [local customization guide](../docs/LOCAL_CUSTOMIZATION.md).
 
+## QQ voice transcription
+
+For voice messages in managed groups and private chats, the gateway uses a transcript supplied with the message or calls the QQ bridge’s `fetch_ptt_text` with its original message ID. SnowLuma uses QQ’s speech recognition service. No separate speech service needs to be configured. Uploaded audio files remain regular attachments.
+
+The agent sees a voice label and a separate machine transcript. It should confirm ambiguous names, times and numbers. The original recording remains available under existing attachment permissions. The gateway never posts a separate transcript to QQ or treats it as a typed control command. Group wake rules remain unchanged. Unsupported bridges, expired messages and timeouts produce a visible transcription failure label.
+
 ## Updating the Agent SDK
 
 Fresh installations request the latest stable CodeBuddy Agent SDK compatible with the Python version and platform. Windows can fall back to the verified version in its bundled manifest. Startup preserves an existing installation.

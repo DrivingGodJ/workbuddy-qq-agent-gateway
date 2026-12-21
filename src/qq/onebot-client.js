@@ -93,6 +93,15 @@ export class OneBotClient {
     return result.data || null;
   }
 
+  async getVoiceText(messageId) {
+    const id = String(messageId ?? "");
+    if (!/^-?\d+$/u.test(id) || !Number.isSafeInteger(Number(id))) return "";
+    // QQ may resolve asynchronously. SnowLuma waits up to 20 seconds for its result push.
+    const result = await this.request("/fetch_ptt_text", { message_id: Number(id) }, { timeoutMs: 22_000 });
+    if (result.body?.retcode != null && Number(result.body.retcode) !== 0) return "";
+    return typeof result.data === "string" ? result.data : result.data?.text;
+  }
+
   async deleteMessage(messageId) {
     const id = String(messageId || "").trim();
     if (!/^-?\d+$/u.test(id)) throw new Error("无效的 QQ 消息 ID");
