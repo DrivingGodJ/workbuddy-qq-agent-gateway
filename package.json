@@ -1,19 +1,22 @@
 {
   "name": "workbuddy-qq-agent-gateway",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "private": true,
   "type": "module",
   "scripts": {
     "start": "node src/server.js",
     "test": "node scripts/run-tests.mjs",
     "demo": "node scripts/demo-server.mjs",
-    "audit:public": "node scripts/audit-public.mjs"
+    "audit:public": "node scripts/audit-public.mjs",
+    "prepare:voice": "node scripts/prepare-voice.mjs"
   },
   "engines": {
     "node": ">=20.6"
   },
   "dependencies": {
     "ical.js": "^2.2.1",
-    "saxes": "^6.0.0"
+    "saxes": "^6.0.0",
+    "sherpa-onnx-node": "2.0.4",
+    "silk-wasm": "3.7.1"
   }
 }

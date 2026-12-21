@@ -1,10 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { normalizeOneBotGroupMessage, normalizeOneBotPrivateMessage } from "../src/qq/message-normalizer.js";
-import { cleanVoiceTranscript, createVoiceMessageOrder, fetchVoiceTranscript } from "../src/qq/voice-message.js";
+import { transcribeCachedVoice } from "../src/qq/local-voice.js";
+import { cleanVoiceTranscript, completeVoiceTranscripts, createVoiceMessageOrder, fetchVoiceTranscript } from "../src/qq/voice-message.js";
 import { OneBotClient } from "../src/qq/onebot-client.js";
 import { SessionStore } from "../src/storage/session-store.js";
 import { buildTurnPrompt, gatewaySystemInstructions, parseOwnerControlCommand } from "../src/security/policy.js";
@@ -102,17 +103,68 @@ test("live pre-read includes a labeled transcript once and recent voice survives
   };
   const store = await open();
   const msg = normalizeOneBotGroupMessage(event);
-  msg.attachments[0].voiceTranscript = "明天一起吃饭吧";
+  msg.attachments[0].localPath = join(root, "test.amr");
+  await completeVoiceTranscripts(msg, null, async () => "明天一起吃饭吧");
   const first = await store.appendMessage(msg);
   const context = createLiveConversationTools({ store, targetType: "group", targetId: group, oneBot: {},
     trigger: { reason: "mention" }, triggerMessages: [first], security: {}, initialImageSequence: first.sequence,
     renderMessages: messages => compactMessageContext(messages).join("\n") });
   const prompt = await prepareLiveConversationPrompt(context, "开始");
-  assert.match(prompt, /QQ 语音消息.*自动转写.*明天一起吃饭吧/);
+  assert.match(prompt, /QQ 语音消息.*本机识别.*自动转写.*明天一起吃饭吧/);
   const second = await context.liveTool("read_messages", {}, {});
   assert.doesNotMatch(JSON.stringify(second), /一起吃饭/);
   const restarted = await open();
   assert.equal(restarted.snapshot(group).recentMediaMessages[0].attachments[0].voiceTranscript, "明天一起吃饭吧");
+  assert.equal(restarted.snapshot(group).recentMediaMessages[0].attachments[0].voiceTranscriptSource, "local");
   await restarted.recallMessage(group, msg.messageId);
   assert.doesNotMatch(JSON.stringify(restarted.snapshot(group)), /一起吃饭/);
+});
+
+test("local voice recognition fills only missing clips and keeps typed controls separate", async () => {
+  const msg = normalizeOneBotPrivateMessage({ ...event, message: [
+    { type: "record", data: { file: "first" } },
+    { type: "record", data: { file: "second", text: "已转写" } },
+    { type: "file", data: { file: "upload.amr" } },
+    { type: "audio", data: { file: "last" } }
+  ] });
+  for (const a of msg.attachments) a.localPath = a.file;
+  const native = await fetchVoiceTranscript(msg, { getVoiceText: async () => "原生结果" });
+  const called = [];
+  await completeVoiceTranscripts(msg, native, async path => { called.push(path); return "  /新会话\n"; });
+  assert.deepEqual(called, ["last"]);
+  assert.deepEqual(msg.attachments.map(a => a.voiceTranscript), ["原生结果", "已转写", undefined, "/新会话"]);
+  assert.equal(parseOwnerControlCommand({ ...msg, trust: "OWNER" }), null);
+  assert.equal(buildPrivateTurnPrompt([msg], [], { userId: owner }).split("本机识别").length, 2);
+});
+
+test("failed or empty QQ response falls back to cached SILK without exposing provider errors", async () => {
+  for (const body of [{ status: "failed", retcode: 1200, wording: "provider error" }, { data: { text: "" } }]) {
+    const msg = normalizeOneBotGroupMessage(event);
+    const result = await fetchVoiceTranscript(msg, fakeBot(async () => Response.json(body)));
+    assert.equal(result, null);
+    msg.attachments[0].localPath = "a.amr";
+    await completeVoiceTranscripts(msg, result, async () => "明早\n出发");
+    const prompt = buildTurnPrompt([msg]);
+    assert.match(prompt, /本机识别.*自动转写.*明早 出发/);
+    assert.doesNotMatch(prompt, /provider error|未能转写/);
+    assert.equal(msg.text, "[语音]");
+  }
+});
+
+test("missing, malformed, oversized and out-of-cache voices stay untranscribed", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "qq-voice-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const msg = normalizeOneBotGroupMessage(event);
+  let calls = 0;
+  await completeVoiceTranscripts(msg, null, async () => { calls++; return "unexpected"; });
+  assert.equal(calls, 0);
+  const path = join(dir, "bad.amr");
+  await writeFile(path, Buffer.from("\x02#!SILK_V3\x20\0a"));
+  assert.equal(await transcribeCachedVoice(path, join(dir, "other")), "");
+  msg.attachments[0].localPath = path;
+  await completeVoiceTranscripts(msg, null, file => transcribeCachedVoice(file, dir));
+  assert.match(buildTurnPrompt([msg]), /未能转写/);
+  assert.equal(msg.attachments[0].localPath, path);
+  await writeFile(path, Buffer.alloc(2 * 1024 * 1024 + 1));
+  assert.equal(await transcribeCachedVoice(path, dir), "");
 });

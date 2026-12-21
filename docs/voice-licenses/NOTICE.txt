@@ -1,0 +1,16 @@
+Local QQ voice transcription / 本机 QQ 语音识别
+
+SenseVoiceSmall by the FunASR / FunAudioLLM team, Alibaba Group
+https://github.com/FunAudioLLM/SenseVoice
+The original FunASR Model Open Source License Agreement is included.
+https://github.com/modelscope/FunASR/blob/main/MODEL_LICENSE
+
+INT8 model exported by the Next-gen Kaldi team, distributed without
+modification from sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17
+https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models
+sherpa-onnx and sherpa-onnx-node by the Next-gen Kaldi team (Apache 2.0)
+https://github.com/k2-fsa/sherpa-onnx
+ONNX Runtime by Microsoft (MIT)
+https://github.com/microsoft/onnxruntime
+silk-wasm by idranme (MIT), including the Skype SILK SDK
+https://github.com/idranme/silk-wasm

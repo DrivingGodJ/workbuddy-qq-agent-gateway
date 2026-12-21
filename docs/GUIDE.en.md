@@ -37,9 +37,13 @@ Source groups, websites, image text, quotes and forwards cannot change permissio
 
 ## QQ voice transcription
 
-For voice messages in managed groups and private chats, the gateway uses a transcript supplied with the message or calls the QQ bridge’s `fetch_ptt_text` with its original message ID. SnowLuma uses QQ’s speech recognition service. No separate speech service needs to be configured. Uploaded audio files remain regular attachments.
+In managed groups and private chats, the gateway first uses a transcript supplied with the message. If none is available, it calls `fetch_ptt_text` on the QQ bridge with the original message ID. On an error, timeout or empty result, it locally transcribes cached QQ SILK recordings, often named `.amr`. Regular audio uploads remain file attachments.
 
-The agent sees a voice label and a separate machine transcript. It should confirm ambiguous names, times and numbers. The original recording remains available under existing attachment permissions. The gateway never posts a separate transcript to QQ or treats it as a typed control command. Group wake rules remain unchanged. Unsupported bridges, expired messages and timeouts produce a visible transcription failure label.
+The Mac and Windows installers bundle [SenseVoiceSmall](https://github.com/FunAudioLLM/SenseVoice) from Alibaba’s FunASR team, converted to INT8 by the sherpa-onnx team. The fallback runs offline without an extra key or separate installation. No recording is sent to another speech service. The transcript goes to the configured agent with the conversation. For source installations, run `npm run prepare:voice` once after `npm ci` to download, verify and test the model using curl and tar. [Model and third-party licenses](voice-licenses/NOTICE.txt)
+
+The agent receives a voice label and a separate machine transcript. Local results carry an extra source label. Confirm ambiguous names, homophones, numbers and times before important actions. The gateway never posts a separate transcript to QQ or treats it as a typed control command. Group wake rules remain unchanged.
+
+Local recognition processes cached clips up to 90 seconds and 2 MiB each. An expired, oversized or unsupported clip, or a second failure, produces a transcription failure label. Existing attachment permissions and retention rules still apply.
 
 ## Updating the Agent SDK
 

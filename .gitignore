@@ -19,3 +19,5 @@ modules/macos-app/.swiftpm/
 node_modules/
 modules/windows-app/bin/
 modules/windows-app/obj/
+
+/models/sense-voice/

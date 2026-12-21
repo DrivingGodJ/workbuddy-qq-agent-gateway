@@ -32,7 +32,8 @@ export function messageResourceHints(message, { quoted = false } = {}) {
       const caption = item.voiceTranscript
         ? `【自动转写，可能有误】${JSON.stringify(item.voiceTranscript)}`
         : "【未能转写】请勿猜测内容";
-      lines.push(`  - ${source}（附件 #${index}）${caption}`);
+      const method = item.voiceTranscriptSource === "local" ? "，本机识别" : "";
+      lines.push(`  - ${source}（附件 #${index}${method}）${caption}`);
       return;
     }
     const type = cleanHintText(item.type || "file", 32) || "file";

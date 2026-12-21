@@ -34,7 +34,8 @@ import { SpeakerGreetingCoordinator } from "./qq/speaker-greeting-coordinator.js
 import { normalizeSpeakerGreetings } from "./qq/speaker-greeting-settings.js";
 import { parseSpeakerWeatherLocation } from "./qq/speaker-greeting-weather.js";
 import { normalizeOneBotGroupMessage, normalizeOneBotGroupPoke, normalizeOneBotPrivateMessage, formatLocalTime, renderOneBotMessageText } from "./qq/message-normalizer.js";
-import { createVoiceMessageOrder, fetchVoiceTranscript } from "./qq/voice-message.js";
+import { completeVoiceTranscripts, createVoiceMessageOrder, fetchVoiceTranscript } from "./qq/voice-message.js";
+import { transcribeCachedVoice } from "./qq/local-voice.js";
 import { OneBotClient } from "./qq/onebot-client.js";
 import { PrivateWorker } from "./qq/private-worker.js";
 import { AGENT_QQ_ID, OWNER_QQ_ID, getAgentName, parseOwnerControlCommand } from "./security/policy.js";
@@ -1847,8 +1848,8 @@ async function hydrateMessage(payload, message) {
       timeoutMs: Number(process.env.WORKBUDDY_QQ_ATTACHMENT_PRECACHE_TIMEOUT_MS || 12_000)
     });
   }
-  const transcript = await voice;
-  if (transcript) message.attachments[transcript.index].voiceTranscript = transcript.text;
+  await completeVoiceTranscripts(message, await voice, path =>
+    transcribeCachedVoice(path, mediaManager.messageDir(message.groupId, message.messageId)));
 }
 
 function findSessionQuote(snapshot, messageId) {

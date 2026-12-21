@@ -40,6 +40,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Installing locked gateway dependencies failed.' }
     & $DotNetPath publish (Join-Path $projectDir 'WorkBuddyQQGateway.csproj') -c Release -o $stage -p:DebugType=None -p:DebugSymbols=false
     if ($LASTEXITCODE -ne 0) { throw 'Publishing the WinUI app failed.' }
+    & node.exe scripts/prepare-voice.mjs (Join-Path $stage 'gateway')
+    if ($LASTEXITCODE -ne 0) { throw 'Offline speech recognition packaging or verification failed.' }
     Copy-Item -LiteralPath 'docs/WINDOWS.zh-CN.md','docs/WINDOWS.en.md' -Destination $stage
     & $IsccPath /Qp "/DAppVersion=$version" "/DPayloadDir=$stage" "/DDestination=$output" (Join-Path $projectDir 'Installer.iss')
     if ($LASTEXITCODE -ne 0) { throw 'Compiling the Windows installer failed.' }

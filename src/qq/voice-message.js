@@ -23,6 +23,24 @@ export async function fetchVoiceTranscript(message, oneBot) {
   }
 }
 
+// The bridge can only identify the first clip. The cache, however, has a
+// separate file for each attachment. Never replace sender or bridge text.
+export async function completeVoiceTranscripts(message, native, recognize) {
+  if (native) message.attachments[native.index].voiceTranscript = native.text;
+  for (const item of message.attachments || []) {
+    if (!isVoice(item) || item.voiceTranscript || !item.localPath) continue;
+    try {
+      const text = cleanVoiceTranscript(await recognize(item.localPath));
+      if (!text) continue;
+      item.voiceTranscript = text;
+      item.voiceTranscriptSource = "local";
+    } catch {
+      // A decoder failure must not interrupt handling of the original message.
+      console.warn("Local QQ voice transcription unavailable");
+    }
+  }
+}
+
 // Only put a barrier behind a voice message. A fast follow-up must not reach
 // the Agent ahead of that voice. Other chats and recall notices stay independent.
 export function createVoiceMessageOrder() {

@@ -87,6 +87,15 @@ cp -R "$REPO_ROOT/modules/system-control/"* "$GW_DEST/modules/system-control/"
 cp "$REPO_ROOT/modules/"*.command "$GW_DEST/modules/"
 cp "$REPO_ROOT/config/"*.example "$GW_DEST/config/"
 
+echo "==> Staging offline voice recognition..."
+cd "$REPO_ROOT"
+if [[ ! -f node_modules/sherpa-onnx-darwin-arm64/sherpa-onnx.node || ! -f node_modules/silk-wasm/lib/silk.wasm ]]; then
+  npm ci --ignore-scripts --no-audit --no-fund
+fi
+mkdir -p "$GW_DEST/node_modules"
+cp -R node_modules/{silk-wasm,sherpa-onnx-node,sherpa-onnx-darwin-arm64} "$GW_DEST/node_modules/"
+node scripts/prepare-voice.mjs "$GW_DEST"
+
 if [ "$MODE" = "bundle" ]; then
   mkdir -p "$APP_BUNDLE/Contents/Resources/runtime"
   if [ -z "$NODE_BIN" ]; then
