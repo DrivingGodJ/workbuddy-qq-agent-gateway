@@ -118,16 +118,18 @@ test("createLiveConversationTools Item 2: paces 2nd+ sends, interrupts on new me
   assert.equal(context.displayedActions[0], "在的");
   assert.equal(sent[0].text, "在的");
 
-  // Schedule a new incoming message 20ms into the 2nd send delay
-  setTimeout(() => {
-    store.appendMessage({ groupId: "1001", messageId: "102", senderId: "2001", text: "算了先别管" }).catch(() => {});
-  }, 20);
-
-  const r2Start = Date.now();
-  const r2 = await context.liveTool("send_message", { text: "啥事呀" }, { onDelta() {} });
-  const elapsed = Date.now() - r2Start;
+  // Freeze the 70 ms delay and the cancellation poll. Only the incoming
+  // message can wake this send, regardless of CI load or disk latency.
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const sending = context.liveTool("send_message", { text: "啥事呀" }, { onDelta() {} });
+  t.mock.timers.tick(20);
+  assert.equal(sent.length, 1);
+  assert.equal(store.messageEvents.listenerCount("1001"), 1);
+  await store.appendMessage({ groupId: "1001", messageId: "102", senderId: "2001", text: "算了先别管" });
+  const r2 = await sending;
   assert.equal(r2.isError, false);
-  assert.ok(elapsed < 120, `expected interruptible send delay, got ${elapsed}ms`);
+  assert.equal(sent.length, 2);
+  assert.equal(store.messageEvents.listenerCount("1001"), 0);
   assert.match(r2.content[0].text, /对方又发来新消息/);
   assert.match(r2.content[0].text, /read_messages/);
   assert.doesNotMatch(r2.content[0].text, /直接结束|end_conversation/);
