@@ -9,7 +9,7 @@ Windows 桌面版使用 WinUI 3 原生控件。会话首页沿用左侧列表、
 ## 启动
 
 - 支持 Windows 10 2004 或更新版本的 x64 系统。实际接入需要 Node.js 22 或以上、最新版 WSL 2（用于运行极简轻量容器引擎 `WorkBuddySnowLuma`，无需安装 Docker Desktop），以及两个不同的 QQ 账号。
-- 运行 `WorkBuddyQQGateway-0.3.11-win-x64-setup.exe`，安装后从开始菜单启动。便携版也可解压完整目录并运行 `WorkBuddyQQGateway.exe`。
+- 运行 Windows 安装包（`WorkBuddyQQGateway-<版本>-win-x64-setup.exe`），安装后从开始菜单启动。
 - 在安装向导的「运行依赖」中按顺序完成以下准备：
   1. **Node.js**：安装并检测 Node.js 22 或以上版本。
   2. **WSL 2（必须先安装最新版）**：向导会自动检测当前 WSL 版本与内核；若未安装新版 WSL，可点击「安装 / 更新最新 WSL」完成更新。
@@ -52,4 +52,4 @@ dotnet publish modules/windows-app/WorkBuddyQQGateway.csproj -c Release -o dist/
 
 安装了 Inno Setup 6 时，可运行 `pwsh -File modules/windows-app/Build-Installer.ps1` 生成 `.exe` 安装包。
 
-桌面设置、运行数据和日志位于 `%LOCALAPPDATA%\WorkBuddy QQ Gateway`。容器和卷独立于便携程序目录。
+桌面设置、运行数据和日志位于 `%LOCALAPPDATA%\WorkBuddy QQ Gateway`。容器和卷独立于程序安装目录。

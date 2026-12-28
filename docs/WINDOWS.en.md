@@ -9,7 +9,7 @@ The Agent Dispatch switch in the title bar controls dispatch globally. Allow Rep
 ## Launch
 
 - Use Windows 10 version 2004 or later on x64. A live setup requires Node.js 22 or later, the latest WSL 2 (used by the built-in lightweight container engine `WorkBuddySnowLuma`, with no Docker Desktop required), and two separate QQ accounts.
-- Run `WorkBuddyQQGateway-0.3.11-win-x64-setup.exe` and open the app from Start. For the portable build, extract the full directory and run `WorkBuddyQQGateway.exe`.
+- Run the Windows installer (`WorkBuddyQQGateway-<version>-win-x64-setup.exe`) and open the app from Start.
 - Under Runtime Dependencies in the onboarding wizard, complete these steps in order:
   1. **Node.js**: Install and detect Node.js 22 or later.
   2. **WSL 2 (install/update latest first)**: The wizard detects your WSL and kernel versions automatically; if modern WSL is missing, click Install / Update Latest WSL.
@@ -52,4 +52,4 @@ dotnet publish modules/windows-app/WorkBuddyQQGateway.csproj -c Release -o dist/
 
 With Inno Setup 6 installed, run `pwsh -File modules/windows-app/Build-Installer.ps1` to create the `.exe` installer.
 
-Desktop settings, runtime data, and logs are in `%LOCALAPPDATA%\WorkBuddy QQ Gateway`. The Docker container and volumes are separate from the portable application directory.
+Desktop settings, runtime data, and logs are in `%LOCALAPPDATA%\WorkBuddy QQ Gateway`. The Docker container and volumes are separate from the application installation directory.
