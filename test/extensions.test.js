@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ExtensionCatalog } from "../src/extensions/catalog.js";
+import { WorkBuddyClient } from "../src/workbuddy/client.js";
 
 const owner = "100000001", direct = "private:" + owner, group = "group:" + owner;
 const context = target => ({ liveMode: true, extensionAccess: { target, manage: target === direct } });
@@ -63,6 +64,56 @@ test("scope follows the actual channel and usage approval is a prompt rule acros
     assert.equal(await catalog.turn({ ...context(group), ...flag }), null);
   await catalog.change({ ...item, action: "save", enabled: false });
   assert.equal((await catalog.turn(context(group))).list.length, 0);
+});
+
+test("empty chat and scheduled turns share SDK options, while management and grants take effect immediately", async t => {
+  const { catalog } = await fixture(t);
+  const client = new WorkBuddyClient({ extensions: catalog, systemPrompt: "fixed" });
+  client.ensureProcess = async () => {};
+  const run = async (qqToolContext, prompt = "chat") => {
+    let start;
+    client.request = async (method, params) => {
+      assert.equal(method, "turn/start");
+      start = params;
+      setImmediate(() => client.handleMessage({ method: "turn/completed", params: { threadId: params.threadId,
+        turn: { id: "test-turn", status: "completed", items: [] } } }));
+      return { turn: { id: "test-turn", toolTracking: true } };
+    };
+    await client.runTurn({ groupId: "fixture", threadId: "same-thread", prompt, qqToolContext,
+      turnSandbox: { type: "dangerFullAccess" } });
+    const { prompt: submitted, ...settings } = start;
+    assert.equal(submitted, prompt);
+    return settings;
+  };
+  const empty = await run(context(group));
+  assert.equal(empty.extensions, null);
+  assert.deepEqual(await run({ liveMode: true, scheduledTask: true }, "scheduled"), empty);
+  assert.deepEqual(await run({ liveMode: true, requireSourceRead: true, sourceReadCalled: true }, "notice"), empty);
+  const admin = await run(context(direct));
+  assert.equal(admin.extensions.manage, true);
+  assert.match(admin.extensions.instructions, /manage_extensions.*skills.*server\.json/);
+
+  const item = await catalog.change(install);
+  assert.deepEqual(await run(context(group)), empty, "a grant elsewhere must not change this thread");
+  const assigned = await catalog.change({ ...item, action: "save", targets: [group] });
+  const enabled = await run(context(group));
+  assert.equal(enabled.extensions.servers.example.command, "node");
+  assert.match(enabled.extensions.instructions, /仅 OWNER 批准/);
+  assert.deepEqual(await run({ ...context(group), scheduledTask: true }), empty);
+  await catalog.change({ ...assigned, action: "remove" });
+  assert.deepEqual(await run(context(group)), empty);
+});
+
+test("equivalent catalogs serialize tool definitions and prompt instructions in stable order", async t => {
+  const { catalog, open } = await fixture(t);
+  await catalog.change({ ...install, name: "z-last" });
+  await catalog.change({ ...install, name: "a-first" });
+  const before = await catalog.turn(context(direct));
+  await writeFile(catalog.file, JSON.stringify([...catalog.items].reverse()));
+  const after = await (await open()).turn(context(direct));
+  assert.equal(before.instructions, after.instructions);
+  assert.equal(before.revision, after.revision);
+  assert.equal(JSON.stringify(before.servers), JSON.stringify(after.servers));
 });
 
 test("replacement preserves grants, rejects stale revisions and rolls back on save failure", async t => {

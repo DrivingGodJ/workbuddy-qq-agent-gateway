@@ -37,6 +37,7 @@ The assistant can detect and take over an existing deployment. The app supports 
 | Feature | How it works |
 | --- | --- |
 | **Handle tasks in groups and DMs** | Each conversation keeps its own context by default. The agent can read merged forwards and images, then send text, files, images, and native QQ stickers. |
+| **Keep casual replies short** | The agent defaults to one short sentence or sticker, leads with the answer, and gives details for troubleshooting, notices, or requests for an explanation. The gateway trims each turn and keeps the prompt prefix stable when tools and permissions match to help models reuse cached input. |
 | **Understand QQ voice messages** | Group and private voice messages use QQ transcription first. If it fails, the Mac and Windows apps transcribe the recording locally. The agent sees the voice label and a separate transcript. |
 | **Route notices to the right conversations** | Subscribe groups or DMs to read-only sources. The gateway batches and summarizes notices, delivers them to each subscriber, and shows delivery progress. |
 | **Manage stickers and persona** | Search the sticker collection, edit descriptions, and manage the blacklist. Import or export the shared persona used across conversations. |

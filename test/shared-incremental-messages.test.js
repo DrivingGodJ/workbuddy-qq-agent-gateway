@@ -7,7 +7,9 @@ import { SessionStore } from "../src/storage/session-store.js";
 import { SharedContexts } from "../src/qq/shared-contexts.js";
 import { createSharedContextReader } from "../src/qq/shared-context-reader.js";
 import { createLiveConversationTools, prepareLiveConversationPrompt } from "../src/qq/live-conversation.js";
+import { runLiveTurnWithSendRecovery } from "../src/qq/live-send-recovery.js";
 import { compactMessageContext } from "../src/security/message-context.js";
+import { buildMcpTurnPrompt } from "../src/security/policy.js";
 import { toPublicGroupState } from "../src/groups/group-state.js";
 
 const GROUP = "10001", A = "10002", B = "10003";
@@ -95,6 +97,45 @@ test("prefetch lists per-channel freshness without reading or clearing another p
   assert.match(prompt, /"target_id":"10002"[^}]*"unreadCount":1,"hasNewMessages":true/);
   assert.match(prompt, /"target_id":"10003"[^}]*"unreadCount":0,"hasNewMessages":false/);
   assert.equal(f.privateStore.snapshot(A).pendingMessages[0].readAt, undefined);
+});
+
+test("prefetch puts scope and switches first and omits empty channel listings and repeated rules", async (t) => {
+  const f = await fixture(t);
+  f.sharedContexts.setPrivateGroup(A, null);
+  f.sharedContexts.setPrivateGroup(B, null);
+  const scope = buildMcpTurnPrompt({ sharedSystemInstructions: true,
+    security: { mode: "SHARED_AGENT_RISK_SCOPED", turnSandbox: { type: "workspaceWrite" }, cwd: "/example" } });
+  const prompt = await prepareLiveConversationPrompt(f.context, scope);
+  assert.ok(prompt.startsWith(scope + "\n\n【网关预读取结果】"));
+  assert.match(prompt, /【本轮状态】.*日历/);
+  assert.ok(prompt.indexOf("【本轮状态】") < prompt.indexOf("origin message"));
+  assert.ok(prompt.indexOf("origin message") < prompt.indexOf("【当前北京时间】"));
+  assert.equal(prompt.split("SHARED_AGENT_RISK_SCOPED").length, 2);
+  assert.doesNotMatch(prompt, /权限把关说明|关联渠道新消息状态|尚未关联/);
+  assert.match(text(await f.call("read_context_messages")), /尚未关联/);
+  await f.append("group", GROUP, "102", "one more message");
+  const increment = text(await f.call("read_messages"));
+  assert.match(increment, /one more message/);
+  assert.doesNotMatch(increment, /origin message|本轮状态|当前北京时间|权限把关说明/);
+});
+
+test("normal completion and intentional silence need no end tool or extra model turn", async (t) => {
+  for (const send of [true, false]) {
+    const f = await fixture(t);
+    const prompt = await prepareLiveConversationPrompt(f.context, "test");
+    let calls = 0;
+    const result = await runLiveTurnWithSendRecovery(async () => {
+      calls++;
+      if (send) await f.call("send_message", { text: "知道了" });
+      return { text: send ? "" : "NO_REPLY" };
+    }, { prompt, qqToolContext: f.context });
+    assert.equal(calls, 1);
+    assert.equal(result.text, "");
+    assert.equal(f.sends.length, send ? 1 : 0);
+    assert.equal(f.context.ended, false, "no explicit end_conversation was needed");
+    await f.store.completeLiveConversation(GROUP, { lastReadSequence: f.context.lastReadSequence });
+    assert.equal(f.store.snapshot(GROUP).pendingMessages.length, 0);
+  }
 });
 
 test("explicit shared reads mark only the selected private as read and retain channel-local authorization", async (t) => {

@@ -55,7 +55,9 @@ export function buildAutoSubscriptionPrompt(contexts, {
     lines.push(
       `【本轮权限】${permission}`,
       `【AUTO 订阅】目标：${targetType === "private" ? "私聊" : "群聊"} ${targetName || targetId} (${targetId})；只读来源：${clean(source?.sourceGroupName) || "通知群"} (${source?.sourceGroupId || "未知"})（严禁向来源群发送）。`,
-      "请结合来源通知与本轮已读到的目标会话消息，直接使用正常会话工具（如 save_chat_media、add_calendar_reminder、send_message）处理并向当前目标总结交付，无需输出结构化 JSON。"
+      sharedSystemInstructions
+        ? "向目标总结通知并答复未处理消息，无需 JSON。"
+        : "请结合来源通知与本轮已读到的目标会话消息，直接使用正常会话工具（如 save_chat_media、add_calendar_reminder、send_message）处理并向当前目标总结交付，无需输出结构化 JSON。"
     );
     if (!sourceViaMcp) {
       appendTargetMessages(lines, pendingMessages, { targetType, targetId, targetName });

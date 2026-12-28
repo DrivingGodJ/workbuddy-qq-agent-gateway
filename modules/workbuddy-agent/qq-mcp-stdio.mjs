@@ -158,7 +158,7 @@ const allTools = [
   },
   {
     name: "send_message",
-    description: "向当前会话立即发送纯文字（可多次调用，可配合 send_reaction）；仅引用当前会话已读真实消息时填 reply_to_message_id，群内原生 @ 用 segments。",
+    description: "立即发给当前会话。闲聊默认一条短句，答疑先说结论，必要时再展开。引用已读消息填 reply_to_message_id，群内原生 @ 用 segments。",
     inputSchema: {
       type: "object", properties: {
         text: { type: "string", description: "纯文字，不含 [[qq_*]] 指令" },
@@ -221,7 +221,7 @@ const allTools = [
     inputSchema: { type: "object", properties: { path: { type: "string", description: "本机绝对路径" } }, required: ["path"], additionalProperties: false }
   },
   {
-    name: "end_conversation", description: "兼容结束工具；通常直接结束模型轮次即可，网关会按节奏自动接话或退场。",
+    name: "end_conversation", description: "仅兼容旧流程。正常发送后或决定沉默时直接结束模型轮次，无需调用。",
     inputSchema: { type: "object", properties: {}, additionalProperties: false }
   },
   {

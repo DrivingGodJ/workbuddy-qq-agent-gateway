@@ -83,6 +83,21 @@ test("default persona delivers full high-authenticity examples, 20 catchphrases,
   assert.equal(store.publicState().injectedExampleCount, store.examples.length);
 });
 
+test("default chat favors one short reply without losing detailed tasks or changing the system prefix", async (t) => {
+  const { store } = await fixture(t);
+  const fixed = store.systemPromptForClient();
+  assert.ok([...fixed].length < 7500, "keep the stock prompt well below the bridge's 12000-character limit");
+  assert.match(fixed, /闲聊默认只发一条.*2–15 字/);
+  assert.match(fixed, /纯情绪优先单发/);
+  assert.match(fixed, /复杂排错、通知、任务交付.*按需展开/);
+  assert.match(fixed, /无需调用 end_conversation/);
+  assert.ok(fixed.endsWith("</qq_gateway_rules>"));
+  for (const taskPrompt of ["群聊新消息", "空间定时任务", "私聊新消息"]) {
+    assert.equal(await store.compileTurn({ taskPrompt }), fixed + "\n\n" + taskPrompt);
+    assert.equal(await store.compileTurn({ taskPrompt, includeStable: false }), taskPrompt);
+  }
+});
+
 test("private fixed persona includes all configured examples and the two requested interests", {
   skip: !existsSync(new URL("../config/private/persona/core.json", import.meta.url))
 }, async (t) => {

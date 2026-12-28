@@ -112,6 +112,11 @@ test("createLiveConversationTools Item 2: paces 2nd+ sends, interrupts on new me
 
   const r1 = await context.liveTool("send_message", { text: "在的" }, { onDelta() {} });
   assert.equal(r1.isError, false);
+  assert.match(r1.content[0].text, /消息 ID：1.*直接结束/);
+  assert.doesNotMatch(r1.content[0].text, /在的|end_conversation/);
+  assert.equal(context.lastSentText, "在的");
+  assert.equal(context.displayedActions[0], "在的");
+  assert.equal(sent[0].text, "在的");
 
   // Schedule a new incoming message 20ms into the 2nd send delay
   setTimeout(() => {
@@ -124,6 +129,8 @@ test("createLiveConversationTools Item 2: paces 2nd+ sends, interrupts on new me
   assert.equal(r2.isError, false);
   assert.ok(elapsed < 120, `expected interruptible send delay, got ${elapsed}ms`);
   assert.match(r2.content[0].text, /对方又发来新消息/);
+  assert.match(r2.content[0].text, /read_messages/);
+  assert.doesNotMatch(r2.content[0].text, /直接结束|end_conversation/);
 
   const deterministic = computeReplyDelayMs({ kind: "message", text: "一二三四五六七八九十" }, { random: () => 0.5 });
   assert.ok(deterministic >= 600 && deterministic <= 2200);

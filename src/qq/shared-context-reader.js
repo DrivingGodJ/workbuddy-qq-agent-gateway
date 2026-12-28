@@ -41,7 +41,7 @@ export function createSharedContextReader({
       return answer("读取指定渠道时 offset 必须为非负整数，limit 必须为 1–40；不指定渠道时只列出渠道。", true);
     }
     const groupId = groupFor(targetType, originId);
-    if (!groupId) return answer("当前会话尚未关联共享上下文；不能读取其他渠道。");
+    if (!groupId) return { ...answer("当前会话尚未关联共享上下文；不能读取其他渠道。"), unlinked: true };
     const privates = [...new Set((sharedContexts.linkedPrivates(groupId) || []).map(String))]
       .filter((id) => QQ_ID.test(id) && groupFor("private", id) === groupId);
     if (!QQ_ID.test(String(groupId)) || !privates.length

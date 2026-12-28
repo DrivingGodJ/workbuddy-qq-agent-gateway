@@ -24,7 +24,7 @@ export async function runLiveTurnWithSendRecovery(runTurn, request, { onRecovery
     prompt: [
       "【网关发送校验】上一轮你写了最终文字，但没有调用 QQ 发送工具，所以 QQ 中没有收到，也没有消息被标记为已处理。",
       "如果你原本想回复，请现在亲自调用本轮 qq_gateway 的相应发送工具；文字用 send_message。",
-      "如果你决定不回复，可以直接结束或调用 end_conversation。不要再把要发送的正文只写在最终输出里。"
+      "决定沉默就直接结束，必须输出时只写 NO_REPLY。最终文字不会代发。"
     ].join("\n")
   });
   return { ...second, compacted: Boolean(first.compacted || second.compacted) };

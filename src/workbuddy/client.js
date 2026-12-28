@@ -632,8 +632,12 @@ export class WorkBuddyClient {
       outputSchema,
       refreshClientBeforeTurn: Boolean(refreshClientBeforeTurn),
       sourceReadOnly: !qqToolContext?.liveMode && Boolean(qqToolContext?.requireSourceRead),
-      extensions: extensions ? { servers: extensions.servers, instructions: extensions.instructions,
-        revision: extensions.revision, manage: extensions.manage } : null,
+      // An empty non-admin catalog needs no SDK tools or system suffix. Keep
+      // the same launch options as scheduled turns on this persistent thread.
+      extensions: extensions?.manage || extensions?.list.length ? {
+        servers: extensions.servers, instructions: extensions.instructions,
+        revision: extensions.revision, manage: extensions.manage
+      } : null,
       systemPrompt: /^(?:sticker-(?:label|prune)|persona-style)-/u.test(String(threadId)) ? "" : this.systemPrompt,
       turnSandbox,
     }).catch((error) => {
