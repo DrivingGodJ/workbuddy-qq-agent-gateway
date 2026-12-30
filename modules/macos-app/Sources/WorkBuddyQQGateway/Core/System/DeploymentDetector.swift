@@ -22,7 +22,6 @@ public struct ExistingDeployment: Equatable, Sendable {
         projectDirectory != nil
             || hasHubLaunchAgent
             || hasSnowlumaContainer
-            || hasColimaSnowlumaProfile
             || (isStandaloneInstall && envFileURL != nil)
     }
 }
@@ -47,7 +46,7 @@ public struct EnvironmentCapabilities: Equatable, Sendable {
 }
 
 public final class DeploymentDetector: Sendable {
-    public static let containerProbe = #"{{index .Config.Labels "local.workbuddy.qq-agent-gateway.owner"}}:{{.State.Running}}|{{range .Mounts}}{{.Type}}:{{.Name}}:{{.Destination}}|{{end}}"#
+    public static let containerProbe = #"{{if .Config.Labels}}{{index .Config.Labels "local.workbuddy.qq-agent-gateway.owner"}}{{end}}:{{.State.Running}}|{{range .Mounts}}{{.Type}}:{{.Name}}:{{.Destination}}|{{end}}"#
     static let volumeBindings = [
         "snowluma-data:/app/data",
         "snowluma-qq-config:/app/.config",

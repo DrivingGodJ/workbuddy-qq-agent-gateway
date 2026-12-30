@@ -34,7 +34,7 @@ export async function inspectResources(connection, run = execute) {
     } catch { conflict = "同名容器归属或挂载不符，已保护现有数据。"; }
   }
   for (const volume of ourVolumes) {
-    const owner = (await docker("volume", "inspect", "-f", `{{index .Labels "${spec.label}"}}`, volume)).trim();
+    const owner = (await docker("volume", "inspect", "-f", `{{if .Labels}}{{index .Labels "${spec.label}"}}{{end}}`, volume)).trim();
     const legacy = !owner && hasContainer && !conflict && !connection.dockerContext.startsWith("wsl:");
     if (!legacy && owner !== spec.owner) conflict = "同名卷缺少本版归属标记，已保护现有数据。";
   }

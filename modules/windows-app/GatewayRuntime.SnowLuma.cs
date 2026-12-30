@@ -23,7 +23,8 @@ internal sealed partial class GatewayRuntime
         }
         else
         {
-            if (string.IsNullOrEmpty(settings.Image)) return false;
+            if (string.IsNullOrEmpty(settings.Image) || !WslEngineSetup.HasOwnedEngineDirectory() ||
+                !await WslEngineSetup.IsDistroRunningAsync(cancellation)) return false;
             var probe = await TryDockerAsync(docker, ["info", "--format", "{{.OSType}}"],
                 cancellation: cancellation, timeout: EngineProbeTimeout);
             if (!string.Equals(probe?.Trim(), "linux", StringComparison.OrdinalIgnoreCase)) return false;
@@ -43,7 +44,7 @@ internal sealed partial class GatewayRuntime
 
     // The other gateway has a separate distro. Only processes using this
     // engine are interrupted by terminating it. Never wake a stopped distro.
-    internal static async Task<string[]?> OtherRunningContainersAsync()
+    internal static async Task<string[]?> OtherRunningContainersAsync(bool afterStop = false)
     {
         try
         {
@@ -51,7 +52,7 @@ internal sealed partial class GatewayRuntime
                 !await WslEngineSetup.IsDistroRunningAsync(CancellationToken.None)) return null;
             var names = await TryDockerAsync(docker, ["ps", "--format", "{{.Names}}"], timeout: EngineProbeTimeout);
             return names?.Split(['\r', '\n'], StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
-                .Where(n => n != DesktopSettings.Container).ToArray();
+                .Where(n => afterStop || n != DesktopSettings.Container).ToArray();
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or TimeoutException or OperationCanceledException)
         {
@@ -67,9 +68,9 @@ internal sealed partial class GatewayRuntime
         try { await Task.WhenAll(StopAsync(), StopOwnedSnowLumaAsync()); }
         finally
         {
-            if (stopEngine && await OtherRunningContainersAsync() is { } others &&
+            if (stopEngine && await OtherRunningContainersAsync(afterStop: true) is { } others &&
                 (others.Length == 0 || (confirmStop?.Invoke(others) == true &&
-                    await OtherRunningContainersAsync() is { } latest && !latest.Except(others).Any())))
+                    await OtherRunningContainersAsync(afterStop: true) is { } latest && !latest.Except(others).Any())))
             {
                 progress?.Invoke("正在停止 WSL 轻量引擎（WorkBuddySnowLuma）…");
                 await WslEngineSetup.StopAsync();
@@ -82,7 +83,8 @@ internal sealed partial class GatewayRuntime
         await snowLumaGate.WaitAsync();
         try
         {
-            if (ResolveDockerCommand() is not { } docker || !WslEngineSetup.IsDistroRegistered()) return;
+            if (ResolveDockerCommand() is not { } docker || !WslEngineSetup.HasOwnedEngineDirectory() ||
+                !await WslEngineSetup.IsDistroRunningAsync(CancellationToken.None)) return;
             var engine = await TryDockerAsync(docker, ["info", "--format", "{{.OSType}}"], timeout: EngineProbeTimeout);
             if (!string.Equals(engine?.Trim(), "linux", StringComparison.OrdinalIgnoreCase)) return;
             var container = await FindOwnedSnowLumaAsync(docker, CancellationToken.None);

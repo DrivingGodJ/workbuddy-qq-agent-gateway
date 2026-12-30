@@ -1,3 +1,4 @@
+import { createContainerGuard } from "./qq/workbuddy-container.js";
 import { createServer } from "node:http";
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -217,7 +218,21 @@ await migrateWorkBuddyConversationConfigs(store);
 await migrateWorkBuddyConversationConfigs(privateStore);
 
 const inVoiceOrder = createVoiceMessageOrder();
+const dockerContext = process.env.WORKBUDDY_QQ_DOCKER_CONTEXT || (isWindows ? "wsl:WorkBuddySnowLuma" : "colima-snowluma");
+const dockerPath = process.env.WORKBUDDY_QQ_DOCKER_PATH
+  || (parseWslDockerContext(dockerContext)
+    ? (isWindows ? "wsl.exe" : "wsl")
+    : (isWindows ? "docker.exe" : "/opt/homebrew/bin/docker"));
+const container = process.env.WORKBUDDY_QQ_SNOWLUMA_CONTAINER || (parseWslDockerContext(dockerContext) ? "workbuddy-qq-snowluma" : "snowluma");
+// Keep explicitly external OneBot deployments usable. The native launchers
+// supply the Docker executable when they manage the local QQ container.
+const managed = Boolean(process.env.WORKBUDDY_QQ_DOCKER_PATH) && ["snowluma", "workbuddy-qq-snowluma"].includes(container);
+const verifyContainer = managed ? createContainerGuard({ dockerPath, dockerContext, container }) : null;
+const endpoint = new URL(oneBotBaseUrl);
+const localOneBot = ["127.0.0.1", "[::1]", "localhost"].includes(endpoint.hostname);
+if (localOneBot && endpoint.port === "13000") throw new Error("端口 13000 留给豆包版，请使用 WB 版独立端口 3000");
 const oneBot = new OneBotClient({
+  verifyContainer: localOneBot && endpoint.port === "3000" ? verifyContainer : null,
   baseUrl: oneBotBaseUrl, accessToken: oneBotAccessToken, readOnlyGroupIds: subscriptionStore.sourceGroupIds(),
   fileUploadTimeoutMs: Number(process.env.WORKBUDDY_QQ_FILE_UPLOAD_TIMEOUT_MS || settings.qq?.files?.uploadTimeoutMs || 6 * 60 * 60 * 1000),
   canReply: (type, id) => {
@@ -251,16 +266,11 @@ const privateMetadata = Object.fromEntries(privateStore.listGroups().map((item) 
   }];
 }));
 const mentionNameCache = new Map();
-const dockerContext = process.env.WORKBUDDY_QQ_DOCKER_CONTEXT || (isWindows ? "wsl:WorkBuddySnowLuma" : "colima-snowluma");
-const dockerPath = process.env.WORKBUDDY_QQ_DOCKER_PATH
-  || (parseWslDockerContext(dockerContext)
-    ? (isWindows ? "wsl.exe" : "wsl")
-    : (isWindows ? "docker.exe" : "/opt/homebrew/bin/docker"));
 const fileManager = new QqFileManager({
   oneBot,
   dockerPath,
   dockerContext,
-  container: process.env.WORKBUDDY_QQ_SNOWLUMA_CONTAINER || "snowluma",
+  container, verifyContainer,
   stagingRoot: process.env.WORKBUDDY_QQ_FILE_STAGING_ROOT || "/tmp/workbuddy-qq-files",
   maxFileBytes: Number(process.env.WORKBUDDY_QQ_FILE_MAX_BYTES || settings.qq?.files?.maxFileBytes || 1024 * 1024 * 1024),
   maxImageBytes: Number(process.env.WORKBUDDY_QQ_IMAGE_SEND_MAX_BYTES || settings.qq?.files?.maxImageBytes || 20 * 1024 * 1024)
@@ -282,7 +292,7 @@ const faceAssetResolver = new QqFaceAssetResolver({
   cacheDir: join(dataDir, "qq-face-cache"),
   dockerPath,
   dockerContext,
-  container: process.env.WORKBUDDY_QQ_SNOWLUMA_CONTAINER || "snowluma"
+  container, verifyContainer
 });
 await faceAssetResolver.init();
 const mediaManager = new QqMediaManager({

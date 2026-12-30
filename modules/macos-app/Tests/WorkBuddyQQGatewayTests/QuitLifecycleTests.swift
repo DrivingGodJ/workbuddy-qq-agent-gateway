@@ -82,6 +82,34 @@ struct QuitLifecycleTests {
         #expect(!state.shouldStopColimaOnQuit)
     }
 
+    @Test @MainActor func livePeerCanOnlyBeStoppedWithConfirmation() async throws {
+        let home = try makeIsolatedHomeWithRuntimeBinaries()
+        defer { try? FileManager.default.removeItem(at: home) }
+        for (override, allowed) in [(false, false), (true, false), (true, true)] {
+            let (defaults, name) = try makeIsolatedUserDefaults()
+            defer { defaults.removePersistentDomain(forName: name) }
+            let runner = RecordingCommandRunner()
+            let supervisor = RuntimeSupervisor(runner: runner, detector: DeploymentDetector(homeDirectory: home),
+                launchAgents: LaunchAgentManager(runner: runner, homeDirectory: home))
+            let state = AppState(userDefaults: defaults, supervisor: supervisor)
+            state.peerIsRunning = { true }
+            var prompts = 0
+            state.askToStopSharedServices = { services in
+                prompts += 1
+                return allowed && services.count == 1
+            }
+            if override {
+                await state.refreshSharedServices()
+                #expect(!state.shouldStopColimaOnQuit)
+                state.setKeepEngine(false)
+            }
+            await state.performFullShutdown()
+            #expect(prompts == (override ? 1 : 0))
+            #expect(runner.commands.contains { $0.arguments == ["stop", "--profile", "snowluma"] } == allowed)
+            #expect(!defaults.bool(forKey: AppState.keepColimaRunningOnQuitKey))
+        }
+    }
+
     @Test func protectsSharedColimaUntilConfirmed() async throws {
         let home = try makeIsolatedHomeWithRuntimeBinaries()
         defer { try? FileManager.default.removeItem(at: home) }

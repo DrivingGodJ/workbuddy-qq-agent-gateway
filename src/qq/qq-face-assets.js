@@ -32,6 +32,7 @@ exit 1
 export class QqFaceAssetResolver {
   constructor({
     cacheDir,
+    verifyContainer,
     dockerPath,
     dockerContext = "colima-snowluma",
     container = "snowluma",
@@ -40,6 +41,7 @@ export class QqFaceAssetResolver {
     execFileImpl = defaultExecFile,
     negativeTtlMs = 5 * 60 * 1000
   } = {}) {
+    this.verifyContainer = verifyContainer;
     this.cacheDir = resolve(String(cacheDir));
     this.dockerContext = dockerContext;
     this.dockerPath = dockerPath ?? (String(dockerContext || "").startsWith("wsl:") ? "wsl.exe" : "/opt/homebrew/bin/docker");
@@ -171,6 +173,7 @@ export class QqFaceAssetResolver {
 
   async readFromDocker(id) {
     try {
+      await this.verifyContainer?.();
       const dockerBin = this.resolveDockerBin();
       const invocation = buildDockerExecInvocation({
         dockerPath: dockerBin,

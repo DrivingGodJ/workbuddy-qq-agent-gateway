@@ -213,7 +213,7 @@ struct UninstallSheetView: View {
         }
         let report = await service.scan()
         scanReport = report
-        options = report.recommendations
+        options = UninstallOptions()
     }
 
     private func executeUninstall() {

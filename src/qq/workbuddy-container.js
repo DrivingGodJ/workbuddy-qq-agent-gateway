@@ -25,7 +25,7 @@ export function workbuddyContainerSpec(dockerContext) {
 export async function inspectWorkBuddyContainer({ dockerPath, dockerContext, container }, run = docker) {
   const spec = workbuddyContainerSpec(dockerContext);
   if (container !== spec.name) throw new Error("拒绝访问其他版本的 QQ 容器");
-  const format = `{{index .Config.Labels "${spec.label}"}}:{{.State.Running}}|{{range .Mounts}}{{.Type}}:{{.Name}}:{{.Destination}}|{{end}}`;
+  const format = `{{if .Config.Labels}}{{index .Config.Labels "${spec.label}"}}{{end}}:{{.State.Running}}|{{range .Mounts}}{{.Type}}:{{.Name}}:{{.Destination}}|{{end}}`;
   const { command, args, options } = buildDockerExecInvocation({
     dockerPath, dockerContext, args: ["container", "inspect", "-f", format, container]
   });

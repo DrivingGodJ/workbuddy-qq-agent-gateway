@@ -226,7 +226,8 @@ internal sealed class UninstallWindow : Window
             advice.Text = impact;
             scanning = false;
             next.IsEnabled = scan.IsEnabled = recommended.IsEnabled = keep.IsEnabled = true;
-            Render(suggestion);
+            // Recommendations are opt-in, especially when data is shared.
+            Render(UninstallComponents.None);
         }
     }
 

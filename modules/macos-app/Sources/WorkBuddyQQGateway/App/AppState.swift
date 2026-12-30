@@ -267,9 +267,12 @@ public final class AppState {
     private func confirmSharedStop(_ containers: [String]) -> Bool {
         let names = serviceNames(containers)
         guard !names.isEmpty else { return true }
-        // Automatically protect the peer even if it started after Settings closed.
-        if !requestedSharedStop && names.contains("豆包版 QQ 网关") { return false }
-        if !requestedSharedStop && keepingForOtherServices { return false }
+        // The final live probe also covers services started after settings closed.
+        guard requestedSharedStop else { return false }
+        return askToStopSharedServices(names)
+    }
+
+    @ObservationIgnored var askToStopSharedServices: ([String]) -> Bool = { names in
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "退出时也关闭共享虚拟机？"
@@ -1005,10 +1008,10 @@ public final class AppState {
 
     public func shutdownAllServicesAndQuit(stopQQRuntime: Bool = true, stopColima: Bool? = nil) async {
         let effectiveStopColima = stopColima ?? !keepColimaRunningOnQuit
-        if stopQQRuntime && !effectiveStopColima {
+        if stopQQRuntime && (!effectiveStopColima || keepingForOtherServices) {
             statusBanner = "正在停止网关与 SnowLuma 容器（保留 Colima 运行）…"
         } else if stopQQRuntime && effectiveStopColima {
-            statusBanner = "正在停止网关、SnowLuma 容器与 Colima 虚拟机…"
+            statusBanner = "正在停止本版网关和 QQ 容器，检查虚拟机是否仍在使用…"
         } else {
             statusBanner = "正在停止网关服务…"
         }

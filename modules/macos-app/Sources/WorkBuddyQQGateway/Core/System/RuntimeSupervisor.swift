@@ -324,14 +324,14 @@ public actor RuntimeSupervisor {
 
     // Only running containers depend on the VM. A stopped installation must
     // not keep the last gateway's Colima process alive.
-    public func otherRunningContainers() async -> [String]? {
+    public func otherRunningContainers(afterStop: Bool = false) async -> [String]? {
         guard let docker = detector.findExecutable(named: "docker"),
               let result = try? await runner.run(executable: docker,
                 arguments: ["--context", paths.dockerContext, "ps", "--format", "{{.Names}}"],
                 currentDirectory: nil, extraEnv: [:], timeoutSeconds: 4),
               result.succeeded else { return nil }
         return result.stdout.split(whereSeparator: \.isWhitespace).map(String.init)
-            .filter { $0 != paths.snowlumaContainer }.sorted()
+            .filter { afterStop || $0 != paths.snowlumaContainer }.sorted()
     }
 
     public typealias StopConfirmation = @MainActor @Sendable ([String]) -> Bool
@@ -354,11 +354,11 @@ public actor RuntimeSupervisor {
         if stopColima, let colima = detector.findExecutable(named: "colima") {
             // Re-probe after our container has stopped. Never stop a shared VM
             // on a failed inventory, including during an unattended shutdown.
-            guard let others = await otherRunningContainers() else { return }
+            guard let others = await otherRunningContainers(afterStop: true) else { return }
             if let confirmStop {
                 guard await confirmStop(others) else { return }
                 if !others.isEmpty {
-                    guard let latest = await otherRunningContainers(),
+                    guard let latest = await otherRunningContainers(afterStop: true),
                           Set(latest).isSubset(of: Set(others)) else { return }
                 }
             } else if !others.isEmpty { return }

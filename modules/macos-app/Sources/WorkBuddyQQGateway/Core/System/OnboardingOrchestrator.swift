@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 public enum OnboardingStep: Int, CaseIterable, Identifiable, Sendable {
@@ -1138,15 +1139,37 @@ public final class OnboardingOrchestrator {
 
             activeTaskStatus = "4/4 正在创建数据卷并启动 \(containerName) 容器…"
             appendLog("4/4 创建持久化数据卷与 \(containerName) 容器（仅绑定 127.0.0.1）…")
-            for binding in DeploymentDetector.volumeBindings {
-                let volume = String(binding.prefix { $0 != ":" })
+            let volumes = DeploymentDetector.volumeBindings.map { String($0.prefix { $0 != ":" }) }
+            var unlabelled = [String]()
+            for volume in volumes {
                 let existing = try await runner.run(executable: docker,
-                    arguments: ["--context", dockerContext, "volume", "inspect", "-f", "{{index .Labels \"local.workbuddy.qq-agent-gateway.owner\"}}", volume],
+                    arguments: ["--context", dockerContext, "volume", "inspect", "-f", "{{if .Labels}}{{index .Labels \"local.workbuddy.qq-agent-gateway.owner\"}}{{end}}", volume],
                     currentDirectory: nil, extraEnv: [:], timeoutSeconds: 8)
-                if existing.succeeded && existing.stdout.trimmingCharacters(in: .whitespacesAndNewlines) != "1" {
-                    lastError = "同名数据卷归属不符，未挂载。"
-                    return
+                guard existing.succeeded else { continue }
+                let owner = existing.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                if owner.isEmpty { unlabelled.append(volume) }
+                else if owner != "1" { lastError = "同名数据卷归属不符，未挂载。"; return }
+            }
+            if !unlabelled.isEmpty {
+                // Old deployments may have kept only the three pre-label volumes.
+                // Never infer ownership from a single volume name.
+                guard unlabelled == volumes else { lastError = "旧版 QQ 数据卷不完整，已保留，请核实后重试。"; return }
+                let refs = try await runner.run(executable: docker,
+                    arguments: ["--context", dockerContext, "ps", "-aq"] + volumes.flatMap { ["--filter", "volume=" + $0] },
+                    currentDirectory: nil, extraEnv: [:], timeoutSeconds: 8)
+                guard refs.succeeded, refs.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    lastError = "旧版 QQ 数据卷仍被使用或无法核对，已保留。"; return
                 }
+                let alert = NSAlert()
+                alert.messageText = "继续使用旧版 WorkBuddy 的 QQ 登录数据？"
+                alert.informativeText = "找到三个没有归属标记的旧数据卷。请核实它们属于本版网关后再连接。\n" + volumes.joined(separator: "、")
+                alert.addButton(withTitle: "暂不连接")
+                alert.addButton(withTitle: "确认并复用")
+                guard alert.runModal() == .alertSecondButtonReturn else {
+                    lastError = "已保留原有数据卷。确认来源后可以重试。"; return
+                }
+            }
+            for volume in volumes where !unlabelled.contains(volume) {
                 let created = try await runner.run(
                     executable: docker,
                     arguments: ["--context", dockerContext, "volume", "create", "--label", "local.workbuddy.qq-agent-gateway.owner=1", volume],

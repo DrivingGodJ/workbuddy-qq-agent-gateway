@@ -25,7 +25,8 @@ struct GeneralServiceTab: View {
                 ))
 
                 Toggle("退出后保留 Colima 虚拟机运行", isOn: Binding(
-                    get: { !appState.shouldStopColimaOnQuit }, set: appState.setKeepEngine
+                    get: { !appState.shouldStopColimaOnQuit },
+                    set: { appState.setKeepEngine($0) }
                 ))
                 .task {
                     // Probe only while this settings pane is on screen.

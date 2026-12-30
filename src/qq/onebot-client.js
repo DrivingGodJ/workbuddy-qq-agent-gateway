@@ -7,6 +7,7 @@ const MAX_ONEBOT_RESPONSE_BYTES = 4 * 1024 * 1024;
 
 export class OneBotClient {
   constructor({
+    verifyContainer,
     baseUrl,
     accessToken = "",
     fetchImpl = fetch,
@@ -15,6 +16,7 @@ export class OneBotClient {
     readOnlyGroupIds = [],
     canReply = () => true
   } = {}) {
+    this.verifyContainer = verifyContainer;
     this.baseUrl = String(baseUrl || "http://127.0.0.1:3000").replace(/\/$/, "");
     this.accessToken = String(accessToken || "");
     this.fetchImpl = fetchImpl;
@@ -664,6 +666,7 @@ export class OneBotClient {
   }
 
   async request(path, body = null, { method = "POST", longRunning = false, timeoutMs = null } = {}) {
+    await this.verifyContainer?.();
     const url = `${this.baseUrl}${path}`;
     const headers = {
       ...(body == null ? {} : { "content-type": "application/json" }),

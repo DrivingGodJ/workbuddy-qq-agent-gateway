@@ -34,3 +34,8 @@ jobs:
           name: windows-installer
           path: dist/*-win-x64-setup.exe
           if-no-files-found: error
+      - name: Verify silent installation, upgrade and removal
+        shell: pwsh
+        run: |
+          $installers = @((Get-Item dist/*-win-x64-setup.exe).FullName)
+          ./test/windows-installer/Smoke.ps1 -Installers $installers

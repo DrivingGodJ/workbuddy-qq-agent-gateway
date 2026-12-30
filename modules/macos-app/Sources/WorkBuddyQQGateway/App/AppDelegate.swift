@@ -48,6 +48,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let appState else {
             return .terminateNow
         }
+        if shutdownInFlight { return .terminateLater }
         let shouldStopServices = appState.stopAllServicesOnQuit
             && !appState.skipServiceShutdownOnNextQuit
             && !appState.hasPerformedShutdown
@@ -55,14 +56,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             appState.powerManager.stopKeepAwake()
             return .terminateNow
         }
-        if shutdownInFlight {
-            return .terminateLater
-        }
         shutdownInFlight = true
         Task { @MainActor [weak appState] in
             if let appState {
                 appState.statusBanner = appState.shouldStopColimaOnQuit
-                    ? "正在停止网关、SnowLuma 容器与 Colima 虚拟机…"
+                    ? "正在停止本版网关和 QQ 容器，检查虚拟机是否仍在使用…"
                     : "正在停止网关与 SnowLuma 容器（保留 Colima 运行）…"
                 await appState.performFullShutdown(stopQQRuntime: true)
             }

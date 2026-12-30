@@ -22,6 +22,7 @@ const IMAGE_MIME_TYPES = Object.freeze({
 export class QqFileManager {
   constructor({
     oneBot,
+    verifyContainer,
     dockerPath,
     dockerContext = "colima-snowluma",
     container = "snowluma",
@@ -33,6 +34,7 @@ export class QqFileManager {
     realpathImpl = realpath,
     statImpl = stat
   } = {}) {
+    this.verifyContainer = verifyContainer;
     this.oneBot = oneBot;
     this.dockerContext = dockerContext;
     this.dockerPath = dockerPath ?? (String(dockerContext || "").startsWith("wsl:") ? "wsl.exe" : "/opt/homebrew/bin/docker");
@@ -282,6 +284,7 @@ export class QqFileManager {
   }
 
   async execDocker(...args) {
+    await this.verifyContainer?.();
     const invocation = buildDockerExecInvocation({
       dockerPath: this.dockerPath,
       dockerContext: this.dockerContext,

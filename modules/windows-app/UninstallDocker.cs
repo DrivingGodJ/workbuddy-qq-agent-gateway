@@ -42,7 +42,8 @@ internal static class UninstallDocker
         }
         finally
         {
-            if (!wasRunning) await WslEngineSetup.StopAsync();
+            if (!wasRunning && await GatewayRuntime.OtherRunningContainersAsync(afterStop: true) is { Length: 0 })
+                await WslEngineSetup.StopAsync();
             else WslEngineSetup.StopKeepAlive();
         }
     }
