@@ -93,7 +93,7 @@ if [[ ! -f node_modules/sherpa-onnx-darwin-arm64/sherpa-onnx.node || ! -f node_m
   npm ci --ignore-scripts --no-audit --no-fund
 fi
 mkdir -p "$GW_DEST/node_modules"
-cp -R node_modules/{silk-wasm,sherpa-onnx-node,sherpa-onnx-darwin-arm64} "$GW_DEST/node_modules/"
+cp -R node_modules/{ical.js,saxes,xmlchars,silk-wasm,sherpa-onnx-node,sherpa-onnx-darwin-arm64} "$GW_DEST/node_modules/"
 node scripts/prepare-voice.mjs "$GW_DEST"
 
 if [ "$MODE" = "bundle" ]; then

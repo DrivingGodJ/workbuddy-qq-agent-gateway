@@ -27,6 +27,14 @@ cp config/settings.example.json runtime/qq-only-data/settings.json
 
 随后按完整部署参考设置不同的管理员/机器人 QQ 号、令牌、回调与白名单，再启动。源码安装前运行 `npm ci`。Python SDK 最低版本见 [requirements.txt](../modules/workbuddy-agent/requirements.txt)。不要将面板无保护地暴露到公网。
 
+## 双开、退出与卸载
+
+两版共用 `snowluma` 虚拟机。关闭窗口只收起应用。按 ⌘Q 会停止本版网关和 QQ 容器。另一版仍在运行时，保留开关会临时开启。若手动关掉开关，退出前会列出受影响的服务，请你确认。最后一版退出时默认关闭空闲虚拟机，手动开启的保留设置仍然有效。
+
+双开请为两版使用不同的机器人 QQ。两版可分别安装和卸载。卸载向导中可以只移除应用，保留 QQ 数据卷、工作区和凭据。删除整个虚拟机将清空其中所有数据。检测到另一版或其应用数据时，会阻止删除。个人 CodeBuddy CLI 清理另行勾选，会移除所有项目的个人登录和本地会话。
+
+支持原生 `--resume-create-missing` 的 CodeBuddy CLI 可在下一轮沿用原会话 ID 和工作区重建已删除的会话。已删除的历史内容无法还原。
+
 ## 使用说明
 
 在面板添加允许的群聊或私聊，按会话设置工具访问范围。Agent 模式下，“只读”“工作区写入”和“完全访问”是不同执行权限；完全访问意味着可信成员可能经 Agent 操作整台电脑。日历/提醒写入与空间自动化默认关闭，空间发布仅限 OWNER 授权。
@@ -68,7 +76,7 @@ Agent 看到原语音标记和独立的自动转写，本机结果会额外标�
 
 **仅安装可信扩展。** 第三方 MCP 可按其进程权限或服务账号执行操作，本机文件限制不能约束这些服务。只给可信渠道分配有写入能力的服务。管理面板可以安装可执行命令，请保护面板和含凭据的本机配置。
 
-还可在完全访问的 OWNER 独立私聊中要求 Agent 通过 `list_extensions` 和 `manage_extensions` 安装、更新或删除。Agent 通过 `read_extension_skill` 读已分配的资料。配置由网关统一写入 `skills/<名称>/SKILL.md`、`mcp/<名称>/server.json` 及 `permissions.json`，无需手改文件或在 QQ 发送密钥。
+在群聊、独立或关联私聊都可以要求 Agent 通过 `list_extensions` 和 `manage_extensions` 安装、更新或删除。追问、订阅和定时轮次同样可用。AI 根据真实对话判断 OWNER 授权，可能误判。默认只分配给 OWNER 私聊，下一轮生效。Agent 通过 `read_extension_skill` 读已分配的资料。配置由网关统一写入 `skills/<名称>/SKILL.md`、`mcp/<名称>/server.json` 及 `permissions.json`，无需手改文件或在 QQ 发送密钥。
 
 - macOS 默认目录为 `~/Library/Application Support/WorkBuddyQQGateway/extensions`。
 - Windows 默认目录为 `%LOCALAPPDATA%\WorkBuddy QQ Gateway\extensions`。

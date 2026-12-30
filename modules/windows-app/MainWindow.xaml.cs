@@ -456,7 +456,7 @@ public sealed partial class MainWindow : Window
                 exitWindow = new Window { Title = "正在退出 WorkBuddy QQ Gateway" };
                 var content = new StackPanel { Padding = new Thickness(20), Spacing = 14 };
                 content.Children.Add(Heading("正在退出"));
-                progressText = Body("正在关闭 WSL 轻量引擎…");
+                progressText = Body("正在停止本版网关和 QQ 容器…");
                 content.Children.Add(progressText);
                 content.Children.Add(new ProgressBar { IsIndeterminate = true });
                 DesktopPageChrome.SetContent(exitWindow, content, 385, 178);
@@ -472,7 +472,7 @@ public sealed partial class MainWindow : Window
             var shutdownTask = runtime.ShutdownAsync(stopEngine, stage =>
             {
                 if (progressText is not null) progressText.Text = stage;
-            });
+            }, names => showProgress && requestedSharedStop && ConfirmSharedStop(names));
             if (!showProgress)
                 await Task.WhenAny(shutdownTask, Task.Delay(TimeSpan.FromSeconds(12)));
             else

@@ -47,6 +47,27 @@ public struct EnvironmentCapabilities: Equatable, Sendable {
 }
 
 public final class DeploymentDetector: Sendable {
+    public static let containerProbe = #"{{index .Config.Labels "local.workbuddy.qq-agent-gateway.owner"}}:{{.State.Running}}|{{range .Mounts}}{{.Type}}:{{.Name}}:{{.Destination}}|{{end}}"#
+    static let volumeBindings = [
+        "snowluma-data:/app/data",
+        "snowluma-qq-config:/app/.config",
+        "snowluma-qq-data:/app/.local/share"
+    ]
+
+    public static func ownedState(_ result: CommandResult?) -> Bool? {
+        guard let result, result.succeeded else { return nil }
+        let fields = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(separator: "|").map(String.init)
+        let expected = volumeBindings.map { "volume:" + $0 }
+        guard fields.count == expected.count + 1, Set(fields.dropFirst()) == Set(expected) else { return nil }
+        // Pre-label Mac installs must match all three historical mounts.
+        switch fields[0] {
+        case "1:true", ":true": return true
+        case "1:false", ":false": return false
+        default: return nil
+        }
+    }
+
     public static let hubPlistLabel = "local.workbuddy.qq-agent-gateway.chat-hub"
     public static let qqRuntimePlistLabel = "local.workbuddy.qq-agent-gateway.qq-runtime"
 
@@ -161,13 +182,13 @@ public final class DeploymentDetector: Sendable {
         if probeContainers, let dockerPath = findExecutable(named: "docker") {
             if let res = try? await runner.run(
                 executable: dockerPath,
-                arguments: ["--context", "colima-snowluma", "inspect", "-f", "{{.State.Running}}", "snowluma"],
+                arguments: ["--context", "colima-snowluma", "inspect", "-f", Self.containerProbe, "snowluma"],
                 currentDirectory: nil,
                 extraEnv: [:],
                 timeoutSeconds: 6
             ), res.succeeded {
-                hasContainer = true
-                containerRunning = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "true"
+                hasContainer = Self.ownedState(res) != nil
+                containerRunning = Self.ownedState(res) == true
             }
         }
 

@@ -40,6 +40,45 @@ class FakeClient:
 
 
 class BridgeRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_lazy_start_and_native_resume_before_submission(self):
+        bridge = BRIDGE_MODULE.Bridge()
+        with tempfile.TemporaryDirectory() as cwd:
+            with patch.object(bridge, "_make_client", AsyncMock()) as make:
+                await bridge.thread_start({"threadId": "lazy-test", "cwd": cwd})
+                make.assert_not_awaited()
+            session = bridge.sessions["lazy-test"]
+            session.sdk_session_id = "sid"
+            for supported in (True, False):
+                bridge._native_recreate = supported
+                fake = FakeClient()
+                fake.connect = AsyncMock()
+                with patch("codebuddy_agent_sdk.CodeBuddySDKClient", return_value=fake) as ctor, \
+                        patch.object(bridge, "_ensure_resume_history"):
+                    await bridge._make_client(session, resume="sid")
+                opts = ctor.call_args.kwargs["options"]
+                self.assertEqual(opts.resume, "sid")
+                self.assertEqual("resume-create-missing" in opts.extra_args, supported)
+                self.assertEqual(opts.permission_mode, "dontAsk")
+                await bridge._disconnect_client(fake)
+
+    async def test_idle_pool_retains_active_turns_and_mapping(self):
+        bridge = BRIDGE_MODULE.Bridge()
+        clients = []
+        for index in range(6):
+            key = str(index)
+            session = BRIDGE_MODULE.Session(key, "/tmp")
+            session.last_used = 100 + index
+            session.sdk_session_id = "sdk-" + key
+            session.client = FakeClient()
+            clients.append(session.client)
+            bridge.sessions[key] = session
+        bridge.turns["active"] = BRIDGE_MODULE.Turn("0", "active", "busy")
+        await bridge._trim_idle(200)
+        self.assertEqual([c.disconnected for c in clients], [False, True, True, False, False, False])
+        await bridge._trim_idle(1100)
+        self.assertEqual([c.disconnected for c in clients], [False, True, True, True, True, True])
+        self.assertEqual(bridge.sessions["3"].sdk_session_id, "sdk-3")
+
     def test_catalog_excludes_builtin_overrides_and_disposable_turns(self) -> None:
         session = BRIDGE_MODULE.Session("thread", "/tmp")
         params = {"extensions": {"servers": {
@@ -450,9 +489,21 @@ class BridgeRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(turn.task.done())
 
     async def test_send_recovery_refreshes_cli_but_resumes_the_same_session(self) -> None:
+        await self._assert_same_session_refresh(explicit=True)
+
+    async def test_deleted_history_reconnects_warm_cli_before_sending_once(self) -> None:
+        await self._assert_same_session_refresh(explicit=False)
+
+    async def _assert_same_session_refresh(self, explicit):
         bridge = BRIDGE_MODULE.Bridge()
         session = BRIDGE_MODULE.Session("thread-recovery", "/tmp")
         session.sdk_session_id = "sdk-session-recovery"
+        if not explicit:
+            with tempfile.TemporaryDirectory() as directory:
+                transcript = pathlib.Path(directory) / "history.jsonl"
+                transcript.touch()
+                session.known_transcript = str(transcript)
+                transcript.unlink()
         original = FakeClient()
         session.client = original
         bridge.sessions[session.thread_id] = session
@@ -476,7 +527,9 @@ class BridgeRecoveryTests(unittest.IsolatedAsyncioTestCase):
         events = []
         with patch.object(BRIDGE_MODULE, "emit", side_effect=events.append):
             await bridge._run_turn(turn, session, {"prompt": "校验", "cwd": "/tmp",
-                "turnSandbox": {"type": "readOnly"}, "refreshClientBeforeTurn": True})
+                "turnSandbox": {"type": "readOnly"}, "refreshClientBeforeTurn": explicit})
+        bridge._send_prompt_resilient.assert_awaited_once()
+        bridge._make_client.assert_awaited_once()
         self.assertTrue(original.disconnected)
         self.assertIs(session.client, replacement)
         self.assertTrue(any(event.get("method") == "turn/completed" for event in events))

@@ -352,8 +352,14 @@ internal sealed partial class GatewayRuntime(DesktopSettings settings) : IDispos
                     await DockerAsync(docker, ["volume", "create", "--label",
                         UninstallCleanup.OwnerLabel + "=" + UninstallCleanup.OwnerValue, name],
                         cancellation: cancellation);
+                var owner = await DockerAsync(docker, ["volume", "inspect", "--format",
+                    "{{index .Labels \"org.workbuddy.qq-gateway\"}}", name], cancellation: cancellation);
+                if (owner.Trim() != UninstallCleanup.OwnerValue)
+                    throw new IOException($"数据卷 {name} 归属不符，已停止。");
             }
             var id = await CreateSnowLumaContainerAsync(docker, selected, cancellation);
+            if (!await HasWorkBuddyMountsAsync(docker, id.Trim(), cancellation))
+                throw new IOException("新建容器的 QQ 数据卷与配置不一致，已停止后续操作。");
             await WaitForSnowLumaAsync(docker, id.Trim(), cancellation);
             return selected;
         }
@@ -443,6 +449,8 @@ internal sealed partial class GatewayRuntime(DesktopSettings settings) : IDispos
         Dictionary<string, string>? environment = null, Action<string>? onOutputLine = null,
         CancellationToken cancellation = default, TimeSpan? timeout = null)
     {
+        if (!WslEngineSetup.HasOwnedEngineDirectory())
+            throw new IOException("未找到网关管理的 WorkBuddySnowLuma 实例，已拒绝操作容器。");
         var wslEnvironment = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
             ["WSL_UTF8"] = "1"

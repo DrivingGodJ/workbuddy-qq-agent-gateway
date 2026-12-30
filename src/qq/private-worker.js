@@ -372,6 +372,7 @@ export class PrivateWorker {
         prompt: qzonePrompt,
         imagePaths: [], model: options.model, effort: options.effort,
         contextTokenLimit: options.contextTokenLimit, workingMode: "agent", cwd: thread.cwd || undefined,
+        extensionTarget: "private:" + userId,
         qqToolContext: qqToolContext || (trigger === "qzone-post" ? { targetType: "private", allowQzonePost: true, scheduledQzonePost: true } : null),
         turnSandbox: { type: scheduledSandbox }
       });
@@ -522,7 +523,6 @@ export class PrivateWorker {
       const imagePaths = uniqueImagePaths([...inputMessages, ...inputContexts.flatMap((context) => context.messages || [])]);
       const qqToolContext = useMcpRead ? createLiveConversationTools({
         store: this.store, targetId: userId, targetType: "private", oneBot: this.oneBot,
-        independentPrivateChat: thread.store === this.store,
         fileManager: this.fileManager, mediaDownloader: this.mediaDownloader, stickerManager: this.stickerManager, qzone: this.qzone, automationClient: this.automationClient,
         homeAssistant: this.homeAssistant,
         readSharedContext: this.readSharedContextFor?.("private", userId),

@@ -12,12 +12,12 @@ public enum OnboardingStep: Int, CaseIterable, Identifiable, Sendable {
 
     public var title: String {
         switch self {
-        case .detectMode: return "环境检测与模式选择"
-        case .runtimeDependencies: return "运行环境准备"
-        case .workbuddyLogin: return "WorkBuddy 账号登录"
-        case .vmAndContainer: return "初始化 QQ 虚拟机与容器"
-        case .qqScanAndOneBot: return "QQ 小号扫码与 OneBot 对接"
-        case .permissionsAndLaunch: return "权限、人格与开机自启"
+        case .detectMode: return "环境检测"
+        case .runtimeDependencies: return "运行依赖"
+        case .workbuddyLogin: return "CodeBuddy 登录"
+        case .vmAndContainer: return "虚拟机与容器"
+        case .qqScanAndOneBot: return "QQ 与 OneBot"
+        case .permissionsAndLaunch: return "权限与启动"
         }
     }
 }
@@ -232,6 +232,14 @@ public final class OnboardingOrchestrator {
         }
     }
 
+    // A saved step is a navigation hint, not evidence that a login or a
+    // running container survived the restart.
+    public func resumeStep(upTo target: OnboardingStep, isQQOnline: Bool) -> OnboardingStep {
+        OnboardingStep.allCases.first {
+            $0.rawValue < target.rawValue && !canAdvance(from: $0, isQQOnline: isQQOnline)
+        } ?? target
+    }
+
     public func canAdvanceConsideringPriorSteps(from step: OnboardingStep, isQQOnline: Bool) -> Bool {
         OnboardingStep.allCases
             .filter { $0.rawValue <= step.rawValue }
@@ -342,12 +350,12 @@ public final class OnboardingOrchestrator {
         if colimaRunning,
            let inspectRes = try? await runner.run(
                executable: docker,
-               arguments: ["--context", dockerContext, "inspect", "-f", "{{.State.Running}}", containerName],
+               arguments: ["--context", dockerContext, "inspect", "-f", DeploymentDetector.containerProbe, containerName],
                currentDirectory: nil,
                extraEnv: [:],
                timeoutSeconds: 6
            ), inspectRes.succeeded,
-           inspectRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "true" {
+           DeploymentDetector.ownedState(inspectRes) == true {
             containerReady = true
             containerVerified = true
         } else {
@@ -941,13 +949,10 @@ public final class OnboardingOrchestrator {
             activeTaskStatus = nil
         }
 
-        if case .existingTakeover(let existing) = detectionMode, existing.hasSnowlumaContainer {
-            appendLog("检测到已有 snowluma 容器，严格遵守零破坏铁律，跳过初始化。")
-            colimaRunning = true
-            containerReady = true
-            containerVerified = true
-            return
-        }
+        // Always inspect the current mounts. A previously detected container may
+        // have been stopped or replaced while the setup window was open.
+        containerReady = false
+        containerVerified = false
 
         if dryRun {
             generatedVNCPassword = "dryrun-vnc-password"
@@ -966,43 +971,44 @@ public final class OnboardingOrchestrator {
 
         do {
             appendLog("1/4 启动 Colima ARM64 虚拟机（profile: \(colimaProfile)）…")
-            let vmRes = try await runner.run(
-                executable: colima,
-                arguments: [
-                    "start", "--profile", colimaProfile,
-                    "--runtime", "docker", "--arch", "aarch64",
-                    "--vm-type", "vz", "--mount-type", "virtiofs",
-                    "--cpus", "4", "--memory", "6", "--disk", "20"
-                ],
-                currentDirectory: nil,
-                extraEnv: ShellRunner.systemProxyEnvironment(),
-                timeoutSeconds: 900
-            )
-            appendLog(vmRes.stdout)
-            guard vmRes.succeeded else {
-                throw NSError(domain: "Onboarding", code: Int(vmRes.exitCode), userInfo: [
-                    NSLocalizedDescriptionKey: vmRes.stderr.isEmpty ? "Colima 启动失败" : vmRes.stderr
-                ])
+            let check = try await runner.run(executable: docker, arguments: ["--context", dockerContext, "info"],
+                currentDirectory: nil, extraEnv: [:], timeoutSeconds: 8)
+            if !check.succeeded {
+                let profile = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".colima/\(colimaProfile)/colima.yaml")
+                let options = FileManager.default.fileExists(atPath: profile.path) ? [] :
+                    ["--runtime", "docker", "--arch", "aarch64", "--vm-type", "vz", "--mount-type", "virtiofs", "--cpus", "4", "--memory", "6", "--disk", "20"]
+                let vmRes = try await runner.run(executable: colima, arguments: ["start", "--profile", colimaProfile] + options,
+                    currentDirectory: nil, extraEnv: ShellRunner.systemProxyEnvironment(), timeoutSeconds: 900)
+                guard vmRes.succeeded else {
+                    throw NSError(domain: "Onboarding", code: Int(vmRes.exitCode), userInfo: [NSLocalizedDescriptionKey: "Colima 启动失败"])
+                }
+            } else {
+                appendLog("共用当前运行的 Colima，保留现有配置。")
             }
             colimaRunning = true
 
             // Guard against overwriting an existing container
             let inspectRes = try await runner.run(
                 executable: docker,
-                arguments: ["--context", dockerContext, "inspect", containerName],
+                arguments: ["--context", dockerContext, "inspect", "-f", DeploymentDetector.containerProbe, containerName],
                 currentDirectory: nil,
                 extraEnv: [:],
                 timeoutSeconds: 6
             )
             if inspectRes.succeeded {
+                guard DeploymentDetector.ownedState(inspectRes) != nil else {
+                    lastError = "同名容器归属或数据卷挂载不符，已停止初始化，未修改已有容器。"
+                    return
+                }
                 appendLog("容器 \(containerName) 已存在，直接启动而不重建。")
-                _ = try await runner.run(
+                let started = try await runner.run(
                     executable: docker,
                     arguments: ["--context", dockerContext, "start", containerName],
                     currentDirectory: nil,
                     extraEnv: [:],
                     timeoutSeconds: 30
                 )
+                guard started.succeeded else { lastError = "启动WB 版容器失败 " + started.stderr; return }
                 containerReady = true
                 containerVerified = true
                 return
@@ -1132,14 +1138,23 @@ public final class OnboardingOrchestrator {
 
             activeTaskStatus = "4/4 正在创建数据卷并启动 \(containerName) 容器…"
             appendLog("4/4 创建持久化数据卷与 \(containerName) 容器（仅绑定 127.0.0.1）…")
-            for volume in ["snowluma-data", "snowluma-qq-config", "snowluma-qq-data"] {
-                _ = try await runner.run(
+            for binding in DeploymentDetector.volumeBindings {
+                let volume = String(binding.prefix { $0 != ":" })
+                let existing = try await runner.run(executable: docker,
+                    arguments: ["--context", dockerContext, "volume", "inspect", "-f", "{{index .Labels \"local.workbuddy.qq-agent-gateway.owner\"}}", volume],
+                    currentDirectory: nil, extraEnv: [:], timeoutSeconds: 8)
+                if existing.succeeded && existing.stdout.trimmingCharacters(in: .whitespacesAndNewlines) != "1" {
+                    lastError = "同名数据卷归属不符，未挂载。"
+                    return
+                }
+                let created = try await runner.run(
                     executable: docker,
-                    arguments: ["--context", dockerContext, "volume", "create", volume],
+                    arguments: ["--context", dockerContext, "volume", "create", "--label", "local.workbuddy.qq-agent-gateway.owner=1", volume],
                     currentDirectory: nil,
                     extraEnv: [:],
                     timeoutSeconds: 10
                 )
+                guard created.succeeded else { lastError = "创建本版 QQ 数据卷失败"; return }
             }
 
             let runRes = try await runner.run(
@@ -1152,10 +1167,9 @@ public final class OnboardingOrchestrator {
                     "--cap-add=SYS_PTRACE",
                     "--security-opt", "seccomp=unconfined",
                     "--ulimit", "core=0:0",
-                    "-e", "VNC_PASSWD=\(vncPass)",
-                    "-v", "snowluma-data:/app/data",
-                    "-v", "snowluma-qq-config:/app/.config",
-                    "-v", "snowluma-qq-data:/app/.local/share",
+                    "-e", "VNC_PASSWD",
+                    "--label", "local.workbuddy.qq-agent-gateway.owner=1"
+                ] + DeploymentDetector.volumeBindings.flatMap { ["-v", $0] } + [
                     "-p", "127.0.0.1:3000:3000",
                     "-p", "127.0.0.1:3001:3001",
                     "-p", "127.0.0.1:5099:5099",
@@ -1164,7 +1178,7 @@ public final class OnboardingOrchestrator {
                     resolvedImageTag
                 ],
                 currentDirectory: nil,
-                extraEnv: [:],
+                extraEnv: ["VNC_PASSWD": vncPass],
                 timeoutSeconds: 120
             )
             appendLog(runRes.stdout)
@@ -1172,6 +1186,13 @@ public final class OnboardingOrchestrator {
                 throw NSError(domain: "Onboarding", code: Int(runRes.exitCode), userInfo: [
                     NSLocalizedDescriptionKey: runRes.stderr.isEmpty ? "创建 SnowLuma 容器失败" : runRes.stderr
                 ])
+            }
+            let mounted = try await runner.run(executable: docker,
+                arguments: ["--context", dockerContext, "inspect", "-f", DeploymentDetector.containerProbe, containerName],
+                currentDirectory: nil, extraEnv: [:], timeoutSeconds: 8)
+            guard DeploymentDetector.ownedState(mounted) == true else {
+                lastError = "新容器未运行或挂载与WB 版不符，已停止后续配置。"
+                return
             }
             containerReady = true
             containerVerified = true
@@ -1386,6 +1407,13 @@ public final class OnboardingOrchestrator {
                 ])
             }
 
+            let owned = try await runner.run(executable: docker,
+                arguments: ["--context", dockerContext, "inspect", "-f", DeploymentDetector.containerProbe, containerName],
+                currentDirectory: nil, extraEnv: [:], timeoutSeconds: 6)
+            guard DeploymentDetector.ownedState(owned) == true else {
+                lastError = "请先核对WB 版容器的运行状态、归属和三个专用数据卷。未写入 QQ 配置。"
+                return
+            }
             let configPath = "/app/data/config/onebot_\(cleanBotQQ).json"
             let readRes = try? await runner.run(
                 executable: docker,
@@ -1596,6 +1624,14 @@ public final class OnboardingOrchestrator {
 
     public func finishOnboarding(supervisor: RuntimeSupervisor, appState: AppState) async -> Bool {
         guard !isBusy else { return false }
+        if !dryRun && currentStep == .permissionsAndLaunch {
+            let required = resumeStep(upTo: currentStep, isQQOnline: appState.isQQOneBotOnline)
+            if required != currentStep {
+                currentStep = required
+                lastError = "请重新检查「\(required.title)」，完成后再启动。"
+                return false
+            }
+        }
         isBusy = true
         activeTaskKey = "finish"
         activeTaskStatus = "正在启动后台网关并连接主界面…"

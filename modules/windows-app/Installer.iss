@@ -55,7 +55,7 @@ zh_cn.DialogFontSize=9
 zh_cn.SetupAppTitle=安装向导
 zh_cn.SetupWindowTitle=%1 安装向导
 zh_cn.WelcomeLabel1=欢迎使用 [name] 安装向导
-zh_cn.WelcomeLabel2=应用将为当前 Windows 账户安装。真实接入 QQ 需要 Node.js 和 WSL 2 轻量容器引擎，安装后可在应用内运行配置向导。
+zh_cn.WelcomeLabel2=应用将为当前 Windows 账户安装。真实接入 QQ 需要 Node.js 和 WSL 2 轻量容器引擎，安装后可在应用内运行配置向导。安装和运行期间会清理临时目录中的 QQ WSL 崩溃转储，包括其他 QQ 实例的同名转储。
 zh_cn.SelectDirLabel3=安装程序将把 [name] 安装到以下文件夹。
 zh_cn.SelectDirBrowseLabel=点击「下一步」继续。点击「浏览」选择其他位置。
 zh_cn.ButtonBack=< 上一步
@@ -81,45 +81,12 @@ Type: files; Name: "{autoprograms}\{#ProductName} 演示.lnk"
 Type: files; Name: "{app}\gateway\scripts\demo-server.mjs"
 
 [Run]
+Filename: "{app}\WorkBuddyQQGateway.exe"; Parameters: "--cleanup-qq-dumps"; WorkingDir: "{app}"; Flags: runhidden waituntilterminated
 Filename: "{win}\explorer.exe"; Parameters: """{app}\WorkBuddyQQGateway.exe"""; WorkingDir: "{app}"; Description: "启动 WorkBuddy QQ Gateway"; Flags: nowait postinstall skipifsilent
 
 [Code]
 var
   SelectedComponents: Integer;
-
-procedure CleanupQqWslCrashDumps;
-var
-  CrashDir: String;
-  DirRec, FindRec: TFindRec;
-begin
-  CrashDir := ExpandConstant('{localappdata}\Temp\wsl-crashes');
-  if not DirExists(CrashDir) then exit;
-  if FindFirst(CrashDir, DirRec) then begin
-    try
-      if (DirRec.Attributes and FILE_ATTRIBUTE_REPARSE_POINT) <> 0 then exit;
-    finally
-      FindClose(DirRec);
-    end;
-  end else
-    exit;
-
-  if FindFirst(CrashDir + '\wsl-crash-*-_opt_QQ_qq-*.dmp', FindRec) then begin
-    try
-      repeat
-        if (FindRec.Attributes and (FILE_ATTRIBUTE_DIRECTORY or FILE_ATTRIBUTE_REPARSE_POINT)) = 0 then
-          DeleteFile(CrashDir + '\' + FindRec.Name);
-      until not FindNext(FindRec);
-    finally
-      FindClose(FindRec);
-    end;
-  end;
-end;
-
-function InitializeSetup: Boolean;
-begin
-  CleanupQqWslCrashDumps;
-  Result := True;
-end;
 
 function ReadCleanupError(const FileName, Fallback: String): String;
 var
@@ -132,12 +99,25 @@ begin
   end;
 end;
 
+function NextButtonClick(CurPageID: Integer): Boolean;
+begin
+  Result := True;
+  if (CurPageID = wpSelectDir) and FileExists(AddBackslash(WizardDirValue) + 'DoubaoQQGateway.exe') then begin
+    MsgBox('此目录已有另一版 QQ 网关，请为两版选择不同的安装目录。', mbError, MB_OK);
+    Result := False;
+  end;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   AppExe, ErrorFile: String;
   ExitCode: Integer;
 begin
   Result := '';
+  if FileExists(ExpandConstant('{app}\DoubaoQQGateway.exe')) then begin
+    Result := '此目录已有另一版 QQ 网关，请选择独立目录。';
+    exit;
+  end;
   AppExe := ExpandConstant('{app}\WorkBuddyQQGateway.exe');
   if FileExists(ExpandConstant('{app}\uninstall\unins000.exe')) and FileExists(AppExe) then begin
     ErrorFile := ExpandConstant('{tmp}\workbuddy-stop.txt');
@@ -168,7 +148,7 @@ begin
     exit;
   end;
   if ExitCode = 10 then exit;
-  if (ExitCode < 32) or (ExitCode > 159) then begin
+  if (ExitCode < 32) or (ExitCode > 543) then begin
     MsgBox('卸载选项窗口意外退出。请修复安装后再试。', mbError, MB_OK);
     exit;
   end;

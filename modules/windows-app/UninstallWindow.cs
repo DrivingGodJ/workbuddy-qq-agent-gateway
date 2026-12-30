@@ -6,24 +6,41 @@ namespace WorkBuddyQQGateway;
 
 internal sealed class UninstallWindow : Window
 {
-    private readonly CheckBox removeData = new() { Content = "运行数据与缓存" };
+    private readonly CheckBox removeData = new() { Content = "会话、工作区、扩展和缓存" };
     private readonly CheckBox removeCredentials = new() { Content = "桌面设置与加密凭据" };
-    private readonly CheckBox removeSdk = new() { Content = "网关专用 WorkBuddy SDK、CLI 和 Python" };
-    private readonly CheckBox removeWslEngine = new() { Content = $"删除本应用专用虚拟系统（{DesktopSettings.WslDistro}）" };
-    private readonly CheckBox removeWindowsWsl = new() { Content = "卸载 Windows 的 WSL 组件本身" };
-    private readonly TextBlock appSize = Text("正在扫描…"), dataSize = Text(""), credentialsSize = Text(""), sdkSize = Text(""), wslEngineSize = Text("");
-    private readonly TextBlock total = MutedText("正在扫描本地空间…"), scanStatus = MutedText("");
+    private readonly CheckBox removeSdk = new() { Content = "网关专用CodeBuddy SDK、图像组件和 Python" };
+    private readonly CheckBox removeContainer = new() { Content = "WB 版 QQ 容器" };
+    private readonly CheckBox removeVolumes = new() { Content = "WB 版 QQ 数据卷" };
+    private readonly CheckBox removeImages = new() { Content = "本实例的 SnowLuma 镜像" };
+    private readonly CheckBox removeWslEngine = new() { Content = "整个 WorkBuddySnowLuma 实例和 Docker" };
+    private readonly CheckBox removeWindowsWsl = new() { Content = "同时卸载系统 WSL" };
+    private readonly CheckBox removeDumps = new() { Content = "QQ 的 WSL 崩溃转储" };
+    private readonly TextBlock appSize = Text("正在扫描…"), dataSize = Text(""), credentialsSize = Text(""),
+        sdkSize = Text(""), wslEngineSize = Text(""), dumpSize = Text("");
+    private readonly TextBlock total = MutedText("正在扫描本地空间…"), scanStatus = MutedText(""), advice = MutedText("");
     private readonly Button next = new() { Content = "继续卸载", IsEnabled = false, MinWidth = 105 };
     private readonly Button scan = new() { Content = "重新扫描" };
-    private readonly bool hasWslEngine;
-    private long appBytes, dataBytes, credentialsBytes, sdkBytes, wslEngineBytes;
-    private bool scanning;
+    private readonly Button recommended = new() { Content = "采用建议" };
+    private readonly Button keep = new() { Content = "只卸载程序" };
+    private long appBytes, dataBytes, credentialsBytes, sdkBytes, wslEngineBytes, dumpBytes;
+    private bool scanning, hasEngine, hasSystem, hasDumps;
+    private DockerInventory? docker;
+    private string impact = "";
+    private UninstallComponents requested, suggestion;
+    private readonly Dictionary<UninstallComponents, CheckBox> choices;
 
     public UninstallWindow()
     {
         Title = "彻底卸载与空间回收";
         Environment.ExitCode = InstallerIntegration.Canceled;
-        hasWslEngine = WslEngineSetup.IsDistroRegistered() || Directory.Exists(WslEngineSetup.EngineDirectory);
+        choices = new()
+        {
+            [UninstallComponents.Container] = removeContainer, [UninstallComponents.Volumes] = removeVolumes,
+            [UninstallComponents.Images] = removeImages, [UninstallComponents.WslEngine] = removeWslEngine,
+            [UninstallComponents.WindowsWsl] = removeWindowsWsl, [UninstallComponents.CrashDumps] = removeDumps,
+            [UninstallComponents.RuntimeData] = removeData, [UninstallComponents.DesktopCredentials] = removeCredentials,
+            [UninstallComponents.PrivateSdk] = removeSdk
+        };
 
         var page = new Grid { Padding = new Thickness(24, 18, 24, 18), RowSpacing = 14 };
         page.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -42,33 +59,28 @@ internal sealed class UninstallWindow : Window
 
         var options = new StackPanel { Spacing = 14, Padding = new Thickness(0, 0, 4, 4) };
 
-        // Section 1: WSL 轻量虚拟系统与 Windows WSL
-        options.Children.Add(SectionHeading("WSL 轻量虚拟系统与 Windows WSL"));
-        removeWslEngine.IsEnabled = hasWslEngine;
-        removeWslEngine.IsChecked = hasWslEngine;
-        removeWindowsWsl.IsEnabled = WslEngineSetup.HasSystemWsl();
-        var windowsWslWarning = new InfoBar
-        {
-            Severity = InfoBarSeverity.Warning,
-            IsClosable = false,
-            Title = "将卸载整个 Windows 系统的 WSL 组件",
-            Message = "如果本机还有其他 WSL 发行版（如 Ubuntu）或开发工具依赖 WSL，请勿勾选此项。"
-        };
+        var presets = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
+        presets.Children.Add(recommended);
+        presets.Children.Add(keep);
+        options.Children.Add(SectionHeading("影响范围与清理建议"));
+        options.Children.Add(SectionCard(advice, presets));
+        options.Children.Add(SectionHeading("QQ 与容器环境"));
         options.Children.Add(SectionCard(
-            SectionRow(removeWslEngine,
-                $"一次性注销 {DesktopSettings.WslDistro} 并删除其虚拟磁盘、镜像、容器与 QQ 登录数据，不影响你的其他 WSL 发行版。若只是重装并想保留 QQ 登录状态，取消勾选即可。",
-                wslEngineSize),
-            SectionRow(removeWindowsWsl, "卸载系统级「适用于 Linux 的 Windows 子系统（WSL）」组件。"),
-            windowsWslWarning));
+            SectionRow(removeContainer, "仅移除本版容器。保留卷时，重装可继续使用原来的 QQ 数据。"),
+            SectionRow(removeVolumes, "一并删除容器、登录状态和本版专用卷内的文件。"),
+            SectionRow(removeImages, "一并删除容器。其他容器仍在使用的镜像会受保护。"),
+            SectionRow(removeWslEngine, "注销 WB实例并永久删除虚拟磁盘，包含该实例内所有容器、镜像、卷和文件。保留系统 WSL。", wslEngineSize),
+            SectionRow(removeWindowsWsl, "还将移除系统 WSL 组件，可能使豆包版、其他 Linux 发行版和 Docker Desktop 无法启动。需要管理员授权。"),
+            SectionRow(removeDumps, "仅匹配临时目录中 QQ 的 .dmp 文件。文件名不区分 WB 和豆包实例。", dumpSize)));
 
         // Section 2: 其他要移除的项目
         options.Children.Add(SectionHeading("其他要移除的项目"));
         var app = new CheckBox { Content = "程序、快捷方式和已注册的登录自启项", IsChecked = true, IsEnabled = false };
         options.Children.Add(SectionCard(
             SectionRow(app, "Windows 安装的应用文件。", appSize),
-            SectionRow(removeData, "会话记录、表情库、导入的人格、日志与缓存。", dataSize),
+            SectionRow(removeData, "包括本版工作区文件、表情、人格、会话索引、Skills 和 MCP 配置。", dataSize),
             SectionRow(removeCredentials, "所有桌面选项、QQ / OneBot 配置、iCloud 与 Home Assistant 登录凭据。", credentialsSize),
-            SectionRow(removeSdk, "一起移除内置的 CodeBuddy Headless CLI 和图像组件。", sdkSize)));
+            SectionRow(removeSdk, "保留系统 Node.js、WB桌面版和个人安装的 CLI。", sdkSize)));
 
         // Section 3: 安全提示
         options.Children.Add(SectionHeading("安全提示"));
@@ -97,9 +109,32 @@ internal sealed class UninstallWindow : Window
         cancel.Click += (_, _) => Close();
         scan.Click += async (_, _) => await ScanAsync();
         next.Style = Application.Current.Resources["AccentButtonStyle"] as Style;
-        next.Click += (_, _) =>
+        recommended.Click += (_, _) => Render(suggestion);
+        keep.Click += (_, _) => Render(UninstallComponents.None);
+        next.Click += async (_, _) =>
         {
-            Environment.ExitCode = InstallerIntegration.SelectedCode + (int)Selection();
+            var selected = UninstallPlan.IncludeDependencies(requested);
+            if (selected.HasFlag(UninstallComponents.Volumes) || selected.HasFlag(UninstallComponents.RuntimeData))
+            {
+                var warning = new List<string>();
+                if (selected.HasFlag(UninstallComponents.WindowsWsl))
+                    warning.Add("系统 WSL 将被卸载。其他发行版不会逐个注销，但它们可能无法再运行。请先备份并关闭所有相关应用。");
+                if (selected.HasFlag(UninstallComponents.WslEngine))
+                    warning.Add("整个 WorkBuddySnowLuma 虚拟磁盘将被删除，包括其他软件存放在其中的数据。");
+                else if (selected.HasFlag(UninstallComponents.Volumes))
+                    warning.Add("WB 版 QQ 登录状态和卷内文件将被删除。");
+                if (selected.HasFlag(UninstallComponents.RuntimeData))
+                    warning.Add("工作区内的文件、人格和扩展将被删除。");
+                if (selected.HasFlag(UninstallComponents.WslEngine)) warning.Add(impact);
+                var dialog = new ContentDialog
+                {
+                    XamlRoot = page.XamlRoot, Title = "确认永久删除所选数据？",
+                    Content = string.Join("\n\n", warning), PrimaryButtonText = "确认删除", CloseButtonText = "返回检查",
+                    DefaultButton = ContentDialogButton.Close
+                };
+                if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+            }
+            Environment.ExitCode = InstallerIntegration.SelectedCode + (int)selected;
             Close();
         };
         Grid.SetColumn(cancel, 0);
@@ -109,64 +144,66 @@ internal sealed class UninstallWindow : Window
         Grid.SetRow(bottomBar, 2);
         page.Children.Add(bottomBar);
 
-        foreach (var item in new[] { removeData, removeCredentials, removeSdk })
-        {
-            item.Checked += (_, _) => UpdateTotal();
-            item.Unchecked += (_, _) => UpdateTotal();
-        }
-        ConfigureWslChoices(windowsWslWarning);
+        foreach (var (flag, box) in choices)
+            box.Click += (_, _) => Render(box.IsChecked == true ? requested | flag : requested & ~flag);
         page.Loaded += async (_, _) => await ScanAsync();
-        DesktopPageChrome.SetContent(this, page, 660, 760);
-    }
-
-    private void ConfigureWslChoices(InfoBar windowsWslWarning)
-    {
-        bool manualWslEngine = hasWslEngine;
-        bool syncing = false;
-
-        void SyncChoices()
-        {
-            syncing = true;
-            try
-            {
-                bool systemWslSelected = removeWindowsWsl.IsChecked == true;
-                windowsWslWarning.IsOpen = systemWslSelected;
-                if (hasWslEngine)
-                {
-                    removeWslEngine.IsEnabled = !systemWslSelected;
-                    removeWslEngine.IsChecked = systemWslSelected || manualWslEngine;
-                }
-            }
-            finally { syncing = false; }
-            UpdateTotal();
-        }
-
-        removeWslEngine.Checked += (_, _) =>
-        {
-            if (!syncing && removeWslEngine.IsEnabled) { manualWslEngine = true; UpdateTotal(); }
-        };
-        removeWslEngine.Unchecked += (_, _) =>
-        {
-            if (!syncing && removeWslEngine.IsEnabled) { manualWslEngine = false; UpdateTotal(); }
-        };
-        removeWindowsWsl.Checked += (_, _) => { if (!syncing) SyncChoices(); };
-        removeWindowsWsl.Unchecked += (_, _) => { if (!syncing) SyncChoices(); };
+        DesktopPageChrome.SetContent(this, page, 700, 800);
     }
 
     private async Task ScanAsync()
     {
         if (scanning) return;
         scanning = true;
-        next.IsEnabled = scan.IsEnabled = false;
+        next.IsEnabled = scan.IsEnabled = recommended.IsEnabled = keep.IsEnabled = false;
+        foreach (var box in choices.Values) box.IsEnabled = false;
         scanStatus.Text = "";
+        advice.Text = "正在检查 WSL 和 Docker，不会主动启动已关闭的实例。";
         total.Text = "正在扫描本地空间…";
+        docker = null;
+        hasEngine = hasDumps = hasSystem = false;
+        suggestion = UninstallComponents.None;
+        var notes = new List<string>();
         try
         {
+            var users = WslEngineSetup.OtherWslUsers();
+            hasSystem = users.Length == 0 && WslEngineSetup.HasSystemWsl();
+            hasEngine = WslEngineSetup.HasOwnedEngineDirectory();
+            if (!hasEngine && (WslEngineSetup.IsDistroRegistered() || Directory.Exists(WslEngineSetup.EngineDirectory)))
+            {
+                hasSystem = false;
+                notes.Add("有同名实例或未注册的磁盘，归属未确认。已禁用虚拟环境清理。");
+            }
+            notes.Add(users.Length > 0 ? "检测到可能依赖 WSL 的项目：" + string.Join("、", users) + "。已禁用系统 WSL 卸载。"
+                : "当前用户下未发现其他 WSL 使用者。建议保留系统 WSL，扫描不覆盖其他账户。");
+            (var count, dumpBytes) = await Task.Run(() => WslEngineSetup.CleanupQqCrashDumps(preview: true));
+            hasDumps = count > 0;
+            dumpSize.Text = $"{count} 个 · {FormatBytes(dumpBytes)}";
+            if (hasDumps) suggestion |= UninstallComponents.CrashDumps;
+            if (hasEngine)
+            {
+                try { docker = await UninstallDocker.ScanAsync(); }
+                catch (Exception error) { scanStatus.Text = "容器清单读取失败，清理时会重新核验。" + error.Message; }
+                if (docker is null)
+                    notes.Add("Docker 已停止或不可读。默认保留实例。若勾选单项清理，将临时启动本版引擎并核验归属。");
+                else if (docker.Conflict.Length > 0) notes.Add(docker.Conflict);
+                else
+                {
+                    notes.Add($"本版 QQ 卷 {docker.VolumeCount} 个。建议保留登录数据。");
+                    if (docker.HasContainer) suggestion |= UninstallComponents.Container;
+                    if (docker.HasOtherData)
+                        notes.Add($"实例中另有 {docker.OtherVolumes} 个卷和 {docker.OtherImages} 个镜像。建议保留实例。" +
+                            (docker.Others.Length == 0 ? "" : "其他容器：" + string.Join("、", docker.Others) + "。"));
+                    if (docker.SharedVolumes) notes.Add("其他容器挂载了 QQ 卷，已禁用单独删卷。");
+                    if (docker.ImageShared) notes.Add("镜像仍有其他容器引用，已禁用单独删除镜像。");
+                    else if (docker.HasContainer && docker.ImageEligible && !docker.HasOtherData) suggestion |= UninstallComponents.Images;
+                }
+            }
             (appBytes, dataBytes, credentialsBytes, sdkBytes, wslEngineBytes) = await Task.Run(() =>
             {
                 var root = DesktopSettings.DataDirectory;
                 return (UninstallCleanup.Size(AppContext.BaseDirectory),
-                    UninstallCleanup.Size(Path.Combine(root, UninstallCleanup.RuntimeData)),
+                    UninstallCleanup.Size(Path.Combine(root, UninstallCleanup.RuntimeData)) +
+                        UninstallCleanup.Size(Path.Combine(root, "extensions")),
                     UninstallCleanup.Size(Path.Combine(root, UninstallCleanup.Credentials)),
                     UninstallCleanup.Size(Path.Combine(root, UninstallCleanup.Python)),
                     UninstallCleanup.Size(WslEngineSetup.EngineDirectory));
@@ -177,38 +214,47 @@ internal sealed class UninstallWindow : Window
             sdkSize.Text = FormatBytes(sdkBytes);
             wslEngineSize.Text = FormatBytes(wslEngineBytes);
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        catch (Exception error)
         {
-            scanStatus.Text = "部分目录无法估算：" + e.Message;
+            notes.Add("扫描不完整，默认只卸载程序。");
+            suggestion = UninstallComponents.None;
+            scanStatus.Text = error.Message;
         }
         finally
         {
+            impact = string.Join("\n", notes);
+            advice.Text = impact;
             scanning = false;
-            next.IsEnabled = scan.IsEnabled = true;
-            UpdateTotal();
+            next.IsEnabled = scan.IsEnabled = recommended.IsEnabled = keep.IsEnabled = true;
+            Render(suggestion);
         }
     }
 
-    private UninstallComponents Selection()
+    private void Render(UninstallComponents selection)
     {
-        var selection = UninstallComponents.None;
-        if (removeData.IsChecked == true) selection |= UninstallComponents.RuntimeData;
-        if (removeCredentials.IsChecked == true) selection |= UninstallComponents.DesktopCredentials;
-        if (removeSdk.IsChecked == true) selection |= UninstallComponents.PrivateSdk;
-        if (removeWslEngine.IsChecked == true) selection |= UninstallComponents.WslEngine;
-        if (removeWindowsWsl.IsChecked == true) selection |= UninstallComponents.WindowsWsl;
-        return UninstallCleanup.IncludeDependencies(selection);
-    }
-
-    private void UpdateTotal()
-    {
-        if (scanning) return;
-        long selected = appBytes;
-        if (removeData.IsChecked == true) selected += dataBytes;
-        if (removeCredentials.IsChecked == true) selected += credentialsBytes;
-        if (removeSdk.IsChecked == true) selected += sdkBytes;
-        if (removeWslEngine.IsChecked == true) selected += wslEngineBytes;
-        total.Text = $"勾选要删除的组件；预计可释放本地磁盘空间约 {FormatBytes(selected)}。";
+        requested = selection;
+        var selected = UninstallPlan.IncludeDependencies(selection);
+        foreach (var (flag, box) in choices)
+        {
+            box.IsEnabled = true;
+            box.IsChecked = selected.HasFlag(flag);
+        }
+        bool whole = selected.HasFlag(UninstallComponents.WslEngine);
+        bool scoped = hasEngine && !whole && string.IsNullOrEmpty(docker?.Conflict);
+        removeContainer.IsEnabled = scoped && (docker?.HasContainer ?? true) &&
+            (selected & (UninstallComponents.Volumes | UninstallComponents.Images)) == 0;
+        removeVolumes.IsEnabled = scoped && (docker is null || (docker.VolumeCount > 0 && !docker.SharedVolumes));
+        removeImages.IsEnabled = scoped && (docker?.ImageEligible ?? true);
+        removeWindowsWsl.IsEnabled = hasSystem;
+        removeWslEngine.IsEnabled = hasEngine && !selected.HasFlag(UninstallComponents.WindowsWsl);
+        removeDumps.IsEnabled = hasDumps;
+        long bytes = appBytes;
+        if (removeData.IsChecked == true) bytes += dataBytes;
+        if (removeCredentials.IsChecked == true) bytes += credentialsBytes;
+        if (removeSdk.IsChecked == true) bytes += sdkBytes;
+        if (whole) bytes += wslEngineBytes;
+        if (hasDumps && removeDumps.IsChecked == true) bytes += dumpBytes;
+        total.Text = $"已选项目约 {FormatBytes(bytes)}。单独删除容器、卷或镜像不会立即缩小虚拟磁盘，未计入估算。";
     }
 
     private static TextBlock SectionHeading(string title) => new()

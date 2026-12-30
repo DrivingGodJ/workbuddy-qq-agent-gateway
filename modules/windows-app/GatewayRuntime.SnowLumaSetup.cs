@@ -83,7 +83,11 @@ internal sealed partial class GatewayRuntime
         var properties = detail.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
         if (properties is not ["4", AffectedSnowLumaImageId, var configImage] || !IsCommunitySnowLumaImage(configImage)) return null;
 
-        // A replacement is safe only for the three named mounts made by this wizard.
+        return await HasWorkBuddyMountsAsync(docker, id, cancellation) ? properties[2] : null;
+    }
+
+    private static async Task<bool> HasWorkBuddyMountsAsync(string docker, string id, CancellationToken cancellation)
+    {
         var mountsJson = await DockerAsync(docker, ["inspect", "--format", "{{json .Mounts}}", id],
             cancellation: cancellation);
         using var mounts = JsonDocument.Parse(mountsJson);
@@ -92,7 +96,7 @@ internal sealed partial class GatewayRuntime
             mount.GetProperty("Type").GetString() == "volume" &&
             mount.GetProperty("Name").GetString() == volume.Name &&
             mount.GetProperty("Destination").GetString() == volume.Destination));
-        return expected && bound.Length == UninstallCleanup.Volumes.Length ? properties[2] : null;
+        return expected && bound.Length == UninstallCleanup.Volumes.Length;
     }
 
     private async Task<string> RepairSnowLumaContainerAsync(string docker, string oldId, string image,

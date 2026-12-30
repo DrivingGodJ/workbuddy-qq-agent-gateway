@@ -84,6 +84,7 @@ cat > "$RESOURCES_DIR/welcome.html" <<'HTML'
 <h2>欢迎安装 WorkBuddy QQ Gateway</h2>
 <p>本安装程序将把 <strong>WorkBuddy QQ Gateway.app</strong> 安装至您的「应用程序」目录（<code>/Applications</code>）。</p>
 <ul>
+  <li><strong>双开提示</strong>　两版请使用不同的机器人 QQ。检测到另一版运行时，退出会自动保留共用的 Colima 虚拟机。最后一版退出时默认关闭空闲虚拟机。</li>
   <li><strong>已有部署无损接管</strong>：若本机已存在运行中的 WorkBuddy QQ Gateway 部署，首次打开 App 将自动进入无损接管模式，绝不重置或删除现有容器、会话与表情库。</li>
   <li><strong>人格导入导出</strong>：支持在「设置 → 人格与全局模型」中导出或导入人格备份文件（兼容 <code>.laodai-persona.json</code>）。</li>
   <li><strong>局域网广播控制面板</strong>：可在「设置 → 局域网面板」中开启独立密码登录网页，方便同局域网设备调整参数。</li>

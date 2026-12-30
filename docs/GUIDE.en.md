@@ -27,6 +27,14 @@ cp config/settings.example.json runtime/qq-only-data/settings.json
 
 Then follow the detailed deployment reference to configure distinct owner/bot QQ IDs, tokens, callbacks and allowlists before starting. Run `npm ci` for a source installation. The minimum Python SDK version is in [requirements.txt](../modules/workbuddy-agent/requirements.txt). Do not expose an unprotected console to the internet.
 
+## Running both editions, quitting and uninstalling
+
+Both editions share the `snowluma` VM. Closing the window leaves the app in the menu bar. ⌘Q stops this gateway and its QQ container. While the other edition runs, the keep-running switch turns on temporarily. Turn it off to review affected services and confirm shutdown on quit. By default, the last gateway stops the idle VM. A manual keep-running preference persists.
+
+Use a different QQ bot account for each edition. Each app can be installed and removed independently. The uninstall wizard can remove just the app, preserving QQ volumes, workspaces and credentials. Deleting the entire VM clears all its data. Removal is blocked if the other app or its support data is found. The separate CodeBuddy CLI cleanup option removes personal login data and local sessions across all projects.
+
+When CodeBuddy CLI supports native `--resume-create-missing`, the next turn can recreate a deleted session using the same ID and workspace. Deleted conversation history cannot be restored.
+
 ## Usage
 
 Add allowed groups or private contacts in the console and configure each session. In Agent mode, read-only, workspace write and full access are different execution permissions. Full access can let trusted members operate the whole computer through the Agent. Calendar/Reminder access and Qzone automation default to off; enabling Calendar/Reminders grants querying and adding items on every ordinary chat turn, not only notification turns. Each tool call checks the current session switch. Qzone publishing is restricted to OWNER authorization.
@@ -68,7 +76,7 @@ Open **Settings → Extensions** on macOS, Windows or the web console. Calendar,
 
 **Install trusted extensions only.** MCP servers act with their own process or account permissions. Local file limits cannot constrain these services. Limit write-capable servers to trusted channels. Protect the management console, which can install executable commands, and local configuration files that may contain credentials.
 
-The OWNER can also ask the Agent to install, update or remove extensions via `list_extensions` and `manage_extensions` in an independent, full-access private chat. The Agent uses `read_extension_skill` to read assigned materials. The gateway manages `skills/<name>/SKILL.md`, `mcp/<name>/server.json` and `permissions.json`. Keep secrets out of QQ.
+The agent can use `list_extensions` and `manage_extensions` in groups and linked or independent private chats, including follow-ups, subscription and scheduled turns. It infers OWNER authorization across turns and can make mistakes. By default new extensions are assigned only to the OWNER private chat, starting next turn. The Agent uses `read_extension_skill` to read assigned materials. The gateway manages `skills/<name>/SKILL.md`, `mcp/<name>/server.json` and `permissions.json`. Keep secrets out of QQ.
 
 - macOS defaults to `~/Library/Application Support/WorkBuddyQQGateway/extensions`.
 - Windows defaults to `%LOCALAPPDATA%\WorkBuddy QQ Gateway\extensions`.

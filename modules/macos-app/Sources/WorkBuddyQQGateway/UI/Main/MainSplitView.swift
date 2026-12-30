@@ -136,7 +136,7 @@ struct MainSplitView: View {
             }
         }
         .toolbar {
-            ToolbarItem(placement: .principal) {
+            ToolbarItem(placement: .navigation) {
                 Picker("功能视图", selection: $appState.activeSection) {
                     ForEach(MainWorkspaceSection.allCases) { section in
                         if section == .stickers {

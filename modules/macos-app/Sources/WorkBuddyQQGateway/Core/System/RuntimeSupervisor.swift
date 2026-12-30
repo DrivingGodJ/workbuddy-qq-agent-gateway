@@ -160,13 +160,13 @@ public actor RuntimeSupervisor {
 
         let inspect = try? await runner.run(
             executable: docker,
-            arguments: ["--context", paths.dockerContext, "inspect", "-f", "{{.State.Running}}", paths.snowlumaContainer],
+            arguments: ["--context", paths.dockerContext, "inspect", "-f", DeploymentDetector.containerProbe, paths.snowlumaContainer],
             currentDirectory: nil,
             extraEnv: [:],
             timeoutSeconds: 6
         )
-        let containerExists = inspect?.succeeded == true
-        let containerRunning = inspect?.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "true"
+        let containerExists = DeploymentDetector.ownedState(inspect) != nil
+        let containerRunning = DeploymentDetector.ownedState(inspect) == true
 
         let msg: String
         if containerRunning {
@@ -191,6 +191,12 @@ public actor RuntimeSupervisor {
 
     public func inspectQQSavedLoginState() async -> QQContainerLoginProbe {
         guard let docker = detector.findExecutable(named: "docker") else {
+            return QQContainerLoginProbe(containerRunning: false, hasSavedLoginProfile: false)
+        }
+        let container = try? await runner.run(executable: docker,
+            arguments: ["--context", paths.dockerContext, "inspect", "-f", DeploymentDetector.containerProbe, paths.snowlumaContainer],
+            currentDirectory: nil, extraEnv: [:], timeoutSeconds: 6)
+        guard DeploymentDetector.ownedState(container) == true else {
             return QQContainerLoginProbe(containerRunning: false, hasSavedLoginProfile: false)
         }
         let res = try? await runner.run(
@@ -288,12 +294,12 @@ public actor RuntimeSupervisor {
 
         let inspect = try? await runner.run(
             executable: docker,
-            arguments: ["--context", paths.dockerContext, "inspect", paths.snowlumaContainer],
+            arguments: ["--context", paths.dockerContext, "inspect", "-f", DeploymentDetector.containerProbe, paths.snowlumaContainer],
             currentDirectory: nil,
             extraEnv: [:],
             timeoutSeconds: 8
         )
-        if inspect?.succeeded == true {
+        if DeploymentDetector.ownedState(inspect) != nil {
             let startRes = try await runner.run(
                 executable: docker,
                 arguments: ["--context", paths.dockerContext, "start", paths.snowlumaContainer],
@@ -308,12 +314,35 @@ public actor RuntimeSupervisor {
             }
             return "Colima 虚拟机与 SnowLuma 容器已启动。"
         }
+        if inspect?.succeeded == true {
+            throw NSError(domain: "RuntimeSupervisor", code: 4, userInfo: [
+                NSLocalizedDescriptionKey: "同名容器归属或数据卷挂载不符，已拒绝启动。"
+            ])
+        }
         return "Colima 虚拟机已启动（容器尚未创建）。"
     }
 
-    public func stopQQRuntime(stopColima: Bool = true) async {
+    // Only running containers depend on the VM. A stopped installation must
+    // not keep the last gateway's Colima process alive.
+    public func otherRunningContainers() async -> [String]? {
+        guard let docker = detector.findExecutable(named: "docker"),
+              let result = try? await runner.run(executable: docker,
+                arguments: ["--context", paths.dockerContext, "ps", "--format", "{{.Names}}"],
+                currentDirectory: nil, extraEnv: [:], timeoutSeconds: 4),
+              result.succeeded else { return nil }
+        return result.stdout.split(whereSeparator: \.isWhitespace).map(String.init)
+            .filter { $0 != paths.snowlumaContainer }.sorted()
+    }
+
+    public typealias StopConfirmation = @MainActor @Sendable ([String]) -> Bool
+
+    public func stopQQRuntime(stopColima: Bool = true, confirmStop: StopConfirmation? = nil) async {
         await launchAgents.bootout(label: DeploymentDetector.qqRuntimePlistLabel)
-        if let docker = detector.findExecutable(named: "docker") {
+        if let docker = detector.findExecutable(named: "docker"),
+           let probe = try? await runner.run(executable: docker,
+                arguments: ["--context", paths.dockerContext, "inspect", "-f", DeploymentDetector.containerProbe, paths.snowlumaContainer],
+                currentDirectory: nil, extraEnv: [:], timeoutSeconds: 5),
+           DeploymentDetector.ownedState(probe) != nil {
             _ = try? await runner.run(
                 executable: docker,
                 arguments: ["--context", paths.dockerContext, "stop", "-t", "6", paths.snowlumaContainer],
@@ -323,6 +352,16 @@ public actor RuntimeSupervisor {
             )
         }
         if stopColima, let colima = detector.findExecutable(named: "colima") {
+            // Re-probe after our container has stopped. Never stop a shared VM
+            // on a failed inventory, including during an unattended shutdown.
+            guard let others = await otherRunningContainers() else { return }
+            if let confirmStop {
+                guard await confirmStop(others) else { return }
+                if !others.isEmpty {
+                    guard let latest = await otherRunningContainers(),
+                          Set(latest).isSubset(of: Set(others)) else { return }
+                }
+            } else if !others.isEmpty { return }
             _ = try? await runner.run(
                 executable: colima,
                 arguments: ["stop", "--profile", paths.colimaProfile],
@@ -333,10 +372,10 @@ public actor RuntimeSupervisor {
         }
     }
 
-    public func stopAllServices(stopQQRuntime: Bool = true, stopColima: Bool = true) async {
+    public func stopAllServices(stopQQRuntime: Bool = true, stopColima: Bool = true, confirmStop: StopConfirmation? = nil) async {
         try? await stopHub()
         if stopQQRuntime {
-            await self.stopQQRuntime(stopColima: stopColima)
+            await self.stopQQRuntime(stopColima: stopColima, confirmStop: confirmStop)
         }
     }
 
@@ -357,15 +396,20 @@ public actor RuntimeSupervisor {
             .filter { $0 > 1 }
         guard !pids.isEmpty else { return }
 
+        func isOwnHub(_ pid: Int32) async -> Bool {
+            guard let result = try? await runner.run(
+                executable: "/bin/ps", arguments: ["-ww", "-p", String(pid), "-o", "command="],
+                currentDirectory: nil, extraEnv: [:], timeoutSeconds: 3
+            ), result.succeeded else { return false }
+            let command = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            let suffix = " " + paths.gatewayRoot.appendingPathComponent("src/server.js").path
+            guard command.hasSuffix(suffix) else { return false }
+            let binary = command.dropLast(suffix.count)
+            return binary == "node" || binary.hasSuffix("/node")
+        }
         var hubPids: [Int32] = []
         for pid in pids {
-            if let psRes = try? await runner.run(
-                executable: "/bin/ps",
-                arguments: ["-p", String(pid), "-o", "command="],
-                currentDirectory: nil,
-                extraEnv: [:],
-                timeoutSeconds: 3
-            ), psRes.succeeded, psRes.stdout.contains("src/server.js") {
+            if await isOwnHub(pid) {
                 hubPids.append(pid)
                 kill(pid, SIGTERM)
             }
@@ -377,7 +421,7 @@ public actor RuntimeSupervisor {
             if !anyAlive { break }
         }
         for pid in hubPids where kill(pid, 0) == 0 {
-            kill(pid, SIGKILL)
+            if await isOwnHub(pid) { kill(pid, SIGKILL) }
         }
     }
 
@@ -425,12 +469,12 @@ public actor RuntimeSupervisor {
         if !containerReady {
             let check = try? await runner.run(
                 executable: docker,
-                arguments: ["--context", paths.dockerContext, "inspect", paths.snowlumaContainer],
+                arguments: ["--context", paths.dockerContext, "inspect", "-f", DeploymentDetector.containerProbe, paths.snowlumaContainer],
                 currentDirectory: nil,
                 extraEnv: [:],
                 timeoutSeconds: 6
             )
-            containerReady = check?.succeeded == true
+            containerReady = DeploymentDetector.ownedState(check) != nil
         }
         guard containerReady else {
             throw NSError(domain: "RuntimeSupervisor", code: 3, userInfo: [

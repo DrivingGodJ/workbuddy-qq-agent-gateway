@@ -72,14 +72,9 @@ internal static partial class WslEngineSetup
         #!/bin/sh
         set -eu
 
-        disable_core_dumps() {
-          current="$(cat /proc/sys/kernel/core_pattern 2>/dev/null || true)"
-          case "$current" in
-            ""|/dev/null) ;;
-            *) sysctl -w kernel.core_pattern=/dev/null >/dev/null 2>&1 || printf '/dev/null\n' >/proc/sys/kernel/core_pattern 2>/dev/null || true ;;
-          esac
-        }
-        disable_core_dumps
+        # Keep limits local to the daemon and its containers. Do not change
+        # the kernel-wide crash handler used by other distributions.
+        ulimit -c 0
 
         configure_host_bridge() {
           docker0_ip="$(ip -4 addr show docker0 2>/dev/null | awk '/inet / {print $2; exit}' | cut -d/ -f1 || true)"
@@ -132,6 +127,35 @@ internal static partial class WslEngineSetup
     private static string LogFile => Path.Combine(GatewayRuntime.LogsDirectory, "wsl-engine.log");
 
     internal static bool HasSystemWsl() => File.Exists(WslExecutable);
+
+    internal static string[] OtherWslUsers()
+    {
+        var names = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            using var root = Registry.CurrentUser.OpenSubKey(WslLxssKey);
+            foreach (var id in root?.GetSubKeyNames() ?? Array.Empty<string>())
+            {
+                using var distro = root!.OpenSubKey(id);
+                if (distro?.GetValue("DistributionName") is string name && name != DesktopSettings.WslDistro)
+                    names.Add(name);
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            names.Add("无法读取其他发行版清单");
+        }
+        var programs = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        var local = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs");
+        foreach (var location in new[] { programs, local })
+        {
+            if (File.Exists(Path.Combine(location, "Docker", "Docker", "Docker Desktop.exe"))) names.Add("Docker Desktop");
+            if (Directory.Exists(Path.Combine(location, "Rancher Desktop"))) names.Add("Rancher Desktop");
+            if (Directory.Exists(Path.Combine(location, "Podman Desktop"))) names.Add("Podman Desktop");
+            if (Directory.Exists(Path.Combine(location, "Doubao QQ Gateway"))) names.Add("豆包网关");
+        }
+        return names.ToArray();
+    }
 
     internal static bool IsDistroRegistered()
     {
@@ -204,7 +228,7 @@ internal static partial class WslEngineSetup
 
         bool distroInstalled = installed && await HasDistroAsync(cancellation);
         bool engineReady = false;
-        if (distroInstalled && await IsDistroRunningAsync(cancellation))
+        if (distroInstalled && HasOwnedEngineDirectory() && await IsDistroRunningAsync(cancellation))
         {
             engineReady = await ProbeDockerInfoAsync(TimeSpan.FromSeconds(4), cancellation);
         }
@@ -297,6 +321,33 @@ internal static partial class WslEngineSetup
             if (!status.Installed || !status.IsModernWsl)
                 throw new InvalidOperationException("请先点击「安装 / 更新最新 WSL」安装或升级到最新版 WSL 2，再安装轻量容器引擎。");
 
+            if (await HasDistroAsync(cancellation) || IsDistroRegistered())
+            {
+                progress(new("复用已有的 WorkBuddySnowLuma，保留容器与 QQ 数据卷。"));
+                if (!HasOwnedEngineDirectory())
+                    throw new IOException("同名 WSL 实例的目录与本应用不符，已停止配置。");
+                // A previous import can have succeeded just before apk lost its connection.
+                // Repair in place without replacing the virtual disk or reconfiguring a healthy distro.
+                var ready = await RunWslInDistroAsync(["sh", "-c",
+                    "if command -v dockerd >/dev/null && command -v docker >/dev/null; then echo ready; else echo incomplete; fi"],
+                    TimeSpan.FromSeconds(20), cancellation);
+                if (ready.Trim() == "incomplete")
+                {
+                    progress(new("正在继续上次中断的 Docker 安装…"));
+                    await WriteLinuxFileAsync("/etc/wsl.conf", WslConfContent, executable: false, cancellation);
+                    await InstallDockerPackagesAsync(progress, cancellation);
+                    engineConfigSynced = false;
+                }
+                await EnsureRunningCoreAsync(progress, cancellation);
+                return "已有的 WorkBuddySnowLuma 已就绪。";
+            }
+            if (Directory.Exists(DesktopSettings.DataDirectory) &&
+                File.GetAttributes(DesktopSettings.DataDirectory).HasFlag(FileAttributes.ReparsePoint))
+                throw new IOException("网关目录是链接，已停止配置。");
+            if (Directory.Exists(EngineDirectory) && (File.GetAttributes(EngineDirectory).HasFlag(FileAttributes.ReparsePoint)
+                || Directory.EnumerateFileSystemEntries(EngineDirectory).Any()))
+                throw new IOException("检测到已有的轻量引擎文件或链接，请先核对 WSL 注册状态和虚拟磁盘。");
+
             Directory.CreateDirectory(GatewayRuntime.RuntimeDirectory);
             using var staging = new InstallerStaging(GatewayRuntime.RuntimeDirectory, LogFile);
             var archivePath = Path.Combine(staging.DirectoryPath, AlpineArchive);
@@ -305,16 +356,10 @@ internal static partial class WslEngineSetup
 
             StopKeepAlive();
             engineConfigSynced = false;
-            if (await HasDistroAsync(cancellation) || IsDistroRegistered())
-            {
-                progress(new("正在清理旧的 WorkBuddySnowLuma 实例…"));
-                try { await RunWslAsync(["--terminate", DesktopSettings.WslDistro], TimeSpan.FromSeconds(15), cancellation); }
-                catch (IOException) { }
-                await RunWslAsync(["--unregister", DesktopSettings.WslDistro], TimeSpan.FromSeconds(30), cancellation);
-            }
-
-            await CleanEngineDirectoryAsync(cancellation);
             Directory.CreateDirectory(EngineDirectory);
+            if (IsDistroRegistered() || File.GetAttributes(EngineDirectory).HasFlag(FileAttributes.ReparsePoint)
+                || Directory.EnumerateFileSystemEntries(EngineDirectory).Any())
+                throw new IOException("下载期间轻量引擎目录或注册状态发生变化，已停止导入。");
 
             progress(new("正在创建极简 Alpine WSL 2 容器引擎…"));
             try
@@ -327,6 +372,7 @@ internal static partial class WslEngineSetup
                 throw new IOException($"创建 WSL 2 轻量引擎失败。请确认已启用「虚拟机平台」并在 BIOS 开启硬件虚拟化。\n{error.Message}", error);
             }
 
+            if (!HasOwnedEngineDirectory()) throw new IOException("无法核对新实例的安装目录，已停止配置。");
             progress(new("正在配置 WSL 引擎环境…"));
             await WriteLinuxFileAsync("/etc/wsl.conf", WslConfContent, executable: false, cancellation);
 
@@ -353,11 +399,12 @@ internal static partial class WslEngineSetup
         }
     }
 
-    internal static async Task<bool> EnsureRunningAsync(Action<SetupProgress>? progress = null, CancellationToken cancellation = default)
+    internal static async Task<bool> EnsureRunningAsync(Action<SetupProgress>? progress = null, CancellationToken cancellation = default, bool cleanDumps = true)
     {
         await EngineGate.WaitAsync(cancellation);
         try
         {
+            if (cleanDumps) _ = Task.Run(() => CleanupQqCrashDumps());
             return await EnsureRunningCoreAsync(progress, cancellation);
         }
         finally
@@ -371,6 +418,7 @@ internal static partial class WslEngineSetup
         await EngineGate.WaitAsync();
         try
         {
+            if (!HasOwnedEngineDirectory()) return;
             if (await HasDistroAsync(CancellationToken.None) && await IsDistroRunningAsync(CancellationToken.None))
             {
                 try
@@ -412,9 +460,30 @@ internal static partial class WslEngineSetup
             return "尚未安装最新版 WSL 2。请先点击「安装 / 更新最新 WSL」。";
         if (!status.DistroInstalled)
             return "WSL 2 已就绪，但尚未安装轻量容器引擎。请点击「一键安装 WSL 轻量引擎」。";
+        if (!HasOwnedEngineDirectory()) return "同名实例的安装目录与网关不符，已停止配置。";
         if (!status.EngineReady)
             return "已安装 WorkBuddySnowLuma，但轻量引擎尚未启动。请点击「启动并检测轻量引擎」。";
         return $"WSL 轻量容器引擎（{DesktopSettings.WslDistro}）已就绪。";
+    }
+
+    // A distro can be imported by the user under the same name. Only unregister
+    // a distro whose registry entry points at this wizard's own data directory.
+    internal static bool HasOwnedEngineDirectory()
+    {
+        using var root = Registry.CurrentUser.OpenSubKey(WslLxssKey);
+        if (root is null || !Directory.Exists(EngineDirectory)
+            || File.GetAttributes(DesktopSettings.DataDirectory).HasFlag(FileAttributes.ReparsePoint)
+            || File.GetAttributes(EngineDirectory).HasFlag(FileAttributes.ReparsePoint)) return false;
+        foreach (var key in root.GetSubKeyNames())
+        {
+            using var distro = root.OpenSubKey(key);
+            if (distro?.GetValue("DistributionName") as string != DesktopSettings.WslDistro) continue;
+            if (distro.GetValue("BasePath") is not string path) return false;
+            if (path.StartsWith(@"\\?\", StringComparison.Ordinal)) path = path[4..];
+            return string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)),
+                Path.GetFullPath(EngineDirectory), StringComparison.OrdinalIgnoreCase);
+        }
+        return false;
     }
 
     internal static async Task UninstallAsync(CancellationToken cancellation = default)
@@ -424,14 +493,18 @@ internal static partial class WslEngineSetup
         {
             StopKeepAlive();
             engineConfigSynced = false;
-            if (await HasDistroAsync(cancellation) || IsDistroRegistered())
+            // An unregistered disk may belong to a different installation. Preserve it.
+            if (!await HasDistroAsync(cancellation) && !IsDistroRegistered())
             {
-                try { await RunWslAsync(["--terminate", DesktopSettings.WslDistro], TimeSpan.FromSeconds(15), cancellation); }
-                catch (IOException) { }
-                await RunWslAsync(["--unregister", DesktopSettings.WslDistro], TimeSpan.FromSeconds(30), cancellation);
+                if (Directory.Exists(EngineDirectory) && Directory.EnumerateFileSystemEntries(EngineDirectory).Any())
+                    throw new IOException("发现未注册的虚拟磁盘，无法核对归属，已保留。");
+                return;
             }
+            if (!HasOwnedEngineDirectory()) throw new IOException("无法核对 WSL 实例的安装目录，已拒绝注销。");
+            try { await RunWslAsync(["--terminate", DesktopSettings.WslDistro], TimeSpan.FromSeconds(15), cancellation); }
+            catch (IOException) { }
+            await RunWslAsync(["--unregister", DesktopSettings.WslDistro], TimeSpan.FromSeconds(30), cancellation);
             await CleanEngineDirectoryAsync(cancellation);
-            CleanupQqCrashDumps();
         }
         finally
         {
@@ -441,7 +514,10 @@ internal static partial class WslEngineSetup
 
     internal static async Task UninstallSystemWslAsync(CancellationToken cancellation = default)
     {
-        await UninstallAsync(cancellation);
+        // Re-check just before destructive work, even for a stale installer selection.
+        var users = OtherWslUsers();
+        if (users.Length > 0) throw new IOException("以下项目仍可能依赖 WSL，请保留系统 WSL：" + string.Join("、", users));
+        if (IsDistroRegistered() || Directory.Exists(EngineDirectory)) await UninstallAsync(cancellation);
         if (!HasSystemWsl()) return;
 
         int exitCode = await RunElevatedWslAsync(["--uninstall"], cancellation);
@@ -485,6 +561,7 @@ internal static partial class WslEngineSetup
         if (!await HasDistroAsync(cancellation) && !IsDistroRegistered())
             throw new InvalidOperationException("尚未安装 WSL 轻量容器引擎（WorkBuddySnowLuma）。请在安装向导中点击「一键安装 WSL 轻量引擎」。");
 
+        if (!HasOwnedEngineDirectory()) throw new IOException("WSL 实例目录与本版不符，已停止启动。");
         bool alreadyReady = await IsDistroRunningAsync(cancellation)
             && await ProbeDockerInfoAsync(TimeSpan.FromSeconds(4), cancellation);
 
@@ -501,11 +578,11 @@ internal static partial class WslEngineSetup
             }
             catch (IOException error)
             {
-                WindowsDependencySetup.Log(LogFile, "Syncing WSL engine config failed: " + error.Message);
+                if (!alreadyReady) StopKeepAlive();
+                throw new IOException("写入轻量引擎配置失败，已保留虚拟磁盘，请重试。", error);
             }
             engineConfigSynced = true;
         }
-        _ = Task.Run(() => CleanupQqCrashDumps());
         try
         {
             await RunWslInDistroAsync([DockerdStartScriptPath], TimeSpan.FromSeconds(35), cancellation);
@@ -558,7 +635,7 @@ internal static partial class WslEngineSetup
         }
     }
 
-    private static void StopKeepAlive()
+    internal static void StopKeepAlive()
     {
         Process? current;
         lock (KeepAliveLock)
@@ -630,7 +707,7 @@ internal static partial class WslEngineSetup
         }
     }
 
-    private static async Task<bool> IsDistroRunningAsync(CancellationToken cancellation)
+    internal static async Task<bool> IsDistroRunningAsync(CancellationToken cancellation)
     {
         try
         {
@@ -687,6 +764,8 @@ internal static partial class WslEngineSetup
     private static async Task CleanEngineDirectoryAsync(CancellationToken cancellation)
     {
         if (!Directory.Exists(EngineDirectory)) return;
+        if (File.GetAttributes(EngineDirectory).HasFlag(FileAttributes.ReparsePoint))
+            throw new IOException("引擎目录是链接，已拒绝清理。");
         for (int attempt = 0; attempt < 5; attempt++)
         {
             cancellation.ThrowIfCancellationRequested();
@@ -751,7 +830,7 @@ internal static partial class WslEngineSetup
         text.Replace("\0", "", StringComparison.Ordinal)
             .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
-    internal static (int DeletedFiles, long FreedBytes) CleanupQqCrashDumps()
+    internal static (int DeletedFiles, long FreedBytes) CleanupQqCrashDumps(bool preview = false)
     {
         var dirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var rawDir in new[]
@@ -767,33 +846,8 @@ internal static partial class WslEngineSetup
             }
         }
 
-        int deletedFiles = 0;
-        long freedBytes = 0;
-        foreach (var dir in dirs)
-        {
-            try
-            {
-                if (!Directory.Exists(dir)) continue;
-                var dirInfo = new DirectoryInfo(dir);
-                if (dirInfo.Attributes.HasFlag(FileAttributes.ReparsePoint)) continue;
-                foreach (var file in dirInfo.EnumerateFiles())
-                {
-                    if (file.Attributes.HasFlag(FileAttributes.ReparsePoint)) continue;
-                    if (!QqCrashDumpPattern().IsMatch(file.Name)) continue;
-                    try
-                    {
-                        long size = file.Length;
-                        file.Delete();
-                        deletedFiles++;
-                        freedBytes += size;
-                    }
-                    catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
-                }
-            }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
-        }
-
-        if (deletedFiles > 0)
+        var (deletedFiles, freedBytes) = QqCrashDumps.Scan(dirs, preview);
+        if (!preview && deletedFiles > 0)
             WindowsDependencySetup.Log(LogFile, $"Cleaned {deletedFiles} QQ WSL crash dump(s), freed {freedBytes} byte(s).");
 
         return (deletedFiles, freedBytes);
@@ -801,7 +855,4 @@ internal static partial class WslEngineSetup
 
     [GeneratedRegex(@"\d+(?:\.\d+){1,3}(?:-[A-Za-z0-9._-]+)?")]
     private static partial Regex VersionNumber();
-
-    [GeneratedRegex(@"^wsl-crash-\d+-\d+-_opt_QQ_qq-\d+\.dmp$", RegexOptions.IgnoreCase)]
-    private static partial Regex QqCrashDumpPattern();
 }

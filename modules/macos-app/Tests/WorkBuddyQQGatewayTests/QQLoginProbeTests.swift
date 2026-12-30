@@ -12,7 +12,10 @@ private struct MockCommandRunner: CommandRunning {
         extraEnv: [String: String],
         timeoutSeconds: Double?
     ) async throws -> CommandResult {
-        result
+        if arguments.contains(DeploymentDetector.containerProbe) {
+            return CommandResult(exitCode: 0, stdout: "1:true" + testVolumeMounts, stderr: "")
+        }
+        return result
     }
 }
 

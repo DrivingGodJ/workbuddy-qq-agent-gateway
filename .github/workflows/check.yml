@@ -3,6 +3,7 @@ on:
   push:
     branches:
       - main
+      - codex/gateway-parity
   pull_request:
   workflow_dispatch:
 permissions:
@@ -37,9 +38,13 @@ jobs:
       - run: python test/workbuddy-bridge-recovery.test.py
       - run: python test/workbuddy-image-preview.test.py
       - run: npm run audit:public
+      - if: runner.os == 'macOS'
+        run: swift test --package-path modules/macos-app
       - uses: actions/setup-dotnet@v4
         if: runner.os == 'Windows'
         with:
           dotnet-version: '10.0.x'
+      - if: runner.os == 'Windows'
+        run: dotnet run --project test/windows-cleanup -c Release
       - if: runner.os == 'Windows'
         run: dotnet build modules/windows-app/WorkBuddyQQGateway.csproj -c Release

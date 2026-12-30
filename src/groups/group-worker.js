@@ -316,6 +316,7 @@ export class GroupWorker {
         groupId, threadId, prompt: qzonePrompt,
         imagePaths: [], model: options.model, effort: options.effort,
         contextTokenLimit: options.contextTokenLimit, workingMode: "agent", cwd: workspaceDir,
+        extensionTarget: "group:" + groupId,
         qqToolContext: qqToolContext || (trigger === "qzone-post" ? { targetType: "group", allowQzonePost: true, scheduledQzonePost: true } : null),
         turnSandbox: { type: scheduledSandbox }
       });

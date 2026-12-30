@@ -9,6 +9,12 @@ private struct RecordedCommand: Equatable, Sendable {
 }
 
 private final class RecordingCommandRunner: CommandRunning, @unchecked Sendable {
+    let otherContainers: String
+    let probeExit: Int32
+    init(otherContainers: String = "", probeExit: Int32 = 0) {
+        self.otherContainers = otherContainers
+        self.probeExit = probeExit
+    }
     private let lock = OSAllocatedUnfairLock(initialState: [RecordedCommand]())
 
     var commands: [RecordedCommand] {
@@ -24,6 +30,12 @@ private final class RecordingCommandRunner: CommandRunning, @unchecked Sendable 
     ) async throws -> CommandResult {
         lock.withLock {
             $0.append(RecordedCommand(executable: executable, arguments: arguments))
+        }
+        if arguments.contains(DeploymentDetector.containerProbe) {
+            return CommandResult(exitCode: 0, stdout: "1:true" + testVolumeMounts, stderr: "")
+        }
+        if arguments.contains("ps") {
+            return CommandResult(exitCode: probeExit, stdout: otherContainers, stderr: "")
         }
         // Return non-zero for lsof/launchctl print probes so stopHub does not touch real host processes.
         if executable == "/usr/sbin/lsof" || (executable == "/bin/launchctl" && arguments.first == "print") {
@@ -53,6 +65,36 @@ struct QuitLifecycleTests {
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeBin.path)
         }
         return root
+    }
+
+    @Test @MainActor func automaticProtectionIsTemporary() throws {
+        let (defaults, name) = try makeIsolatedUserDefaults()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let state = AppState(userDefaults: defaults)
+        state.updateSharedServices(["peer"])
+        #expect(!state.shouldStopColimaOnQuit)
+        #expect(!defaults.bool(forKey: AppState.keepColimaRunningOnQuitKey))
+        state.setKeepEngine(false)
+        #expect(state.shouldStopColimaOnQuit)
+        state.updateSharedServices([])
+        #expect(state.shouldStopColimaOnQuit)
+        state.updateSharedServices(["peer"])
+        #expect(!state.shouldStopColimaOnQuit)
+    }
+
+    @Test func protectsSharedColimaUntilConfirmed() async throws {
+        let home = try makeIsolatedHomeWithRuntimeBinaries()
+        defer { try? FileManager.default.removeItem(at: home) }
+        for (exit, confirmed) in [(Int32(0), false), (0, true), (1, true)] {
+            let runner = RecordingCommandRunner(otherContainers: "snowluma-doubao\nother\n", probeExit: exit)
+            let supervisor = RuntimeSupervisor(runner: runner, detector: DeploymentDetector(homeDirectory: home),
+                launchAgents: LaunchAgentManager(runner: runner, homeDirectory: home))
+            await supervisor.stopQQRuntime { names in
+                confirmed && names.contains("snowluma-doubao") && names.contains("other")
+            }
+            let stopped = runner.commands.contains { $0.arguments == ["stop", "--profile", "snowluma"] }
+            #expect(stopped == (confirmed && exit == 0))
+        }
     }
 
     @Test("keepColimaRunningOnQuit defaults to false and shouldStopColimaOnQuit defaults to true")
@@ -173,6 +215,7 @@ struct QuitLifecycleTests {
         let supervisor = RuntimeSupervisor(runner: runner, detector: detector, launchAgents: launchAgents)
 
         let state = AppState(userDefaults: defaults, supervisor: supervisor)
+        state.peerIsRunning = { false }
         state.keepColimaRunningOnQuit = true
 
         await state.performFullShutdown(stopQQRuntime: true)
@@ -202,6 +245,7 @@ struct QuitLifecycleTests {
         let supervisor = RuntimeSupervisor(runner: runner, detector: detector, launchAgents: launchAgents)
 
         let state = AppState(userDefaults: defaults, supervisor: supervisor)
+        state.peerIsRunning = { false }
         state.keepColimaRunningOnQuit = true
 
         await state.performFullShutdown(stopQQRuntime: true, stopColima: true)

@@ -42,11 +42,8 @@ if ! "$NODE_BIN" "$PROJECT_DIR/scripts/colima-status-probe.mjs" "$COLIMA_BIN" "$
   fi
   "$COLIMA_BIN" start --profile "$COLIMA_PROFILE"
 fi
-if ! "$DOCKER_BIN" --context "$DOCKER_CONTEXT" inspect "$SNOWLUMA_CONTAINER" >/dev/null 2>&1; then
-  echo "SnowLuma container not installed; will retry, never recreate it or delete login data." >&2
-  exit 1
-fi
-if [ "$("$DOCKER_BIN" --context "$DOCKER_CONTEXT" inspect -f '{{.State.Running}}' "$SNOWLUMA_CONTAINER")" != "true" ]; then
+container_state=$("$NODE_BIN" "$PROJECT_DIR/src/qq/workbuddy-container.js" "$DOCKER_BIN" "$DOCKER_CONTEXT" "$SNOWLUMA_CONTAINER")
+if [[ "$container_state" == "stopped" ]]; then
   "$DOCKER_BIN" --context "$DOCKER_CONTEXT" start "$SNOWLUMA_CONTAINER" >/dev/null
   echo "QQ runtime recovered; existing SnowLuma container started."
 fi

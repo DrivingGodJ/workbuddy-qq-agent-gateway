@@ -1,13 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { symlink, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ExtensionCatalog } from "../src/extensions/catalog.js";
 import { WorkBuddyClient } from "../src/workbuddy/client.js";
 
 const owner = "100000001", direct = "private:" + owner, group = "group:" + owner;
-const context = target => ({ liveMode: true, extensionAccess: { target, manage: target === direct } });
+const context = target => ({ liveMode: true, extensionAccess: { target } });
 const service = { command: "node", args: ["example.js"], env: { TEST_KEY: "hidden-value" } };
 const install = { action: "install", name: "example", kind: "mcp", source: JSON.stringify(service) };
 
@@ -44,25 +44,42 @@ test("global MCP copies hide credentials, exclude reserved integrations and surv
   await assert.rejects(readFile(join(catalog.root, "mcp", "example", "server.json")), { code: "ENOENT" });
 });
 
-test("scope follows the actual channel and usage approval is a prompt rule across sandbox modes", async t => {
-  const { catalog } = await fixture(t);
-  const def = await catalog.change(install);
+test("extension management is available across QQ triggers while installed tools follow their target scope", async t => {
+  const { catalog, home } = await fixture(t);
+  assert.equal(await catalog.turn(null), null);
+  assert.equal(await catalog.turn(context("unknown")), null);
+  const first = await catalog.turn({ ...context(group), scheduledTask: true, trigger: null });
+  const { item: def } = await catalog.tool(first, "manage_extensions", install);
+  assert.deepEqual(def.targets, [direct]);
+  assert.equal((await catalog.turn(context(group))).list.length, 0);
   await assert.rejects(catalog.change({ ...def, action: "save", targets: ["group:999"] }));
   let item = await catalog.change({ ...def, action: "save", scope: "all", targets: [] });
-  for (const mode of ["readOnly", "workspaceWrite", "dangerFullAccess"]) {
-    const view = await catalog.turn(context(group), mode);
+  for (const flag of [{ liveMode: false }, { scheduledTask: true }, { requireSourceRead: true }, { trigger: null }]) {
+    const view = await catalog.turn({ ...context(group), ...flag });
     assert.ok(view.servers.example);
-    assert.equal(view.manage, false);
-    assert.match(view.instructions, /mcp:example · 仅 OWNER 批准/);
+    assert.equal(view.manage, true);
+    assert.match(view.instructions, /mcp:example · 仅 OWNER 授权/);
     assert.doesNotMatch(JSON.stringify(await catalog.tool(view, "list_extensions")), /hidden-value|targets|revision/);
-    await assert.rejects(catalog.tool(view, "manage_extensions", { ...item, action: "remove" }));
+    const global = await catalog.tool(view, "list_extensions", { global: true });
+    assert.equal(global.items.length, 1);
+    assert.doesNotMatch(JSON.stringify(global), /hidden-value/);
   }
   item = await catalog.change({ ...item, action: "save", scope: "exclude", targets: [direct], approval: "everyone" });
   assert.match((await catalog.turn(context(group))).instructions, /mcp:example · 所有人可用/);
   assert.equal((await catalog.turn(context(direct))).list.length, 0);
-  for (const flag of [{ liveMode: false }, { scheduledTask: true }, { requireSourceRead: true }])
-    assert.equal(await catalog.turn({ ...context(group), ...flag }), null);
   await catalog.change({ ...item, action: "save", enabled: false });
+  const view = await catalog.turn({ ...context(group), requireSourceRead: true });
+  assert.equal(view.list.length, 0);
+  const source = join(home, "demo");
+  await mkdir(source);
+  await writeFile(join(source, "SKILL.md"), "---\nname: guide\ndescription: Example\n---\nDemo");
+  await catalog.tool(view, "manage_extensions", { action: "install", kind: "skill", source, scope: "include", targets: [group] });
+  assert.equal(view.list.length, 0);
+  const next = await catalog.turn(context(group));
+  assert.equal(next.list[0].name, "guide");
+  assert.equal(next.list[0].approval, "owner");
+  assert.equal((await catalog.turn(context(direct))).list.length, 0);
+  await catalog.tool(next, "manage_extensions", { ...next.list[0], action: "remove" });
   assert.equal((await catalog.turn(context(group))).list.length, 0);
 });
 
@@ -86,20 +103,21 @@ test("empty chat and scheduled turns share SDK options, while management and gra
     return settings;
   };
   const empty = await run(context(group));
-  assert.equal(empty.extensions, null);
-  assert.deepEqual(await run({ liveMode: true, scheduledTask: true }, "scheduled"), empty);
-  assert.deepEqual(await run({ liveMode: true, requireSourceRead: true, sourceReadCalled: true }, "notice"), empty);
+  assert.equal(empty.extensions.manage, true);
+  assert.equal(empty.turnSandbox.type, "dangerFullAccess");
+  assert.deepEqual(await run({ ...context(group), scheduledTask: true }, "scheduled"), empty);
+  assert.deepEqual(await run({ ...context(group), requireSourceRead: true, sourceReadCalled: true }, "notice"), empty);
   const admin = await run(context(direct));
   assert.equal(admin.extensions.manage, true);
-  assert.match(admin.extensions.instructions, /manage_extensions.*skills.*server\.json/);
+  assert.match(admin.extensions.instructions, /manage_extensions/);
 
   const item = await catalog.change(install);
   assert.deepEqual(await run(context(group)), empty, "a grant elsewhere must not change this thread");
   const assigned = await catalog.change({ ...item, action: "save", targets: [group] });
   const enabled = await run(context(group));
   assert.equal(enabled.extensions.servers.example.command, "node");
-  assert.match(enabled.extensions.instructions, /仅 OWNER 批准/);
-  assert.deepEqual(await run({ ...context(group), scheduledTask: true }), empty);
+  assert.match(enabled.extensions.instructions, /仅 OWNER 授权/);
+  assert.deepEqual(await run({ ...context(group), scheduledTask: true }), enabled);
   await catalog.change({ ...assigned, action: "remove" });
   assert.deepEqual(await run(context(group)), empty);
 });
@@ -165,4 +183,18 @@ test("an unreadable grant file suspends extensions without overwriting user data
   await assert.rejects(broken.snapshot(), /permissions.json/);
   await assert.rejects(broken.change(install), /permissions.json/);
   assert.equal(await readFile(catalog.file, "utf8"), "{");
+});
+
+test("a replaced MCP config cannot redirect to another extension's file", async t => {
+  const { home, catalog } = await fixture(t);
+  await catalog.change(install);
+  const file = join(home, "store", "mcp", "example", "server.json");
+  const alternate = join(home, "other.json");
+  await writeFile(alternate, JSON.stringify(service));
+  await rm(file);
+  try { await symlink(alternate, file); }
+  catch (e) { if (e.code === "EPERM") return t.skip("Symlink privilege unavailable"); throw e; }
+  const view = await catalog.turn(context(direct));
+  assert.deepEqual(Object.keys(view.servers), []);
+  assert.equal(view.list.length, 0);
 });

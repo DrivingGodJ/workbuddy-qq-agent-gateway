@@ -6,6 +6,7 @@ import { createServer } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { handleQqMcpTool } from "../qq/mcp-actions.js";
+import { TurnDispatch, readMcpRequest } from "../qq/turn-dispatch.js";
 import { prepareLiveConversationPrompt } from "../qq/live-conversation.js";
 import { TurnDiagnostics } from "./turn-diagnostics.js";
 
@@ -209,6 +210,7 @@ export class WorkBuddyClient {
     this.nextRequestId = 1;
     this.lastRequestMethod = null;
     this.pendingRequests = new Map();
+    this.dispatch = new TurnDispatch();
     this.activeByThread = new Map();
     this.activeByTurn = new Map();
     this.activeByGroup = new Map();
@@ -276,12 +278,7 @@ export class WorkBuddyClient {
         return;
       }
       try {
-        let body = "";
-        for await (const chunk of request) {
-          body += chunk;
-          if (body.length > 64_000) throw new Error("MCP request too large");
-        }
-        const input = JSON.parse(body);
+        const input = await readMcpRequest(request);
         const active = this.activeByThread.get(String(input.threadId || ""));
         // Claim the risk before dispatch, even if the request later times out or
         // its result is lost. A missing receipt must never mean "safe to replay".
@@ -291,13 +288,14 @@ export class WorkBuddyClient {
         let result;
         if (!active || active.cancelRequested) {
           result = { isError: true, content: [{ type: "text", text: "当前 WorkBuddy 会话没有可用的 QQ 轮次。" }] };
-        } else if (active.qqToolContext?.liveMode) {
+        } else if (active.qqToolContext?.liveMode || (active.extensions &&
+          ["list_extensions", "manage_extensions", "read_extension_skill"].includes(input.name))) {
           this.reportProgress(active, "tool", input.name);
           const run = async () => {
             if (!["read_extension_skill", "list_extensions", "manage_extensions"].includes(input.name))
               return active.qqToolContext.liveTool(input.name, input.arguments || {}, active);
             try {
-              if (!this.extensions || active.cancelRequested || active.qqToolContext.canRead?.() === false)
+              if (!this.extensions || active.cancelRequested || active.qqToolContext?.canRead?.() === false)
                 throw new Error("扩展服务不可用");
               const result = await this.extensions.tool(active.extensions, input.name, input.arguments || {});
               return { content: [{ type: "text", text: JSON.stringify(result) }] };
@@ -311,7 +309,7 @@ export class WorkBuddyClient {
           this.reportProgress(active, "tool", input.name);
           result = active.qqToolContext.sourceReadCalled
             ? await active.qqToolContext.messageReader.callTool(input.name, input.arguments || {}, {
-                shouldStop: () => active.cancelRequested || active.qqToolContext.canRead?.() === false
+                shouldStop: () => active.cancelRequested || active.qqToolContext?.canRead?.() === false
               })
             : { isError: true, content: [{ type: "text", text: "请先调用 read_source_messages 读取本轮唯一通知来源。" }] };
         } else {
@@ -493,7 +491,8 @@ export class WorkBuddyClient {
     } catch (error) {
       const isDisconnect = error?.code === "WORKBUDDY_BRIDGE_DISCONNECTED";
       const isIdempotentTimeout = IDEMPOTENT_CONTROL_METHODS.has(method) && isBridgeTimeoutError(error);
-      if (!isDisconnect && !isIdempotentTimeout) throw error;
+      // A disconnect after submit is not proof that an action did not run.
+      if (!IDEMPOTENT_CONTROL_METHODS.has(method) || (!isDisconnect && !isIdempotentTimeout)) throw error;
       if (isIdempotentTimeout && attemptChild && this.child === attemptChild) {
         this.handleProcessFailure(makeBridgeDisconnectedError(error, method), attemptChild, { force: true });
       }
@@ -562,23 +561,20 @@ export class WorkBuddyClient {
       || [...this.recoveries.values()].some((item) => item.groupId === String(request.groupId))) {
       throw new Error("WorkBuddy target already has a queued recovery");
     }
-    // Read once and keep the submitted envelope for a safe reconnect. Reusing
-    // only the original task would lose its prefetch once readCalled is true.
-    const prepared = request.prefetchQqMessages === false ? request : {
-      ...request,
-      prompt: await prepareLiveConversationPrompt(request.qqToolContext, request.prompt),
-      prefetchQqMessages: false,
-    };
+    return this.dispatch.run(request, prepared => this.submitPrepared(prepared));
+  }
+
+  async submitPrepared(prepared) {
     try {
       return await this.runSingleTurn(prepared);
     } catch (error) {
       // One continuation inside the original queued job, never a new session or
       // a concurrent writer. All side-effecting/uncertain turns fail closed.
-      const context = request.qqToolContext;
+      const context = prepared.qqToolContext;
       if (!context || !["WORKBUDDY_IDLE_TIMEOUT", "WORKBUDDY_TRANSIENT_UPSTREAM"].includes(error.code) || !error.safeToRetry
         || context.failed || context.ended || context.canRead?.() === false) throw error;
-      const key = String(request.threadId);
-      const recovery = { groupId: String(request.groupId), controller: new AbortController() };
+      const key = String(prepared.threadId);
+      const recovery = { groupId: String(prepared.groupId), controller: new AbortController() };
       this.recoveries.set(key, recovery);
       this.diagnostics.progress(key, "recovering");
       this.onTurnEvent({ type: "agent-recovering", groupId: recovery.groupId, threadId: key, at: new Date().toISOString() });
@@ -599,7 +595,7 @@ export class WorkBuddyClient {
   async runSingleTurn({
     groupId, threadId, prompt, imagePaths = [], turnSandbox = { type: "readOnly" },
     model = this.model, effort = this.effort, contextTokenLimit = "auto",
-    cwd = null, outputSchema = null, qqToolContext = null, onDelta = null,
+    cwd = null, outputSchema = null, qqToolContext = null, extensionTarget = null, onDelta = null,
     prefetchQqMessages = true, refreshClientBeforeTurn = false, turnTimeoutMs = this.timeoutMs,
     recoverySignal = null,
   }) {
@@ -615,10 +611,12 @@ export class WorkBuddyClient {
     // calls the same scoped reader and advances exactly the same read cutoff;
     // delivery, cleanup and subsequent autonomous MCP reads stay unchanged.
     if (prefetchQqMessages) prompt = await prepareLiveConversationPrompt(qqToolContext, prompt);
-    const extensions = await this.extensions?.turn(qqToolContext, turnSandbox.type);
+    const extensions = await this.extensions?.turn(qqToolContext?.extensionAccess || !extensionTarget
+      ? qqToolContext : { extensionAccess: { target: extensionTarget } });
     if (recoverySignal?.aborted) throw new WorkBuddyTurnCancelledError();
     this.diagnostics.start(String(threadId), { prompt, model, groupId: String(groupId), imagePaths });
     this.onTurnEvent({ type: "agent-input", threadId: String(threadId), groupId: String(groupId) });
+    this.dispatch.begin(threadId);
     const response = await this.requestWithAutoRestart("turn/start", {
       threadId,
       groupId: String(groupId),
@@ -632,8 +630,6 @@ export class WorkBuddyClient {
       outputSchema,
       refreshClientBeforeTurn: Boolean(refreshClientBeforeTurn),
       sourceReadOnly: !qqToolContext?.liveMode && Boolean(qqToolContext?.requireSourceRead),
-      // An empty non-admin catalog needs no SDK tools or system suffix. Keep
-      // the same launch options as scheduled turns on this persistent thread.
       extensions: extensions?.manage || extensions?.list.length ? {
         servers: extensions.servers, instructions: extensions.instructions,
         revision: extensions.revision, manage: extensions.manage
@@ -641,6 +637,7 @@ export class WorkBuddyClient {
       systemPrompt: /^(?:sticker-(?:label|prune)|persona-style)-/u.test(String(threadId)) ? "" : this.systemPrompt,
       turnSandbox,
     }).catch((error) => {
+      this.dispatch.abort(threadId);
       this.diagnostics.finish(String(threadId), error);
       this.onTurnEvent({ type: "agent-finished", groupId: String(groupId), threadId: String(threadId) });
       throw error;
@@ -648,11 +645,13 @@ export class WorkBuddyClient {
     const turnId = response?.turn?.id;
     if (!turnId) {
       const error = new Error("WorkBuddy bridge did not return a turn id");
+      this.dispatch.abort(threadId);
       this.diagnostics.finish(String(threadId), error);
       this.onTurnEvent({ type: "agent-finished", groupId: String(groupId), threadId: String(threadId) });
       throw error;
     }
     if (recoverySignal?.aborted) {
+      this.dispatch.abort(threadId);
       await this.request("turn/interrupt", { threadId, turnId }, 30_000);
       throw new WorkBuddyTurnCancelledError();
     }
@@ -685,6 +684,7 @@ export class WorkBuddyClient {
       this.activeByTurn.set(active.turnId, active);
       this.activeByGroup.set(active.groupId, active);
       this.touchTurn(active);
+      this.dispatch.ready(active, message => this.handleMessage(message));
     });
   }
 
@@ -918,6 +918,7 @@ export class WorkBuddyClient {
   }
 
   handleMessage(message) {
+    if (this.dispatch.defer(message)) return;
     if (message.id != null && message.method == null) {
       const pending = this.pendingRequests.get(String(message.id));
       if (pending) {

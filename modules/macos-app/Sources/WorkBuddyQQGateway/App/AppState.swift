@@ -199,6 +199,10 @@ public final class AppState {
     private(set) var streamedStateRevision: UInt64 = 0
     private var started = false
 
+    @ObservationIgnored var peerIsRunning: () -> Bool = {
+        !NSRunningApplication.runningApplications(withBundleIdentifier: AppState.peerBundle).isEmpty
+    }
+
     public init(
         userDefaults: UserDefaults = .standard,
         supervisor: RuntimeSupervisor? = nil,
@@ -230,8 +234,49 @@ public final class AppState {
         )
     }
 
-    public var shouldStopColimaOnQuit: Bool {
-        !keepColimaRunningOnQuit
+    // Temporary protection never changes the preference saved by the user.
+    static let peerBundle = "local.doubao.qq-agent-gateway"
+    static let peerContainer = "snowluma-doubao"
+    private(set) var sharedServices: [String] = []
+    private var requestedSharedStop = false
+    var keepingForOtherServices: Bool { !sharedServices.isEmpty && !requestedSharedStop }
+    public var shouldStopColimaOnQuit: Bool { !keepColimaRunningOnQuit && !keepingForOtherServices }
+
+    func updateSharedServices(_ services: [String]) {
+        if services.isEmpty { requestedSharedStop = false }
+        sharedServices = services
+    }
+
+    func setKeepEngine(_ enabled: Bool) {
+        requestedSharedStop = !enabled && !sharedServices.isEmpty
+        keepColimaRunningOnQuit = enabled
+    }
+
+    private func serviceNames(_ containers: [String]) -> [String] {
+        let peerOpen = peerIsRunning()
+        let names = containers.filter { $0 != Self.peerContainer }
+        return (peerOpen || containers.contains(Self.peerContainer) ? ["豆包版 QQ 网关"] : []) + names
+    }
+
+    func refreshSharedServices() async {
+        let containers = await supervisor.otherRunningContainers()
+        guard !isShuttingDown, !Task.isCancelled else { return }
+        updateSharedServices(serviceNames(containers ?? []))
+    }
+
+    private func confirmSharedStop(_ containers: [String]) -> Bool {
+        let names = serviceNames(containers)
+        guard !names.isEmpty else { return true }
+        // Automatically protect the peer even if it started after Settings closed.
+        if !requestedSharedStop && names.contains("豆包版 QQ 网关") { return false }
+        if !requestedSharedStop && keepingForOtherServices { return false }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "退出时也关闭共享虚拟机？"
+        alert.informativeText = "将中断 \(names.joined(separator: "、"))。仅退出本版可让它们继续运行。"
+        alert.addButton(withTitle: "仅退出本版")
+        alert.addButton(withTitle: "仍然关闭虚拟机").hasDestructiveAction = true
+        return alert.runModal() == .alertSecondButtonReturn
     }
 
     public var agentName: String {
@@ -953,7 +998,9 @@ public final class AppState {
         powerManager.stopKeepAwake()
         await eventStream.stop()
         let effectiveStopColima = stopColima ?? !keepColimaRunningOnQuit
-        await supervisor.stopAllServices(stopQQRuntime: stopQQRuntime, stopColima: effectiveStopColima)
+        await supervisor.stopAllServices(stopQQRuntime: stopQQRuntime, stopColima: effectiveStopColima) { [weak self] names in
+            self?.confirmSharedStop(names) ?? false
+        }
     }
 
     public func shutdownAllServicesAndQuit(stopQQRuntime: Bool = true, stopColima: Bool? = nil) async {

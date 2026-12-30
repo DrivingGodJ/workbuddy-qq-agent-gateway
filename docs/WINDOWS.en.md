@@ -19,7 +19,7 @@ The Agent Dispatch switch in the title bar controls dispatch globally. Allow Rep
 - The wizard shows the current download or installation stage. Where a download size is available, it shows the current file’s percentage. SnowLuma pulls report completed image layers.
 - Opening the WorkBuddy sign-in terminal for the first time downloads the interactive CLI. The download falls back to Tencent Cloud’s Guangzhou endpoint if needed. Follow the prompts to sign in.
 - SnowLuma’s noVNC desktop and admin page open in a separate browser. QQ data persists in dedicated container volumes.
-- On launch, the gateway starts the `WorkBuddySnowLuma` lightweight engine and starts its existing SnowLuma container once the engine is ready. Closing the window to the tray keeps SnowLuma running. Choose Exit from the tray to stop SnowLuma and then shut down `WorkBuddySnowLuma`. Turn on Keep WSL lightweight engine running after exit under Settings → Service and startup to leave the engine running; shutting down the engine stops only `WorkBuddySnowLuma` and leaves other WSL distributions untouched.
+- On launch, the gateway reuses `WorkBuddySnowLuma` and its existing container. Closing the window minimizes to the tray. The two Windows editions use separate WSL distributions. Quitting stops only this edition’s container and idle distribution. If other containers are running in that distribution, the keep-running switch turns on temporarily. Turning it off prompts for confirmation on quit.
 - The gateway binds to `127.0.0.1:3789` by default. Container callbacks on port `3791` accept only authenticated OneBot POST requests. When the LAN panel is enabled, use the local address and separate password shown in Settings.
 
 ## Connect iCloud Calendar

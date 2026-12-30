@@ -12,7 +12,7 @@ namespace WorkBuddyQQGateway;
 public sealed partial class MainWindow
 {
     private static readonly string[] Steps =
-        ["检测模式", "运行依赖", "WorkBuddy 登录", "虚拟机与容器", "QQ 扫码与 OneBot", "权限与启动"];
+        ["环境检测", "运行依赖", "CodeBuddy 登录", "虚拟机与容器", "QQ 与 OneBot", "权限与启动"];
 
     internal enum SubstepVerificationState
     {
@@ -169,7 +169,7 @@ public sealed partial class MainWindow
                     ? "请输入有效的 SnowLuma 镜像地址（不能包含空格或以 - 开头）"
                     : "请先完成 SnowLuma 容器准备并确认容器处于运行状态",
                 4 when !stepVerified[4] => !step5OneBotSynced
-                    ? "请先在第 1 步保存 QQ 号并同步 OneBot 配置"
+                    ? "请先在本页保存两个 QQ 号并同步 OneBot"
                     : "请先扫码登录机器人 QQ 小号并确认检测为已上线",
                 _ => null
             };
@@ -293,8 +293,6 @@ public sealed partial class MainWindow
         var previous = new Button { Content = "上一步", Visibility = Visibility.Collapsed };
         var openLogs = Button("打开日志目录", () => { TryOpenFolder(GatewayRuntime.LogsDirectory, message); return Task.CompletedTask; });
         var footerLeft = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        footerLeft.Children.Add(previous);
-        footerLeft.Children.Add(openLogs);
         if (mandatory)
         {
             footerLeft.Children.Add(Button("退出应用", () =>
@@ -303,6 +301,7 @@ public sealed partial class MainWindow
                 return Task.CompletedTask;
             }));
         }
+        footerLeft.Children.Add(openLogs);
         var footerHintText = new TextBlock
         {
             FontSize = 12,
@@ -315,10 +314,13 @@ public sealed partial class MainWindow
         var next = new Button { Content = "下一步", Style = accentStyle };
         Grid.SetColumn(footerLeft, 0);
         Grid.SetColumn(footerHintText, 1);
-        Grid.SetColumn(next, 2);
+        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        actions.Children.Add(previous);
+        actions.Children.Add(next);
+        Grid.SetColumn(actions, 2);
         footer.Children.Add(footerLeft);
         footer.Children.Add(footerHintText);
-        footer.Children.Add(next);
+        footer.Children.Add(actions);
         At(shell, footer, 4);
 
         var dialog = CreateDialog("安装向导", shell);
@@ -365,6 +367,7 @@ public sealed partial class MainWindow
                 ? (settings.Configured && CanAdvanceFrom(Steps.Length - 2))
                 : CanAdvanceFrom(stepIndex);
             next.IsEnabled = canInteract && canAdvance;
+            previous.Content = stepIndex > maxAllowed + 1 ? "返回待检查步骤" : "上一步";
             next.Content = stepIndex < Steps.Length - 1 ? "下一步" : "启动网关并进入主界面";
             var hint = GetStepVerificationHint();
             footerHintText.Text = hint ?? "";
@@ -417,7 +420,7 @@ public sealed partial class MainWindow
         {
             RecomputeStepVerification();
             if (busy || workBuddyBlocking || target < 0 || target >= Steps.Length) return;
-            if (target > MaxUnlockedStep()) return;
+            if (target > MaxUnlockedStep() && target >= stepIndex) return;
             if (stepIndex == 2 && target != 2)
             {
                 workBuddyAuth?.Dispose();
@@ -487,7 +490,7 @@ public sealed partial class MainWindow
             stepBar.Children.Add(stepButton);
         }
 
-        previous.Click += (_, _) => Navigate(stepIndex - 1);
+        previous.Click += (_, _) => Navigate(Math.Min(stepIndex - 1, MaxUnlockedStep()));
         next.Click += async (_, _) =>
         {
             RecomputeStepVerification();
@@ -496,7 +499,12 @@ public sealed partial class MainWindow
                 if (CanAdvanceFrom(stepIndex)) Navigate(stepIndex + 1);
                 return;
             }
-            if (!settings.Configured) { message.Text = "请返回上一步，先保存 QQ 配置。"; return; }
+            if (!CanAdvanceFrom(Steps.Length - 2) || !settings.Configured)
+            {
+                Navigate(Math.Min(4, MaxUnlockedStep()));
+                message.Text = "请检查未通过的步骤，再启动网关。";
+                return;
+            }
             manuallyStopped = false;
             await RunStepAsync(async () =>
             {
@@ -967,6 +975,9 @@ public sealed partial class MainWindow
                         {
                             if (!wasConfigured)
                             {
+                                // Do not keep a Node gateway running with IDs that were rolled back.
+                                try { await runtime.StopAsync(); }
+                                catch (Exception stopError) { WindowsDependencySetup.Log(Path.Combine(GatewayRuntime.LogsDirectory, "onboarding.log"), stopError.Message); }
                                 settings.OwnerQq = previousOwner;
                                 settings.BotQq = previousBot;
                                 step5OneBotSynced = false;
@@ -1149,8 +1160,21 @@ public sealed partial class MainWindow
             }
         }
 
+        async Task RestoreAsync()
+        {
+            await ProbePriorStepsAsync(initialStep);
+            if (closed || busy || stepIndex != initialStep) return;
+            RecomputeStepVerification();
+            int required = MaxUnlockedStep();
+            if (required < initialStep)
+            {
+                Navigate(required);
+                message.Text = $"已保留原配置，请重新检查「{Steps[required]}」。";
+            }
+        }
+
         Render(initialStep);
-        if (initialStep > 0) _ = ProbePriorStepsAsync(initialStep);
+        if (initialStep > 0) _ = RestoreAsync();
         poll.Start();
         try { await ShowDialogSafelyAsync(dialog); }
         finally { closed = true; poll.Stop(); workBuddyAuth?.Dispose(); }

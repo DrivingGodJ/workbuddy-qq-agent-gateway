@@ -852,6 +852,8 @@ class Session:
         self.retired_sdk_session_ids: set[str] = set()
         self.lock = asyncio.Lock()
         self.closed = False
+        self.last_used = time.monotonic()
+        self.known_transcript: Optional[str] = None
 
 
 class Bridge:
@@ -874,6 +876,45 @@ class Bridge:
         # thread_id -> SDK session_id 的落盘映射：桥/网关重启后还能续接会话
         self._session_map: Dict[str, str] = self._load_session_map()
         self._active_clients: Dict[int, Any] = {}
+        self._native_recreate: Optional[bool] = None
+
+    @staticmethod
+    def _supports_recreate() -> bool:
+        # Never speculate about the behavior of older bundled CLI builds.
+        if not CLI_PATH:
+            return False
+        try:
+            help_result = subprocess.run([CLI_PATH, "--help"], stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            return help_result.returncode == 0 and b"--resume-create-missing" in help_result.stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+
+    async def _trim_idle(self, now: float) -> None:
+        """Keep at most three idle clients, matching the ACP pool. Retain logical IDs."""
+        active = {turn.thread_id for turn in self.turns.values()}
+        idle = sorted((s for s in self.sessions.values() if s.client is not None
+                       and s.thread_id not in active and not s.lock.locked() and s.sdk_session_id),
+                      key=lambda s: s.last_used, reverse=True)
+        for index, session in enumerate(idle):
+            if index < 3 and now - session.last_used < 900:
+                continue
+            if (session.client is None or session.last_used > now or session.lock.locked()
+                    or any(t.thread_id == session.thread_id for t in self.turns.values())):
+                continue
+            # Detach before yielding so a new turn never reuses a closing transport.
+            async with session.lock:
+                client, session.client = session.client, None
+                await self._disconnect_client(client)
+
+    async def reap_idle(self) -> None:
+        while True:
+            await asyncio.sleep(60)
+            try:
+                await self._trim_idle(time.monotonic())
+            except Exception as exc:
+                log(f"回收空闲会话失败: {exc}")
 
     # ---------------- 生命周期 ----------------
 
@@ -1560,8 +1601,17 @@ class Bridge:
                 return {"continue_": False, "stopReason": "本轮未授权该 MCP 服务"}
             return {"continue_": True}
 
-        self._ensure_resume_history(session.cwd, resume)
         extra_args = session_extra_args(session)
+        if resume:
+            if not session.known_transcript:
+                await asyncio.to_thread(self._ensure_resume_history, session.cwd, resume)
+            if not session.ephemeral:
+                if self._native_recreate is None:
+                    self._native_recreate = await asyncio.to_thread(self._supports_recreate)
+                if self._native_recreate:
+                    # Native same-id recovery is resolved during --resume, before
+                    # any prompt or MCP action. Never retry an uncertain submission.
+                    extra_args["resume-create-missing"] = None
         mcp_endpoint = os.environ.get("WORKBUDDY_QQ_MCP_ENDPOINT", "")
         mcp_secret = os.environ.get("WORKBUDDY_QQ_MCP_SECRET", "")
         # Read-only scheduled QQ Space turns still need the scoped gateway MCP.
@@ -1642,7 +1692,10 @@ class Bridge:
             f"thread/start id={thread_id} cwd={cwd} model={model} effort={session.effort or 'auto'} "
             f"context={session.context_token_limit} mode={session.working_mode}"
         )
-        await self._make_client(session)
+        # The final model, working directory and per-channel grant set are
+        # available only at turn/start. Do not spawn and immediately replace a CLI.
+        if thread_id in self.sessions or thread_id in self._session_map:
+            raise RuntimeError("重复的网关会话 ID，请续接已有会话")
         self.sessions[thread_id] = session
         return {"thread": {"id": thread_id}}
 
@@ -1800,7 +1853,7 @@ class Bridge:
         session = self.sessions.get(thread_id)
         if session is None:
             raise RuntimeError(f"未知 thread: {thread_id}")
-        if group_id in self.active_by_group:
+        if group_id in self.active_by_group or any(t.thread_id == thread_id for t in self.turns.values()):
             raise RuntimeError(f"目标 {group_id} 已有进行中的轮次")
 
         turn_id = str(uuid.uuid4())
@@ -1873,6 +1926,17 @@ class Bridge:
                     session.extensions = incoming_extensions
                     session.system_prompt = incoming_system_prompt
 
+                # A still-live CLI may keep responding to a deleted history.
+                # Only a *previously observed* file going missing signals deletion.
+                # Access errors, different storage layouts and new sessions do not.
+                if session.client is not None and session.known_transcript:
+                    try:
+                        os.stat(session.known_transcript)
+                    except FileNotFoundError:
+                        refresh_client = True
+                    except OSError:
+                        pass
+
                 if refresh_client and session.client is not None and session.sdk_session_id:
                     old_client = session.client
                     session.client = None
@@ -1923,6 +1987,9 @@ class Bridge:
                                 if sdk_id and sdk_id not in session.retired_sdk_session_ids:
                                     session.sdk_session_id = sdk_id
                                     self._remember_session_id(turn.thread_id, sdk_id)
+                                    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_:-]*", sdk_id):
+                                        transcript = os.path.join(self._project_store_dir(session.cwd), f"{sdk_id}.jsonl")
+                                        session.known_transcript = transcript if os.path.isfile(transcript) else None
                             model_error = model_message_error(message)
                             if model_error:
                                 raise WorkBuddyModelFailure(model_error)
@@ -2048,7 +2115,10 @@ class Bridge:
     def _release_turn(self, turn: Turn) -> None:
         # Release before notifying the gateway: it may start another turn as
         # soon as it receives turn/completed, before this coroutine's finally.
-        self.turns.pop(turn.turn_id, None)
+        if self.turns.pop(turn.turn_id, None) is turn:
+            session = self.sessions.get(turn.thread_id)
+            if session is not None:
+                session.last_used = time.monotonic()
         if self.active_by_group.get(turn.group_id) is turn:
             self.active_by_group.pop(turn.group_id, None)
         turn.done.set()
@@ -2493,6 +2563,7 @@ async def serve() -> None:
             pass
 
     tasks = set()
+    reaper = asyncio.create_task(bridge.reap_idle())
     try:
         while not stop_event.is_set():
             read_task = asyncio.create_task(read_line())
@@ -2540,6 +2611,8 @@ async def serve() -> None:
             tasks.add(task)
             task.add_done_callback(tasks.discard)
     finally:
+        reaper.cancel()
+        await asyncio.gather(reaper, return_exceptions=True)
         for sig in installed_posix_signals:
             try:
                 loop.remove_signal_handler(sig)

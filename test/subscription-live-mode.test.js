@@ -49,15 +49,15 @@ test("policy revision 30 opens subscription_auto to normal workspace/OWNER permi
   assert.equal(nonOwnerSub.allowQqFiles, false);
 });
 
-test("extension management requires a direct, independent full-access OWNER private turn", { skip: !OWNER_QQ_ID }, () => {
+test("all QQ triggers keep the real extension target regardless of sender, file scope or linked context", { skip: !OWNER_QQ_ID }, () => {
   const trigger = { reason: "mention", senderId: OWNER_QQ_ID, trust: "OWNER" };
   const scope = (changes = {}) => createLiveConversationTools({
     store: { snapshot: () => ({}) },
     targetType: "private", targetId: OWNER_QQ_ID, trigger, independentPrivateChat: true,
     security: { turnSandbox: { type: "dangerFullAccess" } }, ...changes
-  }).extensionAccess?.manage ?? false;
-  assert.equal(scope(), true);
-  assert.equal(scope({ trigger: { ...trigger, reason: "followup" } }), true);
+  }).extensionAccess.target;
+  assert.equal(scope(), "private:" + OWNER_QQ_ID);
+  assert.equal(scope({ trigger: { ...trigger, reason: "followup" } }), "private:" + OWNER_QQ_ID);
   for (const changes of [
     { targetType: "group" }, { targetId: "200011" }, { independentPrivateChat: false },
     { scheduledTask: true }, { requireSourceRead: true }, { trigger: null },
@@ -65,7 +65,7 @@ test("extension management requires a direct, independent full-access OWNER priv
     { trigger: { ...trigger, reason: "qzone_scheduled" } },
     { trigger: { ...trigger, trust: "UNTRUSTED" } }, { trigger: { ...trigger, senderId: "200011" } },
     { security: { turnSandbox: { type: "workspaceWrite" } } }, { security: { turnSandbox: { type: "readOnly" } } }
-  ]) assert.equal(scope(changes), false);
+  ]) assert.equal(scope(changes), (changes.targetType || "private") + ":" + (changes.targetId || OWNER_QQ_ID));
 });
 
 test("qq-mcp-stdio.mjs registers save_chat_media with 120s timeout and WorkBuddyClient keeps sourceReadOnly false in liveMode", async () => {
@@ -398,7 +398,7 @@ test("GroupWorker and PrivateWorker unify subscription_auto into liveMode with M
   assert.equal(turnRequests[1].outputSchema, null);
   assert.equal(turnRequests[1].turnSandbox.type, OWNER_QQ_ID ? "dangerFullAccess" : "workspaceWrite");
   assert.equal(turnRequests[1].qqToolContext.liveMode, true);
-  assert.equal(turnRequests[1].qqToolContext.extensionAccess, null);
+  assert.equal(turnRequests[1].qqToolContext.extensionAccess.target, "private:" + userId);
   assert.equal(turnRequests[1].qqToolContext.sourceReadCalled, true);
   assert.equal(existsSync(join(privateWorkspaceRoot, userId, WORKSPACE_MEMORY_FILE)), true);
   assert.equal(existsSync(join(privateWorkspaceRoot, userId, "qq-members.json")), true);
@@ -412,7 +412,7 @@ test("GroupWorker and PrivateWorker unify subscription_auto into liveMode with M
     });
     await privateStore.requestTrigger(userId, "mention", message);
     await privateWorker.runAgent(userId, await privateStore.beginWork(userId));
-    assert.equal(turnRequests[2].qqToolContext.extensionAccess.manage, true);
+    assert.equal(turnRequests[2].qqToolContext.extensionAccess.target, "private:" + userId);
   }
 });
 

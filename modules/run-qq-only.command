@@ -84,4 +84,4 @@ if /usr/sbin/lsof -tiTCP:3789 -sTCP:LISTEN >/dev/null 2>&1; then
 fi
 
 cd "$PROJECT_DIR"
-exec "$NODE_BIN" src/server.js
+exec "$NODE_BIN" "$PROJECT_DIR/src/server.js"

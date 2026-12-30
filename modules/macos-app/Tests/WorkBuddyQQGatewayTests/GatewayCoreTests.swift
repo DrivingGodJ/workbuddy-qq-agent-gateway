@@ -3,6 +3,27 @@ import os
 import Testing
 @testable import WorkBuddyQQGateway
 
+let testVolumeMounts = "|volume:snowluma-qq-config:/app/.config|volume:snowluma-qq-data:/app/.local/share|volume:snowluma-data:/app/data|"
+
+@Test("只接管本版标记、三个独立卷及其目标目录全部匹配的容器")
+func verifyContainerOwner() {
+    func probe(_ value: String) -> Bool? {
+        DeploymentDetector.ownedState(CommandResult(exitCode: 0, stdout: value, stderr: ""))
+    }
+    for state in ["true", "0:true", "<no value>:true"] {
+        #expect(probe(state + testVolumeMounts) == nil)
+    }
+    #expect(probe(":true" + testVolumeMounts) == true)
+    #expect(probe(":false" + testVolumeMounts) == false)
+    #expect(probe("1:true") == nil)
+    #expect(probe("1:true" + testVolumeMounts.replacingOccurrences(of: "-data", with: "-doubao-data")) == nil)
+    #expect(probe("1:true" + testVolumeMounts.replacingOccurrences(of: "volume:", with: "bind:")) == nil)
+    #expect(probe("1:true" + testVolumeMounts.replacingOccurrences(of: "/app/data", with: "/app/other")) == nil)
+    #expect(probe("1:true" + testVolumeMounts + "volume:snowluma-data:/other|") == nil)
+    #expect(probe("1:false" + testVolumeMounts) == false)
+    #expect(probe("1:true" + testVolumeMounts) == true)
+}
+
 @Suite("WorkBuddy QQ Gateway Core Tests")
 struct GatewayCoreTests {
     @Test("One SSE data line delivers a chat update without an empty separator")
@@ -334,6 +355,8 @@ struct GatewayCoreTests {
         orchestrator.oneBotSynced = true
         #expect(orchestrator.canAdvance(from: .qqScanAndOneBot, isQQOnline: false) == false)
         #expect(orchestrator.canAdvance(from: .qqScanAndOneBot, isQQOnline: true) == true)
+        #expect(orchestrator.resumeStep(upTo: .permissionsAndLaunch, isQQOnline: false).rawValue <= OnboardingStep.qqScanAndOneBot.rawValue)
+        #expect(orchestrator.resumeStep(upTo: .detectMode, isQQOnline: true) == .detectMode)
     }
 
     @Test("OnboardingOrchestrator resolves SnowLuma mirror presets and falls back on pull failure")
@@ -1656,7 +1679,7 @@ private actor MockQQDetectRunner: CommandRunning {
         if arguments.contains("inspect") {
             return CommandResult(
                 exitCode: containerRunning ? 0 : 1,
-                stdout: containerRunning ? "true\n" : "false\n",
+                stdout: (containerRunning ? "1:true" : "1:false") + testVolumeMounts + "\n",
                 stderr: ""
             )
         }

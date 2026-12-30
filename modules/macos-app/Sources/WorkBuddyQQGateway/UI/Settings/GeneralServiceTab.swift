@@ -24,9 +24,21 @@ struct GeneralServiceTab: View {
                     set: { appState.setKeepAwake($0) }
                 ))
 
-                Toggle("退出软件后保留 Colima 虚拟机运行", isOn: $appState.keepColimaRunningOnQuit)
+                Toggle("退出后保留 Colima 虚拟机运行", isOn: Binding(
+                    get: { !appState.shouldStopColimaOnQuit }, set: appState.setKeepEngine
+                ))
+                .task {
+                    // Probe only while this settings pane is on screen.
+                    while !Task.isCancelled {
+                        await appState.refreshSharedServices()
+                        do { try await Task.sleep(for: .seconds(10)) } catch { return }
+                    }
+                }
 
-                Text("打开应用时会自动拉起全部服务；关闭主窗口后程序常驻右上角菜单栏，点击程序坞或菜单栏图标可随时重新打开。\n默认关闭：退出软件（⌘Q）时会关闭网关、SnowLuma 容器及 Colima 虚拟机。无论此选项是否开启，退出软件时都会关闭 SnowLuma 容器；开启后仅保留 Colima 虚拟机继续运行（便于保留其他容器或加快下次启动）。")
+                Text(appState.sharedServices.isEmpty
+                     ? "退出时停止本版网关和 QQ 容器。默认同时关闭空闲虚拟机，双开时自动保留。"
+                     : (appState.keepingForOtherServices ? "已自动开启保留。正在运行：" : "退出前将询问是否同时关闭：")
+                         + appState.sharedServices.joined(separator: "、"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

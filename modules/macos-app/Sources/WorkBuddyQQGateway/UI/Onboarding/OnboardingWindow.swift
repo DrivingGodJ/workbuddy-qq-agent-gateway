@@ -24,7 +24,7 @@ struct OnboardingWindow: View {
                         .font(.title3.weight(.semibold))
                     Spacer()
                     StatusPill(
-                        text: "第 \(wizard.currentStep.rawValue) / 6 步",
+                        text: "第 \(wizard.currentStep.rawValue) / \(OnboardingStep.allCases.count) 步",
                         color: .accentColor,
                         systemImage: "sparkles"
                     )
@@ -136,17 +136,8 @@ struct OnboardingWindow: View {
                     }
                     .disabled(wizard.isBusy)
                 }
-                if wizard.currentStep.rawValue > 1 {
-                    Button("上一步") {
-                        if let prev = OnboardingStep(rawValue: wizard.currentStep.rawValue - 1) {
-                            wizard.currentStep = prev
-                        }
-                    }
-                    .disabled(wizard.isBusy)
-                }
                 Spacer()
-                if wizard.currentStep != .permissionsAndLaunch,
-                   let hint = wizard.stepVerificationHintConsideringPriorSteps(for: wizard.currentStep, isQQOnline: appState.isQQOneBotOnline) {
+                if let hint = wizard.stepVerificationHintConsideringPriorSteps(for: wizard.currentStep, isQQOnline: appState.isQQOneBotOnline) {
                     HStack(spacing: 4) {
                         Image(systemName: "exclamationmark.circle")
                             .foregroundStyle(.orange)
@@ -154,6 +145,14 @@ struct OnboardingWindow: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
+                }
+                if wizard.currentStep.rawValue > 1 {
+                    Button("上一步") {
+                        if let prev = OnboardingStep(rawValue: wizard.currentStep.rawValue - 1) {
+                            wizard.currentStep = prev
+                        }
+                    }
+                    .disabled(wizard.isBusy)
                 }
                 if wizard.currentStep == .permissionsAndLaunch {
                     if wizard.activeTaskKey == "finish" {
@@ -169,7 +168,7 @@ struct OnboardingWindow: View {
                             }
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(wizard.isBusy)
+                        .disabled(wizard.isBusy || !wizard.canAdvanceConsideringPriorSteps(from: .permissionsAndLaunch, isQQOnline: appState.isQQOneBotOnline))
                     }
                 } else {
                     Button("下一步") {
@@ -191,7 +190,7 @@ struct OnboardingWindow: View {
                 let target = OnboardingStep(rawValue: appState.onboardingResumeStepRaw) ?? .detectMode
                 if target.rawValue > OnboardingStep.detectMode.rawValue {
                     await wizard.probeStatusForResume(upTo: target)
-                    wizard.currentStep = target
+                    wizard.currentStep = wizard.resumeStep(upTo: target, isQQOnline: appState.isQQOneBotOnline)
                 }
             }
         }
@@ -912,17 +911,7 @@ struct OnboardingWindow: View {
     }
 
     private func maxUnlockedStep() -> OnboardingStep {
-        var maxStep: OnboardingStep = .detectMode
-        for step in OnboardingStep.allCases {
-            guard step != .permissionsAndLaunch else { break }
-            if wizard.canAdvance(from: step, isQQOnline: appState.isQQOneBotOnline),
-               let next = OnboardingStep(rawValue: step.rawValue + 1) {
-                maxStep = next
-            } else {
-                break
-            }
-        }
-        return maxStep
+        wizard.resumeStep(upTo: .permissionsAndLaunch, isQQOnline: appState.isQQOneBotOnline)
     }
 
     @ViewBuilder

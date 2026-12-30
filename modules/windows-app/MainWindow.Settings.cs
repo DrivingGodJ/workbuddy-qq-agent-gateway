@@ -95,6 +95,20 @@ public sealed partial class MainWindow
         finally { activeAuthSection?.Dispose(); }
     }
 
+    private bool requestedSharedStop;
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int MessageBoxW(nint owner, string text, string caption, uint flags);
+
+    private bool ConfirmSharedStop(string[] names)
+    {
+        // Use a native prompt: the settings ContentDialog may still own XamlRoot.
+        return MessageBoxW(WinRT.Interop.WindowNative.GetWindowHandle(this),
+            "关闭本版 WSL 引擎将中断 " + string.Join("、", names) +
+            "。\n仍然关闭引擎吗？选择“否”只退出本版网关和 QQ 容器。",
+            "退出并关闭共享引擎？", 0x00000134) == 6; // Yes/No, warning, default No
+    }
+
     private StackPanel GeneralPage(ContentDialog dialog)
     {
         var page = Page("服务与启动");
@@ -144,16 +158,48 @@ public sealed partial class MainWindow
             settings.Save();
             ApplyPowerMode();
         };
+        var engineHint = Muted("");
+        bool shared = false, probing = false;
+        async Task RefreshEngineToggleAsync()
+        {
+            if (probing || quitting || !keepWslToggle.IsLoaded) return;
+            probing = true;
+            try
+            {
+                var names = await GatewayRuntime.OtherRunningContainersAsync();
+                if (!keepWslToggle.IsLoaded || quitting) return;
+                if (names == null)
+                {
+                    engineHint.Text = "暂时无法核实引擎状态，退出时将重新检查。";
+                    return;
+                }
+                shared = names.Length > 0;
+                if (!shared) requestedSharedStop = false;
+                updatingToggles = true;
+                keepWslToggle.IsOn = settings.KeepWslEngineRunningAfterExit || (shared && !requestedSharedStop);
+                engineHint.Text = shared
+                    ? (keepWslToggle.IsOn ? "已自动开启保留。正在运行：" : "退出前将询问是否同时关闭：") + string.Join("、", names!)
+                    : "退出时停止本版网关和 QQ 容器，默认关闭空闲引擎。两版使用独立 WSL 实例，互不关闭。";
+            }
+            catch (Exception error) { engineHint.Text = error.Message; }
+            finally { probing = updatingToggles = false; }
+        }
+        var engineTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(15) };
+        engineTimer.Tick += async (_, _) => await RefreshEngineToggleAsync();
+        keepWslToggle.Loaded += async (_, _) => { engineTimer.Start(); await RefreshEngineToggleAsync(); };
+        keepWslToggle.Unloaded += (_, _) => engineTimer.Stop();
         keepWslToggle.Toggled += (_, _) =>
         {
             if (updatingToggles) return;
+            requestedSharedStop = shared && !keepWslToggle.IsOn;
             settings.KeepWslEngineRunningAfterExit = keepWslToggle.IsOn;
+            _ = RefreshEngineToggleAsync();
             settings.Save();
         };
 
         foreach (var item in new[] { startAtLoginToggle, runInTrayToggle, checkUpdatesToggle, keepAwakeToggle, keepWslToggle })
             page.Children.Add(item);
-        page.Children.Add(Muted("打开应用时会自动拉起网关与容器服务；关闭主窗口后可常驻系统托盘。\n退出软件时总会停止 SnowLuma 容器；默认同时关闭专用 WSL 轻量引擎，开启上方选项后仅保留轻量引擎运行。"));
+        page.Children.Add(engineHint);
         page.Children.Add(generalStatus);
 
         page.Children.Add(Heading("软件更新"));

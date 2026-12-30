@@ -1,17 +1,4 @@
-using System.Text.Json;
-
 namespace WorkBuddyQQGateway;
-
-[Flags]
-internal enum UninstallComponents
-{
-    None = 0,
-    RuntimeData = 1,
-    DesktopCredentials = 2,
-    PrivateSdk = 4,
-    WslEngine = 8,
-    WindowsWsl = 16
-}
 
 internal static class UninstallCleanup
 {
@@ -28,20 +15,18 @@ internal static class UninstallCleanup
     internal static readonly string Python = "python";
     internal static readonly string Credentials = "desktop.dpapi";
 
-    internal static UninstallComponents IncludeDependencies(UninstallComponents selection) =>
-        selection.HasFlag(UninstallComponents.WindowsWsl) ? selection | UninstallComponents.WslEngine : selection;
-
-    public static bool IsValid(UninstallComponents selection) =>
-        (int)selection is >= 0 and <= 31 && IncludeDependencies(selection) == selection;
-
     public static async Task ApplyAsync(UninstallComponents selected)
     {
-        if (!IsValid(selected)) throw new ArgumentException("卸载项目无效。");
+        if (!UninstallPlan.IsValid(selected)) throw new ArgumentException("卸载项目无效。");
         await InstallerIntegration.StopInstalledAppAsync();
         using var instanceLock = selected != UninstallComponents.None ? BlockInstance(App.InstanceName) : null;
 
         var choices = new List<(string Name, bool Directory)>();
-        if (selected.HasFlag(UninstallComponents.RuntimeData)) choices.Add((RuntimeData, true));
+        if (selected.HasFlag(UninstallComponents.RuntimeData))
+        {
+            choices.Add((RuntimeData, true));
+            choices.Add(("extensions", true));
+        }
         if (selected.HasFlag(UninstallComponents.PrivateSdk)) choices.Add((Python, true));
         if (selected.HasFlag(UninstallComponents.DesktopCredentials))
         {
@@ -56,6 +41,10 @@ internal static class UninstallCleanup
             await WslEngineSetup.UninstallSystemWslAsync();
         else if (selected.HasFlag(UninstallComponents.WslEngine))
             await WslEngineSetup.UninstallAsync();
+        else if (selected.HasFlag(UninstallComponents.Container))
+            await UninstallDocker.ApplyAsync(selected);
+
+        if (selected.HasFlag(UninstallComponents.CrashDumps)) WslEngineSetup.CleanupQqCrashDumps();
 
         foreach (var (target, directory) in files)
         {

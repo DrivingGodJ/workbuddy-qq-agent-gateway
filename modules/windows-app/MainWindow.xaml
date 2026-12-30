@@ -18,10 +18,10 @@
         <CommandBar x:Name="TitleCommands" Background="Transparent" MinHeight="48" DefaultLabelPosition="Right" IsOpen="False" IsDynamicOverflowEnabled="True">
             <CommandBar.Content>
                 <StackPanel Orientation="Horizontal" Spacing="15" Margin="14,0,0,0" VerticalAlignment="Center">
-                    <Border Background="Transparent" Padding="0,12,2,12" AutomationProperties.Name="QQ Agent 网关">
+                    <Border Background="Transparent" Padding="0,12,2,12" AutomationProperties.Name="WB 网关">
                         <StackPanel Orientation="Horizontal" Spacing="6">
                             <Image x:Name="BrandLogo" Width="20" Height="20" VerticalAlignment="Center" />
-                            <TextBlock Text="QQ Agent 网关" FontWeight="SemiBold" FontSize="15" VerticalAlignment="Center" />
+                            <TextBlock Text="WB 网关" FontWeight="SemiBold" FontSize="15" VerticalAlignment="Center" />
                         </StackPanel>
                     </Border>
                     <StackPanel Orientation="Horizontal" Spacing="3" VerticalAlignment="Center">

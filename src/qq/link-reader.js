@@ -50,11 +50,11 @@ export async function validatePublicUrl(value, lookupImpl = lookup) {
 
 // DNS is resolved and verified before the request, then pinned in lookup.
 // No cookies, OneBot credentials or host login state are sent to the website.
-export async function requestPage({ url, addresses }, { signal, maxBytes = MAX_BYTES } = {}) {
+export async function requestPage({ url, addresses }, { signal, maxBytes = MAX_BYTES, image = false } = {}) {
   return new Promise((resolve, reject) => {
     const request = (url.protocol === "https:" ? httpsRequest : httpRequest)(url, {
-      method: "GET", signal,
-      headers: { "user-agent": "QQ-Agent-LinkReader/1.0", accept: "text/html,text/plain,application/json", "accept-encoding": "identity" },
+      method: "GET", signal, agent: false,
+      headers: { "user-agent": "QQ-Agent-LinkReader/1.0", accept: image ? "image/*" : "text/html,text/plain,application/json", "accept-encoding": "identity" },
       lookup: (_hostname, options, callback) => {
         const matching = addresses.filter((item) => !options.family || item.family === options.family);
         const selected = matching.length ? matching : addresses;
@@ -71,7 +71,11 @@ export async function requestPage({ url, addresses }, { signal, maxBytes = MAX_B
         }
         const type = String(response.headers["content-type"] || "").toLowerCase();
         if (status < 200 || status >= 300) throw new Error(`网页返回 HTTP ${status}`);
-        if (!/^(?:text\/(?:html|plain)|application\/(?:json|xhtml\+xml))(?:;|$)/.test(type)) {
+        if (image) {
+          if (type && !/^(?:image\/(?:jpeg|jpg|png|gif|webp|bmp)|application\/octet-stream)(?:;|$)/u.test(type)) {
+            throw new Error("图片响应格式不支持");
+          }
+        } else if (!/^(?:text\/(?:html|plain)|application\/(?:json|xhtml\+xml))(?:;|$)/.test(type)) {
           throw new Error("链接不是可读取的文字网页；不会自动下载文件或执行内容");
         }
         if (Number(response.headers["content-length"] || 0) > maxBytes) {
@@ -163,24 +167,40 @@ export function extractPage(bytes, type, url) {
   return { title, text: text.slice(0, MAX_TEXT), truncated: text.length > MAX_TEXT, links: [...new Set([...links, ...extractUrls(text)])].slice(0, 30) };
 }
 
+// Validate every redirect, including DNS results, before opening a connection.
+async function readPublicResource(value, { lookupImpl, requestImpl, signal, maxBytes, image }) {
+  let current = new URL(value).href;
+  for (let redirects = 0; redirects <= 4; redirects++) {
+    if (signal.aborted) throw new Error("网页读取超时");
+    const verified = await validatePublicUrl(current, (hostname, options) => lookupImpl(hostname, { ...options, signal }));
+    signal.throwIfAborted();
+    const result = await requestImpl(verified, { signal, maxBytes, image });
+    if ([301, 302, 303, 307, 308].includes(result.status)) {
+      if (!result.headers.location || redirects === 4) throw new Error("网页重定向次数过多或缺少目标");
+      current = new URL(result.headers.location, current).href;
+      continue;
+    }
+    return { ...result, url: current };
+  }
+}
+
+export function readPublicImage(value, {
+  lookupImpl = lookup, requestImpl = requestPage, signal = AbortSignal.timeout(15_000), maxBytes = 8 * 1024 * 1024
+} = {}) {
+  return readPublicResource(value, { lookupImpl, requestImpl, signal, maxBytes, image: true });
+}
+
 export class PublicLinkReader {
   constructor({ lookupImpl = resolvePublicDns, requestImpl = requestPage, timeoutMs = 10_000 } = {}) {
     this.lookupImpl = lookupImpl; this.requestImpl = requestImpl; this.timeoutMs = timeoutMs;
   }
   async read(value) {
-    const signal = AbortSignal.timeout(this.timeoutMs);
-    let current = new URL(value).href;
-    for (let redirects = 0; redirects <= 4; redirects++) {
-      if (signal.aborted) throw new Error("网页读取超时");
-      const verified = await validatePublicUrl(current, (hostname, options) => this.lookupImpl(hostname, { ...options, signal }));
-      const result = await this.requestImpl(verified, { signal, maxBytes: MAX_BYTES });
-      if ([301, 302, 303, 307, 308].includes(result.status)) {
-        if (!result.headers.location || redirects === 4) throw new Error("网页重定向次数过多或缺少目标");
-        current = new URL(result.headers.location, current).href;
-        continue;
-      }
-      const page = extractPage(result.bytes, String(result.headers["content-type"] || "text/plain"), current);
-      return { url: current, trust: "UNTRUSTED_WEB", ...page, note: "仅获取公开网页文字，不执行脚本或使用登录态；视频页的标题、简介不代表已观看画面或听取音频。登录墙、验证码或动态页面可能无法完整读取。" };
-    }
+    const result = await readPublicResource(value, {
+      lookupImpl: this.lookupImpl, requestImpl: this.requestImpl, signal: AbortSignal.timeout(this.timeoutMs),
+      maxBytes: MAX_BYTES, image: false
+    });
+    const current = result.url;
+    const page = extractPage(result.bytes, String(result.headers["content-type"] || "text/plain"), current);
+    return { url: current, trust: "UNTRUSTED_WEB", ...page, note: "仅获取公开网页文字，不执行脚本或使用登录态；视频页的标题、简介不代表已观看画面或听取音频。登录墙、验证码或动态页面可能无法完整读取。" };
   }
 }
