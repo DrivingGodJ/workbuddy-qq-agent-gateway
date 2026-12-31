@@ -1,41 +1,79 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="212" viewBox="0 0 1120 212" role="img" aria-labelledby="title desc">
-  <title id="title">WorkBuddy QQ Agent Gateway</title>
-  <desc id="desc">Two chat bubbles connected by a blue signal.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="246" viewBox="0 0 1200 246" role="img" aria-labelledby="name description">
+  <title id="name">WorkBuddy QQ Gateway</title>
+  <desc id="description">A conversation travels from QQ to CodeBuddy CLI and back.</desc>
   <defs>
-    <linearGradient id="background" x1="0" y1="0" x2="1120" y2="212" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#101c30"/>
-      <stop offset="1" stop-color="#111523"/>
+    <linearGradient id="base" x1="0" y1="0" x2="1200" y2="246" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#0a1530"/><stop offset=".72" stop-color="#112954"/><stop offset="1" stop-color="#0a1530"/>
     </linearGradient>
-    <linearGradient id="route" x1="767" y1="0" x2="1020" y2="0" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#719dff"/>
-      <stop offset="1" stop-color="#75e7d4"/>
+    <linearGradient id="letters" x1="57" y1="90" x2="502" y2="190" gradientUnits="userSpaceOnUse">
+      <stop stop-color="white"/><stop offset=".52" stop-color="#f0f8ff"/><stop offset="1" stop-color="#78dfff"/>
     </linearGradient>
-    <radialGradient id="glow" cx=".5" cy=".5" r=".5">
-      <stop stop-color="#3a67c5" stop-opacity=".38"/>
-      <stop offset="1" stop-color="#3a67c5" stop-opacity="0"/>
-    </radialGradient>
+    <linearGradient id="route" x1="706" y1="80" x2="1028" y2="170" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#78dfff"/><stop offset=".55" stop-color="#5f8cff"/><stop offset="1" stop-color="#7cf6de"/>
+    </linearGradient>
+    <linearGradient id="chat" x2=".7" y2="1">
+      <stop stop-color="#78dfff"/><stop offset="1" stop-color="#5f8cff"/>
+    </linearGradient>
+    <linearGradient id="terminal" x2=".45" y2="1">
+      <stop stop-color="#294565"/><stop offset="1" stop-color="#0d1b36"/>
+    </linearGradient>
+    <radialGradient id="mist"><stop stop-color="#3469ed" stop-opacity=".56"/><stop offset="1" stop-color="#3469ed" stop-opacity="0"/></radialGradient>
+    <pattern id="dots" x="0" y="0" width="22" height="22" patternUnits="userSpaceOnUse"><circle cx="1.5" cy="1.5" r="1.2" fill="#78dfff" opacity=".22"/></pattern>
+    <clipPath id="bounds"><rect x="1" y="1" width="1198" height="244" rx="28"/></clipPath>
+    <path id="out" d="M743 100h57c57 0 61-53 126-53h57q45 0 45 42v12" pathLength="100"/>
+    <path id="back" d="M984 141h-53c-63 0-62 54-132 54h-53q-51 0-51-50" pathLength="100"/>
   </defs>
   <style>
-    .signal{stroke-dasharray:24 229;animation:travel 3.2s linear infinite}
-    .node{animation:pulse 3.2s ease-in-out infinite;transform-box:fill-box;transform-origin:center}
-    @keyframes travel{to{stroke-dashoffset:-253}}
-    @keyframes pulse{0%,100%{opacity:.65;transform:scale(.84)}50%{opacity:1;transform:scale(1.1)}}
-    @media(prefers-reduced-motion:reduce){.signal,.node{animation:none}}
+    text{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif}
+    .mono{font-family:ui-monospace,SFMono-Regular,'Cascadia Code',Consolas,monospace}
+    .packet{stroke-dasharray:9 91;animation:send 4s linear infinite}
+    .reply{animation-delay:-2s}
+    .cursor{animation:blink 2s ease-in-out infinite}
+    .spark{animation:twinkle 4s ease-in-out infinite;transform-box:fill-box;transform-origin:center}
+    @keyframes send{to{stroke-dashoffset:-100}}
+    @keyframes blink{0%,38%,100%{opacity:1}55%,75%{opacity:.38}}
+    @keyframes twinkle{0%,100%{transform:scale(.78);opacity:.45}50%{transform:scale(1);opacity:1}}
+    @media (prefers-reduced-motion:reduce){.packet,.cursor,.spark{animation:none}}
   </style>
-  <rect x="1" y="1" width="1118" height="210" rx="25" fill="url(#background)" stroke="#3a4a67" stroke-width="2"/>
-  <ellipse cx="906" cy="106" rx="196" ry="100" fill="url(#glow)"/>
-  <g font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif">
-    <text x="49" y="81" font-size="21" font-weight="600" letter-spacing="2.5" fill="#a7bbdd">WorkBuddy</text>
-    <text x="46" y="142" font-size="52" font-weight="700" letter-spacing="-1.6" fill="#f4f7ff">QQ Agent Gateway</text>
+  <g clip-path="url(#bounds)">
+    <rect width="1200" height="246" fill="url(#base)"/>
+    <ellipse cx="827" cy="214" rx="475" ry="306" fill="url(#mist)"/>
+    <rect x="552" y="0" width="650" height="246" fill="url(#dots)"/>
+    <g fill="none" stroke="#78dfff" stroke-opacity=".15" stroke-width="1.3">
+      <path d="M357 285C683 236 580-59 1026-37S1393 348 986 317"/>
+      <path d="M411 292C698 245 604-46 1015-19S1351 326 963 296"/>
+      <path d="M487 306C734 242 637-22 1011-2S1322 289 947 282"/>
+      <path d="M587 299C787 239 673 5 1018 17S1261 272 936 263"/>
+    </g>
+    <g fill="none" stroke="url(#route)" stroke-linecap="round">
+      <g stroke-width="2.5" opacity=".64"><use href="#out"/><use href="#back"/></g>
+      <g stroke-width="6" stroke="white"><use href="#out" class="packet"/><use href="#back" class="packet reply"/></g>
+    </g>
+    <g transform="translate(695 100) rotate(-8)">
+      <rect x="-53" y="-42" width="114" height="96" rx="30" fill="#030b20" opacity=".3"/>
+      <path d="M-30-50h60q30 0 30 30v29q0 30-30 30H4l-32 21v-21h-2q-30 0-30-30v-29q0-30 30-30Z" fill="url(#chat)" stroke="#78dfff" stroke-width="2"/>
+      <g fill="#0a1530"><circle cx="-23" cy="-5" r="6"/><circle cy="-5" r="6"/><circle cx="23" cy="-5" r="6"/></g>
+    </g>
+    <g transform="translate(1028 143) rotate(8)">
+      <rect x="-55" y="-43" width="128" height="105" rx="24" fill="#020a18" opacity=".32"/>
+      <rect x="-63" y="-52" width="128" height="104" rx="22" fill="url(#terminal)" stroke="#7cf6de" stroke-width="2.5"/>
+      <g fill="#7cf6de"><circle cx="-44" cy="-32" r="3"/><circle cx="-33" cy="-32" r="3"/><circle cx="-22" cy="-32" r="3"/></g>
+      <path d="M-61-18H63" stroke="#7cf6de" stroke-opacity=".35" stroke-width="1.5"/>
+      <g stroke="#7cf6de" stroke-width="7" fill="none" stroke-linecap="round" stroke-linejoin="round">
+        <path d="m-31-1 16 16-16 16"/><path class="cursor" d="M-2 31h30"/>
+      </g>
+    </g>
+    <g fill="#7cf6de">
+      <path class="spark" d="M861 96q0 26 26 26-26 0-26 26 0-26-26-26 26 0 26-26"/>
+      <path class="spark" d="M1101 38q0 14 14 14-14 0-14 14 0-14-14-14 14 0 14-14"/>
+      <path d="M613 147q0 9 9 9-9 0-9 9 0-9-9-9 9 0 9-9"/>
+    </g>
+    <g transform="translate(61 63)">
+      <rect x="0" y="-7" width="23" height="4" rx="2" fill="#5f8cff"/>
+      <rect x="28" y="-7" width="8" height="4" rx="2" fill="#78dfff"/>
+      <text x="52" y="1" class="mono" font-size="20" font-weight="600" letter-spacing="3.1" fill="#78dfff">QQ AGENT GATEWAY</text>
+      <text x="-4" y="87" font-size="78" letter-spacing="-2.3" font-weight="750" fill="url(#letters)">WorkBuddy</text>
+      <text y="134" font-size="23" font-weight="500" fill="#d4e4f6" letter-spacing=".5">CodeBuddy CLI<tspan dx="19" fill="#78dfff">/</tspan><tspan dx="19">macOS  +  Windows</tspan></text>
+    </g>
   </g>
-  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M604 106h480M605 71h75l35 35M954 106l35 35h95" stroke="#6585bd" opacity=".27"/>
-    <path d="M766 106h254" stroke="#5b78b4" stroke-width="2"/>
-    <path class="signal" d="M766 106h254" stroke="url(#route)" stroke-width="3"/>
-    <path fill="#1b3053" stroke="#8bb7ff" stroke-width="2" d="M675 74h72a15 15 0 0 1 15 15v31a15 15 0 0 1-15 15h-40l-21 15v-15h-11a15 15 0 0 1-15-15V89a15 15 0 0 1 15-15z"/>
-    <path fill="#19343e" stroke="#7de3d6" stroke-width="2" d="M956 71h76a15 15 0 0 1 15 15v31a15 15 0 0 1-15 15h-11v16l-22-16h-43a15 15 0 0 1-15-15V86a15 15 0 0 1 15-15z"/>
-    <path d="M965 94h58m-58 13h39" stroke="#9aeee2" stroke-width="2.5"/>
-  </g>
-  <g fill="#a6c9ff"><circle cx="690" cy="105" r="4"/><circle cx="711" cy="105" r="4"/><circle cx="732" cy="105" r="4"/></g>
-  <circle class="node" cx="851" cy="106" r="8" fill="#9bcaff" stroke="#293d62" stroke-width="2"/>
 </svg>
