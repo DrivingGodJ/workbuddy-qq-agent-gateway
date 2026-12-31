@@ -131,11 +131,14 @@ function currentOwnerQzoneMessages(store, messageReader, targetId) {
 }
 
 /** Prepare the first bounded page using the real MCP reader, not a second history. */
-export async function prepareLiveConversationPrompt(context, prompt) {
+export async function prepareLiveConversationPrompt(context, prompt, signal) {
   if (!context?.liveMode) return prompt;
   const sections = [];
   if (context.requireRead && !context.readCalled) {
-    const result = await context.liveTool("read_messages", {}, { cancelRequested: false, prefetch: true });
+    const result = await context.liveTool("read_messages", {}, {
+      get cancelRequested() { return Boolean(signal?.aborted); }, prefetch: true
+    });
+    signal?.throwIfAborted();
     if (result?.isError || !context.readCalled) {
       const detail = result?.content?.find((item) => item.type === "text")?.text;
       throw new Error(detail || "本轮消息预读取失败；待处理消息仍保留");
@@ -146,7 +149,10 @@ export async function prepareLiveConversationPrompt(context, prompt) {
     );
   }
   if (context.requireSourceRead && !context.sourceReadCalled) {
-    const sourceResult = await context.liveTool("read_source_messages", {}, { cancelRequested: false });
+    const sourceResult = await context.liveTool("read_source_messages", {}, {
+      get cancelRequested() { return Boolean(signal?.aborted); }
+    });
+    signal?.throwIfAborted();
     if (sourceResult?.isError || !context.sourceReadCalled) {
       const detail = sourceResult?.content?.find((item) => item.type === "text")?.text;
       throw new Error(detail || "本轮订阅来源预读取失败；来源消息仍保留");

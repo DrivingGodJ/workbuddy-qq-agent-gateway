@@ -67,3 +67,53 @@ test("speaker keys retain trust boundaries, exact IDs, order, and quoted words",
   assert.equal(lines.filter(line => line.includes(" S1 #")).length, 9);
   assert.match(lines.at(-1), /S2 #10: mcp__qq_gateway__demo$/u);
 });
+
+for (const stop of ["interrupt", "close"]) {
+  test(stop + " while reading the first QQ page prevents a late CLI launch", async () => {
+    const client = new WorkBuddyClient();
+    let release, launched = false;
+    client.ensureProcess = async () => { launched = true; throw new Error("unexpected startup"); };
+    const context = {
+      liveMode: true, requireRead: true, requireSourceRead: true,
+      async liveTool(name, _, active) {
+        assert.equal(name, "read_messages");
+        await new Promise(resolve => { release = resolve; });
+        assert.equal(active.cancelRequested, true);
+        return { content: [] };
+      }
+    };
+    const pending = client.runTurn({ ...job, qqToolContext: context });
+    await assert.rejects(client.deleteThread(job.threadId), /running turn/);
+    if (stop === "interrupt") assert.equal(await client.interruptGroup(job.groupId), true);
+    else await client.close();
+    release();
+    await assert.rejects(pending, { code: "CANCELLED" });
+    assert.equal(launched, false);
+    assert.equal(await client.interruptGroup(job.groupId), false);
+    if (stop === "close") await assert.rejects(client.runTurn(job), { code: "CANCELLED" });
+  });
+}
+
+test("a late turn acknowledgement is interrupted once and releases its reservation", async () => {
+  const client = new WorkBuddyClient();
+  client.ensureProcess = async () => {};
+  let release;
+  const calls = [];
+  let didStart;
+  const started = new Promise(resolve => { didStart = resolve; });
+  client.request = async (method) => {
+    calls.push(method);
+    if (method === "turn/start") {
+      didStart();
+      await new Promise(resolve => { release = resolve; });
+      return { turn: { id: "late" } };
+    }
+  };
+  const pending = client.runTurn(job);
+  await started;
+  assert.equal(await client.interruptGroup(job.groupId), true);
+  release();
+  await assert.rejects(pending, { code: "CANCELLED" });
+  assert.deepEqual(calls, ["turn/start", "turn/interrupt"]);
+  assert.equal(client.dispatch.hasThread(job.threadId), false);
+});

@@ -44,6 +44,21 @@ internal static class UninstallCleanup
         else if (selected.HasFlag(UninstallComponents.Container))
             await UninstallDocker.ApplyAsync(selected);
 
+        if (!selected.HasFlag(UninstallComponents.WslEngine))
+        {
+            // Maintenance keeps the engine alive during upgrades. On removal,
+            // release an idle instance unless its owner asked to keep it.
+            try
+            {
+                if (await GatewayRuntime.OtherRunningContainersAsync(afterStop: true) is { Length: 0 } &&
+                    !DesktopSettings.Load().KeepWslEngineRunningAfterExit)
+                    await WslEngineSetup.StopAsync();
+            }
+            catch (Exception error)
+            {
+                System.Diagnostics.Debug.WriteLine("Could not verify or stop the idle engine: " + error.Message);
+            }
+        }
         if (selected.HasFlag(UninstallComponents.CrashDumps)) WslEngineSetup.CleanupQqCrashDumps();
 
         foreach (var (target, directory) in files)

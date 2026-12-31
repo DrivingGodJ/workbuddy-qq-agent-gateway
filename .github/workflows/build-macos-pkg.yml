@@ -44,3 +44,6 @@ jobs:
           name: macos-pkg-${{ inputs.version }}
           path: dist/WorkBuddyQQGateway-${{ inputs.version }}-arm64.pkg
           if-no-files-found: error
+
+      - name: Verify macOS installation, upgrade and removal
+        run: /bin/zsh test/macos-installer/Smoke.zsh dist/WorkBuddyQQGateway-Installer.pkg
