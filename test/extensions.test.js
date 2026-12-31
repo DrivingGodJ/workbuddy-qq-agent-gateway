@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { symlink, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { gatewaySystemInstructions } from "../src/security/policy.js";
 import { ExtensionCatalog } from "../src/extensions/catalog.js";
 import { WorkBuddyClient } from "../src/workbuddy/client.js";
 
@@ -45,6 +46,9 @@ test("global MCP copies hide credentials, exclude reserved integrations and surv
 });
 
 test("extension management is available across QQ triggers while installed tools follow their target scope", async t => {
+  const instructions = gatewaySystemInstructions();
+  assert.match(instructions, /manage_extensions.*OWNER/u);
+  assert.doesNotMatch(instructions, /独立私聊|完全访问私聊/u);
   const { catalog, home } = await fixture(t);
   assert.equal(await catalog.turn(null), null);
   assert.equal(await catalog.turn(context("unknown")), null);

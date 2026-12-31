@@ -34,11 +34,12 @@ Open Settings → Smart home and permissions and enter the Home Assistant base a
 
 ## Uninstall
 
-Open the uninstall wizard from Settings → Storage, Logs and Uninstall, or from Windows Installed Apps:
+Open the uninstall wizard from Settings → Storage, Logs and Uninstall or from Windows Installed Apps. Only the application is removed by default. You can apply the scan recommendations and review each selection before continuing.
 
-- **Delete dedicated virtual system (`WorkBuddySnowLuma`)** (checked by default): Unregisters `WorkBuddySnowLuma` and removes its virtual disk, image, container, and QQ login data in one step without touching your other WSL distributions. Uncheck it if you are only reinstalling and want to keep your QQ login state.
-- **Uninstall Windows WSL component itself** (unchecked by default): Uninstalls the system-wide Windows Subsystem for Linux (WSL) component and also removes `WorkBuddySnowLuma`. Do not check this if you have other WSL distributions (such as Ubuntu) or dev tools that depend on WSL.
-- Runtime data, saved credentials, and the gateway’s private SDK and CLI are separate options. Silent uninstallation retains optional data.
+- **QQ container, volumes and image** can be selected separately. Removing volumes or the image also removes the container. Keep the volumes to preserve QQ login data for reinstalls. References from other containers protect shared images and volumes.
+- **The entire WorkBuddySnowLuma distribution and Docker** is off by default. Selecting it unregisters this instance and removes the virtual disk, containers, volumes and other files.
+- **System WSL removal** is off by default and includes the dedicated instance. The wizard protects detected WSL consumers. The scan covers only the current account, so check whether other accounts depend on WSL before removing it.
+- Workspace data, account credentials, private gateway dependencies and QQ crash dumps are separate options. Dump filenames do not distinguish the two editions. Silent removal keeps optional data.
 
 ## Build from source
 
