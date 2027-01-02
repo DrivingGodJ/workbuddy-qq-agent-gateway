@@ -8,16 +8,10 @@ export const DEFAULT_HUMAN_PACING = Object.freeze({
   replyMaxMs: 2200,
   replyPerCharMs: 35,
   reactionMinMs: 450,
-  reactionMaxMs: 900,
-  hotFollowupMs: 120_000,
-  casualPrivateFollowupMs: 60_000,
-  casualGroupFollowupMs: 50_000
+  reactionMaxMs: 900
 });
 
 const IMMEDIATE_TRIGGER_REASONS = new Set(["control", "retry", "subscription_auto", "poke"]);
-const STOP_WORDS_RE = /别说话|闭嘴|别插嘴|别回了|不用回了|嫌烦|安静点|别搭话|没问你/u;
-const GOODBYE_RE = /^(?:晚安|拜拜|再见|88|886|先这样|先忙了|没事了|没啥事了|好了没事|我去睡了|去睡了|先撤了|溜了|行吧没事了|好滴拜拜|好的拜拜)[！!。.~～呀啊哦呢吧]*$/u;
-const QUESTION_OR_HOOK_RE = /[？?]|(?:吗|呢|行不行|要不要|怎么样|哪一个|哪种|可以吗)[！!。.~～]*$/u;
 
 export function computeBurstDebounceMs(message, {
   targetType = "group",
@@ -73,44 +67,6 @@ export function computeReplyDelayMs({ kind = "message", text = "" } = {}, {
     return Math.round(minMs + rand * (maxMs - minMs));
   }
   return 0;
-}
-
-export function computeFollowupDurationMs({
-  targetType = "group",
-  triggerReason = "mention",
-  chatSendCount = 0,
-  totalActionCount = 0,
-  lastSentText = "",
-  readMessages = [],
-  maxDurationMs = DEFAULT_HUMAN_PACING.hotFollowupMs,
-  config = DEFAULT_HUMAN_PACING
-} = {}) {
-  const cap = Math.max(0, Number(maxDurationMs) || DEFAULT_HUMAN_PACING.hotFollowupMs);
-  const latestUserText = String([...(readMessages || [])].reverse().find((item) => !item?.isSelf)?.text || "").trim();
-
-  if (chatSendCount === 0 && totalActionCount === 0 && ["followup", "scheduled"].includes(triggerReason)) {
-    return 0;
-  }
-  if (STOP_WORDS_RE.test(latestUserText)) {
-    return 0;
-  }
-  if (latestUserText.length > 0 && latestUserText.length <= 16 && GOODBYE_RE.test(latestUserText)) {
-    return 0;
-  }
-
-  const sentTrimmed = String(lastSentText || "").trim();
-  const isHot = QUESTION_OR_HOOK_RE.test(sentTrimmed)
-    || totalActionCount > chatSendCount
-    || /[？?]/u.test(latestUserText)
-    || latestUserText.length >= 20;
-  if (isHot) {
-    return Math.min(cap, Math.max(0, Number(config.hotFollowupMs ?? DEFAULT_HUMAN_PACING.hotFollowupMs)));
-  }
-
-  const casual = targetType === "private"
-    ? Number(config.casualPrivateFollowupMs ?? DEFAULT_HUMAN_PACING.casualPrivateFollowupMs)
-    : Number(config.casualGroupFollowupMs ?? DEFAULT_HUMAN_PACING.casualGroupFollowupMs);
-  return Math.min(cap, Math.max(0, casual));
 }
 
 export async function waitForBurstSettle({

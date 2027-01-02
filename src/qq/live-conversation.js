@@ -13,7 +13,7 @@ import { conversationReadSequence, unreadConversationMessages } from "../groups/
 import { homeAssistantRequest } from "../automation/home-assistant.js";
 import { isPokeEvent } from "../security/reply-reference.js";
 import { conversationAction } from "../automation/conversation-actions.js";
-import { DEFAULT_HUMAN_PACING, computeFollowupDurationMs, computeReplyDelayMs } from "./human-pacing.js";
+import { DEFAULT_HUMAN_PACING, computeReplyDelayMs } from "./human-pacing.js";
 
 const PAGE_SIZE = 40;
 const MAX_WAIT_MS = 8000;
@@ -224,7 +224,6 @@ export function createLiveConversationTools({
     lastReadSequence: scheduledTask ? 0 : Math.max(conversationReadSequence(store.snapshot(targetId)),
       Number(store.snapshot(targetId).liveSession?.lastReadSequence || 0)),
     actionCount: 0,
-    triggerReason: trigger?.reason || "mention",
     chatSendCount: 0,
     lastSentText: "",
     lastReadMessages: [],
@@ -473,23 +472,10 @@ export function createLiveConversationTools({
     }
     if (name === "end_conversation") {
       if (!scheduledTask && !context.readCalled) return answer("请先调用 read_messages 读取当前消息，再决定结束。", true);
-      let followupDuration;
       if (!scheduledTask && !context.ended) {
-        followupDuration = humanPacing
-          ? computeFollowupDurationMs({
-              targetType,
-              triggerReason: context.triggerReason,
-              chatSendCount: context.chatSendCount,
-              totalActionCount: context.actionCount,
-              lastSentText: context.lastSentText,
-              readMessages: context.lastReadMessages,
-              config: pacingConfig
-            })
-          : undefined;
         await store.armReplyFollowup(targetId, {
           afterSequence: context.lastReadSequence,
-          deferredImageAfterSequence: context.deferredNewMedia ? context.lastReadSequence : null,
-          ...(followupDuration !== undefined ? { durationMs: followupDuration } : {})
+          deferredImageAfterSequence: context.deferredNewMedia ? context.lastReadSequence : null
         });
       }
       context.ended = true;
@@ -497,9 +483,7 @@ export function createLiveConversationTools({
         ? "本次定时模型轮次已结束；读取过的聊天消息仍留在原来的待处理队列，后续任务继续按顺序执行。"
         : store.snapshot(targetId).pendingMessages.some((message) => !message.readAt && !message.isSelf)
           ? "本轮结束；已有未读消息已排入续接队列，当前模型轮次结束后按队列立即处理，不等待新消息或续接倒计时。请直接结束模型轮次，不再输出发送正文。"
-          : followupDuration === 0
-            ? "本轮已自然结束，不再继续保持续接观察窗口。请直接结束模型轮次，不再输出发送正文。"
-            : "本轮结束；网关将动态观察后续接话（有新消息会立即唤醒），安静超时后退出。请直接结束模型轮次，不再输出发送正文。");
+          : "本轮结束。网关自动接话，连续两分钟没有新消息后停止等待。请直接结束模型轮次。");
     }
     if (name === "read_messages" || name === "wait_for_messages") {
       const activeWait = name === "wait_for_messages";

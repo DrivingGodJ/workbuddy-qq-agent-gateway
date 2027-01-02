@@ -394,7 +394,7 @@ export class SessionStore {
     let followupWake = false;
     const followup = group.replyFollowup;
     if (followup && Date.parse(stored.receivedAt) >= Date.parse(followup.expiresAt)) group.replyFollowup = null;
-    else if (followup && Number(stored.sequence) > followup.afterSequence
+    else if (followup && !stored.isSelf && Number(stored.sequence) > followup.afterSequence
       && Date.parse(stored.receivedAt) >= Date.parse(followup.startedAt)
       && !(stored.eventType === "poke" && stored.mentionedBot)) {
       // Consume the window and queue the new round in the same durable write as
@@ -420,10 +420,25 @@ export class SessionStore {
       && group.pendingTrigger.sequence != null
       && Number(group.pendingTrigger.sequence) <= Number(afterSequence)) group.pendingTrigger = null;
     const effectiveDurationMs = Math.max(0, Math.min(REPLY_FOLLOWUP_MS, Number(durationMs) || 0));
-    group.replyFollowup = effectiveDurationMs > 0
+    // Measure silence from actual chat activity, not from the end of inference.
+    // A second arm after end_conversation, a SELF echo or a tool call is not a
+    // new message. Periodic checks can be opening a chat from older input.
+    const incoming = group.pendingMessages.findLast((message) => !message.isSelf
+      && (afterSequence == null || Number(message.sequence) <= Number(afterSequence)));
+    const reply = group.liveSession?.actions?.findLast((action) => action.chatReply && !action.recalledAt);
+    const reason = group.processing.trigger?.reason;
+    if (reason === "subscription_auto" && !incoming && !reply) {
+      return structuredClone(group.replyFollowup);
+    }
+    const times = [incoming?.receivedAt, reply?.at];
+    if (reason === "scheduled") times.push(group.processing.startedAt);
+    const activityAt = Math.max(...times.map(Date.parse).filter(Number.isFinite));
+    const startedAt = Number.isFinite(activityAt) ? Math.min(now.getTime(), activityAt) : now.getTime();
+    const expiresAt = startedAt + effectiveDurationMs;
+    group.replyFollowup = expiresAt > now.getTime()
       ? {
-          startedAt: now.toISOString(),
-          expiresAt: new Date(now.getTime() + effectiveDurationMs).toISOString(),
+          startedAt: new Date(startedAt).toISOString(),
+          expiresAt: new Date(expiresAt).toISOString(),
           afterSequence: afterSequence == null ? this.state.nextSequence - 1 : Number(afterSequence)
         }
       : null;
@@ -449,6 +464,13 @@ export class SessionStore {
     return structuredClone(group.replyFollowup);
   }
 
+  // Called on each cancellation poll. Do not clone the full conversation here.
+  isAwaitingReply(groupId) {
+    const group = this.state.groups[String(groupId)];
+    return Boolean(group?.replyFollowup && !group.pendingTrigger
+      && Date.parse(group.replyFollowup.expiresAt) > this.clock().getTime());
+  }
+
   async expireReplyFollowups() {
     let changed = false;
     for (const group of Object.values(this.state.groups)) {
@@ -470,7 +492,7 @@ export class SessionStore {
 
   waitForNewMessages(groupId, { afterSequence = 0, timeoutMs = 0, shouldStop = () => false } = {}) {
     const id = String(groupId);
-    const hasNew = () => this.ensureGroup(id).pendingMessages.some((message) => Number(message.sequence) > afterSequence);
+    const hasNew = () => this.ensureGroup(id).pendingMessages.some((message) => !message.isSelf && Number(message.sequence) > afterSequence);
     if (hasNew() || shouldStop() || timeoutMs <= 0) return Promise.resolve();
     return new Promise((resolve) => {
       let timeout;
@@ -555,7 +577,9 @@ export class SessionStore {
       return null;
     }
     const trigger = group.pendingTrigger;
-    group.replyFollowup = null;
+    // A background subscription may run in the middle of a chat. Preserve
+    // its original deadline unless the turn actually reads or sends chat.
+    if (trigger.reason !== "subscription_auto") group.replyFollowup = null;
     group.pendingTrigger = null;
     group.busy = true;
 

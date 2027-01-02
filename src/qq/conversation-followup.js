@@ -1,5 +1,5 @@
 import { REPLY_FOLLOWUP_MS } from "../storage/session-store.js";
-import { DEFAULT_HUMAN_PACING, computeFollowupDurationMs, waitForBurstSettle } from "./human-pacing.js";
+import { DEFAULT_HUMAN_PACING, waitForBurstSettle } from "./human-pacing.js";
 
 /** Keeps the gateway worker alive without keeping a model request alive. */
 export class ConversationFollowup {
@@ -36,22 +36,10 @@ export class ConversationFollowup {
 
   async arm(id, context) {
     if (this.cancelled.has(String(id))) { await this.store.cancelReplyFollowup(id); return; }
-    const effectiveDuration = this.humanPacing
-      ? computeFollowupDurationMs({
-          targetType: this.targetType,
-          triggerReason: context?.triggerReason || "mention",
-          chatSendCount: context?.chatSendCount || 0,
-          totalActionCount: context?.actionCount || 0,
-          lastSentText: context?.lastSentText || "",
-          readMessages: context?.lastReadMessages || [],
-          maxDurationMs: this.durationMs,
-          config: this.pacingConfig
-        })
-      : this.durationMs;
     await this.store.armReplyFollowup(id, {
       afterSequence: context.lastReadSequence,
       deferredImageAfterSequence: context?.deferredNewMedia ? context.lastReadSequence : null,
-      durationMs: effectiveDuration
+      durationMs: this.durationMs
     });
   }
 
@@ -75,8 +63,7 @@ export class ConversationFollowup {
     this.publishWaiting(id);
     this.onEvent({ type: "conversation-waiting", targetType: this.targetType, targetId: String(id), waitUntil: window.expiresAt });
     const shouldStop = () => this.cancelled.has(String(id)) || !this.canRun(id) || this.blocked() || this.shouldYield(id)
-      || !this.store.snapshot(id).replyFollowup || Boolean(this.store.snapshot(id).pendingTrigger)
-      || this.store.clock().getTime() >= Date.parse(window.expiresAt);
+      || !this.store.isAwaitingReply(id);
     await this.store.waitForNewMessages(id, {
       afterSequence: window.afterSequence,
       timeoutMs: Math.max(0, Date.parse(window.expiresAt) - this.store.clock().getTime()), shouldStop
